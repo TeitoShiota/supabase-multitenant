@@ -23,9 +23,11 @@ jobs:
     # Run if:
     # 1. Manual trigger (workflow_dispatch)
     # 2. PR merged AND doesn't have 'skip-version' label
+    # AIL fork: never bump versions or push commits from the fork (upstream repo only)
     if: |
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.pull_request.merged == true && !contains(github.event.pull_request.labels.*.name, 'skip-version'))
+      github.repository == 'supabase-multitenant/supabase-multitenant' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true && !contains(github.event.pull_request.labels.*.name, 'skip-version')))
     runs-on: ubuntu-latest
     permissions:
       contents: write
