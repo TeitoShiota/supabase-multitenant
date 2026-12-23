@@ -12,6 +12,7 @@ import { mergeEnvFile } from './env-file'
 import { removeProjectTraefikConfig } from './traefik'
 import { getCoreBasePath, getProjectsBasePath } from './paths'
 import { composeEnv } from './compose-env'
+import { ensureCoreSeeded } from './core-seed'
 import { ensureTenantPostgresPassword } from './tenant-db-auth'
 import { ensurePublicSchemaGrants } from './tenant-schema-grants'
 import { slimProjectCompose, PER_PROJECT_OPTIONAL, type OptionalService } from './slim-compose'
@@ -147,8 +148,7 @@ export async function initializeSupabaseCore() {
   const projectsDir = getProjectsBasePath()
 
   try {
-    // Check if directories already exist
-    const coreExists = await fs.access(coreDir).then(() => true).catch(() => false)
+    // Check if the projects directory already exists
     const projectsExists = await fs.access(projectsDir).then(() => true).catch(() => false)
 
     // Create supabase-projects directory if it doesn't exist
@@ -156,17 +156,10 @@ export async function initializeSupabaseCore() {
       await fs.mkdir(projectsDir, { recursive: true })
     }
 
-    // Clone repository if supabase-core doesn't exist
-    if (!coreExists) {
-      const repoUrl = process.env.SUPABASE_CORE_REPO_URL || 'https://github.com/supabase/supabase'
-
-      // Use shallow clone for faster download.
-      // Clone to the ABSOLUTE core path (DATA_PATH/core in production) so it
-      // matches where createProject() reads /data/core/docker from. Cloning to
-      // a bare relative name would land in the container CWD and never be found.
-      await fs.mkdir(path.dirname(coreDir), { recursive: true })
-      await execAsync(`git clone --depth 1 ${repoUrl} "${coreDir}"`)
-    }
+    // Seed the core template at the pinned ref (SUPABASE_CORE_REF), not the moving default branch.
+    // Seeds into the ABSOLUTE core path (DATA_PATH/core in production) so it matches where
+    // createProject() reads core/docker from; also repairs an empty dir left by install.sh.
+    await ensureCoreSeeded(coreDir)
 
     return { success: true }
   } catch (error) {
@@ -208,6 +201,9 @@ export async function createProject(
     const requestedOptional = requestedRaw as OptionalService[]
     const passwordError = options.databasePassword ? databasePasswordError(options.databasePassword) : null
     if (passwordError) return { success: false, error: passwordError }
+    // Seed the core template on demand: a fresh install has no core/docker, and the copy below
+    // would fail with `cp: can't stat '<data>/core/docker'`. Done before any DB row exists.
+    await ensureCoreSeeded(getCoreBasePath())
     // Generate unique slug
     const timestamp = Date.now()
     const slug = `${name.toLowerCase().replace(/[^a-z0-9]/g, '-')}-${timestamp}`

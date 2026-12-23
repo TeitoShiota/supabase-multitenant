@@ -6,6 +6,9 @@ set -e
 
 SUPABASE_MULTITENANT_VERSION="${SUPABASE_MULTITENANT_VERSION:-latest}"
 SUPABASE_MULTITENANT_DATA_DIR="/etc/supabase-multitenant"
+# Pinned supabase/supabase ref for the per-project template (override with SUPABASE_CORE_REF)
+SUPABASE_CORE_REF="${SUPABASE_CORE_REF:-cb36bb53949a489adfae64cf62b7a1675555d5a3}"
+SUPABASE_CORE_REPO_URL="${SUPABASE_CORE_REPO_URL:-https://github.com/supabase/supabase}"
 
 cat <<'SUPABASE_MT_BANNER'
 ╔══════════════════════════════════════════════════════════╗
@@ -128,6 +131,22 @@ mkdir -p "${SUPABASE_MULTITENANT_DATA_DIR}/traefik/acme"
 mkdir -p "${SUPABASE_MULTITENANT_DATA_DIR}/postgres"
 echo "✓ Data directories created at ${SUPABASE_MULTITENANT_DATA_DIR}"
 
+# Seed the Supabase core template at the pinned ref (keep in sync with DEFAULT_CORE_REF in
+# src/lib/core-seed.ts; tests/core-seed-install.test.ts checks it). The panel seeds it
+# itself when docker/ is missing, so a failure here is not fatal.
+if [ ! -d "${SUPABASE_MULTITENANT_DATA_DIR}/core/docker" ]; then
+  echo ""
+  echo "📦 Seeding Supabase core template (${SUPABASE_CORE_REF})..."
+  if command -v git > /dev/null 2>&1 \
+    && git -C "${SUPABASE_MULTITENANT_DATA_DIR}/core" init --quiet \
+    && git -C "${SUPABASE_MULTITENANT_DATA_DIR}/core" fetch --quiet --depth 1 --no-tags "${SUPABASE_CORE_REPO_URL}" "${SUPABASE_CORE_REF}" \
+    && git -C "${SUPABASE_MULTITENANT_DATA_DIR}/core" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD; then
+    echo "✓ Core template seeded"
+  else
+    echo "⚠ Could not seed the core template now; the panel will seed it on first project creation."
+  fi
+fi
+
 # Generate secrets if they don't exist
 echo ""
 echo "🔐 Generating secrets..."
@@ -159,7 +178,8 @@ DATA_PATH=${SUPABASE_MULTITENANT_DATA_DIR}
 TRAEFIK_ACME_EMAIL=admin@example.com
 
 # Supabase Core Repository
-SUPABASE_CORE_REPO_URL=https://github.com/supabase/supabase
+SUPABASE_CORE_REPO_URL=${SUPABASE_CORE_REPO_URL}
+SUPABASE_CORE_REF=${SUPABASE_CORE_REF}
 
 # Application
 APP_NAME=Supabase Multitenant
@@ -293,6 +313,7 @@ services:
       - NEXTAUTH_URL=${NEXTAUTH_URL:-http://localhost:3000}
       - DATA_PATH=/data
       - SUPABASE_CORE_REPO_URL=${SUPABASE_CORE_REPO_URL}
+      - SUPABASE_CORE_REF=${SUPABASE_CORE_REF}
       - APP_NAME=${APP_NAME:-Supabase Multitenant}
       - APP_URL=${APP_URL:-http://localhost:3000}
     volumes:
