@@ -1,0 +1,25 @@
+# HTTPS front of the AIL preview harness (compose service `proxy`, 127.0.0.1:3543).
+# {$SMT_AIL_BASE_DOMAIN} comes from the container env (default 127-0-0-1.sslip.io, which
+# resolves to loopback, so the URLs also work through an `ssh -N -L 3543:127.0.0.1:3543` tunnel).
+{
+	auto_https disable_redirects
+	local_certs
+}
+
+https://panel.{$SMT_AIL_BASE_DOMAIN}:3543 {
+	tls internal
+	reverse_proxy panel:3000
+}
+
+# Per-project Studio hosts: <slug>-studio.<base>. Mirrors the production Traefik router, which
+# injects x-studio-gateway; the panel middleware rewrites on that header.
+https://*.{$SMT_AIL_BASE_DOMAIN}:3543 {
+	tls internal
+	@studio header_regexp studio Host ^([a-z0-9-]+)-studio\.
+	handle @studio {
+		reverse_proxy panel:3000 {
+			header_up x-studio-gateway /gateway/studio/{re.studio.1}
+		}
+	}
+	respond "not a studio host" 404
+}
