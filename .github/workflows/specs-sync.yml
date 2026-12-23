@@ -36,6 +36,8 @@ jobs:
   drift:
     name: Issues and specs in sync
     runs-on: ubuntu-latest
+    # AIL fork: the specs/issues mirror is an upstream concern (upstream repo only)
+    if: github.repository == 'supabase-multitenant/supabase-multitenant'
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
