@@ -5,10 +5,10 @@ name: CI
 
 on:
   push:
-    branches: [main, master, dev]
+    branches: [main, master, dev, "ail/**", "smt/**"]
     tags: ["v*"]
   pull_request:
-    branches: [main, master, dev]
+    branches: [main, master, dev, ail/main]
 
 env:
   REGISTRY: docker.io
@@ -18,7 +18,8 @@ jobs:
   validate:
     name: Validate Build
     runs-on: ubuntu-latest
-    if: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}"
+    # AIL fork: also validate every ail/** and smt/** branch push (PRs are covered by the first clause)
+    if: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/heads/ail/') || startsWith(github.ref, 'refs/heads/smt/'))) }}"
     
     permissions:
       contents: read
@@ -68,8 +69,8 @@ jobs:
   docker:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest
-    # Run ONLY when a version tag is created
-    if: "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
+    # Run ONLY when a version tag is created, and never from the AIL fork (upstream repo only)
+    if: "${{ github.repository == 'supabase-multitenant/supabase-multitenant' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
     
     permissions:
       contents: read

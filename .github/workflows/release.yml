@@ -9,6 +9,8 @@ jobs:
   release:
     name: Create Release
     runs-on: ubuntu-latest
+    # AIL fork: never create releases from the fork (upstream repo only)
+    if: github.repository == 'supabase-multitenant/supabase-multitenant'
     permissions:
       contents: write
     steps:
