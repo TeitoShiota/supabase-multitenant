@@ -45,7 +45,7 @@ function deps(mountinfo: string, answer: InspectedContainer, list: () => Promise
     hostname: () => SIDECAR.slice(0, 12),
     inspect: async () => answer,
     listContainers: list,
-    visibleToDaemon: async () => true,
+    visibleToDaemon: async (_id: string, p: string) => !['/tmp', '/var/tmp', '/app', '/root', '/home', '/opt'].includes(p),
   } as unknown as GuardDeps
 }
 

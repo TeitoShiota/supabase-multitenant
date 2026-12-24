@@ -51,7 +51,7 @@ function deps(mountinfo: string, answer: InspectedContainer, list: Listed[] = al
     hostname: () => hostname,
     inspect: async () => answer,
     listContainers: async () => list,
-    visibleToDaemon: async () => true,
+    visibleToDaemon: async (_id: string, p: string) => !['/tmp', '/var/tmp', '/app', '/root', '/home', '/opt'].includes(p),
   } as unknown as GuardDeps
 }
 

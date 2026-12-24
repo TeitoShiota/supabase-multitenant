@@ -126,6 +126,8 @@ function findSelfContainer(mountinfo: string, hostname: string): { id: string; f
   return HEX_ID.test(hostname) ? { id: hostname, fromDockerFiles: false } : null
 }
 
+/** Directories that normally lie in the container's own writable layer, for the layer nonce. */
+const LAYER_DIRS = ['/tmp', '/var/tmp', '/app', '/root', '/home', '/opt']
 const OWN_CONTAINER_FILES = new Set(['/etc/hostname', '/etc/hosts', '/etc/resolv.conf'])
 const CONTAINER_DIR = /(?:^|\/)containers\/([0-9a-f]{64})\//
 
@@ -332,6 +334,22 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
   //         container shares with the one whose network namespace it joins, so when ANY container
   //         joins the inspected one's namespace we cannot tell who we are: unverified.
   let identityProven = !!(upper && typeof claimedUpper === 'string')
+  //     (4) A nonce in a directory that only this container's own writable layer covers (no mount of
+  //         ours lies over it). Only the container whose layer it is can see it, so the answer is about
+  //         THIS container whatever /etc/hostname, /etc/hosts and /etc/resolv.conf say, and also in a
+  //         shared network namespace. Every later decision rests on the answer only after this proof,
+  //         or after the per-mount proof below.
+  const answeredFullId = typeof container?.Id === 'string' ? container.Id.toLowerCase() : ''
+  const proofId = id.length === 64 ? id : /^[0-9a-f]{64}$/.test(answeredFullId) && answeredFullId.startsWith(id) ? answeredFullId : null
+  if (!identityProven && proofId) {
+    for (const dir of LAYER_DIRS) {
+      if (ownMounts.some((m) => isUnder(dir, m.point))) continue
+      if (await visible(proofId, dir)) {
+        identityProven = true
+        break
+      }
+    }
+  }
   if (!identityProven) {
     let listed: ListedContainer[]
     try {
@@ -372,7 +390,30 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
     // be faked is a file we write into DATA_PATH that the daemon then finds in that container at the
     // same path. With that proof the source comparison below must not decide (it cannot tell a
     // symlinked or host-bind-mounted data directory from a different one); without it, it does.
-    identityProven = listed.some((c) => c?.Id === fullId) && (await visible(fullId, dataPath))
+    const rootProven = listed.some((c) => c?.Id === fullId) && (await visible(fullId, dataPath))
+    // The /etc files and the DATA_PATH root are all a forged identity can get right. Without a layer
+    // proof, every own mount below DATA_PATH must be the very directory the inspected container sees
+    // there too, and a tmpfs it lists near DATA_PATH must be one we have: otherwise its Mounts, Tmpfs
+    // and rides-along answers describe somebody else's mounts.
+    if (rootProven) {
+      const below = ownMounts.filter((m) => m.point !== dataPath && isUnder(m.point, dataPath) && !isRuntimeMount(m.point))
+      if (below.length > 32) {
+        return unverified('more than 32 mounts below DATA_PATH, so this process cannot be told apart from another container')
+      }
+      for (const m of below) {
+        if (!(await visible(fullId, m.point))) {
+          return unverified(
+            `container ${id.slice(0, 12)} does not see ${m.point} as the directory this process has there, so it is not provably the container this process runs in ` +
+              `(\`network_mode: container:<x>\` or a forged /etc/hostname?). Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
+          )
+        }
+      }
+      const foreignTmpfs = tmpfsPaths.find((t) => near(t) && !own.includes(t))
+      if (foreignTmpfs) {
+        return unverified(`the Docker API answer lists a tmpfs at ${foreignTmpfs} that this process does not have`)
+      }
+    }
+    identityProven = rootProven
   }
   // Source check: only when identity is not proven. mountinfo field 4 is the directory after the
   // kernel resolved symlinks and host binds; `Source` is the path as the operator wrote it.

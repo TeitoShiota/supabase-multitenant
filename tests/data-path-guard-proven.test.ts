@@ -31,7 +31,7 @@ function deps(mountinfo: string, list: unknown, hostname = SELF.slice(0, 12)): G
     hostname: () => hostname,
     inspect: async () => answer,
     listContainers: async () => list as never,
-    visibleToDaemon: async () => true,
+    visibleToDaemon: async (_id: string, p: string) => !['/tmp', '/var/tmp', '/app', '/root', '/home', '/opt'].includes(p),
   } as unknown as GuardDeps
 }
 

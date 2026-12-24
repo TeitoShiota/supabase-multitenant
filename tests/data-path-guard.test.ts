@@ -36,7 +36,7 @@ function inContainer(
     },
     hostname: () => ID.slice(0, 12),
     listContainers: async () => [{ Id: ID, Names: ['/panel'], HostConfig: { NetworkMode: 'bridge' } }],
-    visibleToDaemon: async () => true,
+    visibleToDaemon: async (_id: string, p: string) => !['/tmp', '/var/tmp', '/app', '/root', '/home', '/opt'].includes(p),
     inspect: async (id) => {
       inspected.push(id)
       if (container instanceof Error) throw container

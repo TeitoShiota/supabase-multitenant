@@ -27,7 +27,7 @@ function deps(container: InspectedContainer, env: Record<string, string | undefi
     readFile: () => mountinfoFor(ID, container),
     hostname: () => 'panel',
     listContainers: async () => [{ Id: ID, Names: ['/panel'], HostConfig: { NetworkMode: 'bridge' } }],
-    visibleToDaemon: async () => true,
+    visibleToDaemon: async (_id: string, p: string) => !['/tmp', '/var/tmp', '/app', '/root', '/home', '/opt'].includes(p),
     inspect: async () => {
       d.calls++
       return container

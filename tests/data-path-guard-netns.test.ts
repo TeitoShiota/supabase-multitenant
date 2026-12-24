@@ -16,7 +16,7 @@ function deps(answer: InspectedContainer, mountinfo: string): GuardDeps {
     },
     hostname: () => ID.slice(0, 12),
     listContainers: async () => [{ Id: ID, Names: ['/panel'], HostConfig: { NetworkMode: 'bridge' } }],
-    visibleToDaemon: async () => true,
+    visibleToDaemon: async (_id: string, p: string) => !['/tmp', '/var/tmp', '/app', '/root', '/home', '/opt'].includes(p),
     inspect: async () => answer,
   }
 }
