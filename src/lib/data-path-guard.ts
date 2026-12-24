@@ -18,7 +18,7 @@
  * setups that know better (e.g. a remote daemon with its own path mapping).
  */
 import * as crypto from 'crypto'
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
+import { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'fs'
 import * as http from 'http'
 import * as os from 'os'
 import * as path from 'path'
@@ -63,6 +63,12 @@ export interface GuardDeps {
    * is the directory we write to. Absent or false: not proven, and the bind source comparison decides.
    */
   visibleToDaemon?: (containerId: string, dataPath: string) => Promise<boolean>
+  /**
+   * Resolve every symlink of a path (`fs.realpathSync`), throwing when it cannot. The layer proof
+   * needs it: a layer directory that is a symlink into a bind mount would put the nonce in the
+   * bind's host directory, where another container can see it too. Absent: paths are used as given.
+   */
+  realpath?: (p: string) => string
 }
 
 /** One entry of `GET /containers/json`. Only the fields the guard reads. */
@@ -342,9 +348,22 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
   const answeredFullId = typeof container?.Id === 'string' ? container.Id.toLowerCase() : ''
   const proofId = id.length === 64 ? id : /^[0-9a-f]{64}$/.test(answeredFullId) && answeredFullId.startsWith(id) ? answeredFullId : null
   if (!identityProven && proofId) {
-    for (const dir of LAYER_DIRS) {
-      if (ownMounts.some((m) => isUnder(dir, m.point))) continue
-      if (await visible(proofId, dir)) {
+    for (const layerDir of LAYER_DIRS) {
+      // Only a directory that REALLY lies in our writable layer proves anything: resolve every
+      // symlink (ancestors too) and refuse a dir that ends at or below a mount of ours. A dir that
+      // cannot be resolved gives no proof. It is resolved again afterwards, so a link swapped while
+      // the daemon was asked does not count either.
+      const resolveLayer = (): string | null => {
+        try {
+          const r = deps.realpath ? deps.realpath(layerDir) : layerDir
+          return typeof r === 'string' && path.posix.isAbsolute(r) ? r : null
+        } catch {
+          return null
+        }
+      }
+      const dir = resolveLayer()
+      if (dir === null || ownMounts.some((m) => isUnder(dir, m.point))) continue
+      if ((await visible(proofId, dir)) && resolveLayer() === dir) {
         identityProven = true
         break
       }
@@ -582,6 +601,7 @@ function realDeps(): GuardDeps {
     inspect: dockerInspect({ dockerHost: process.env.DOCKER_HOST }),
     listContainers: dockerList({ dockerHost: process.env.DOCKER_HOST }),
     visibleToDaemon: dockerVisibleToDaemon({ dockerHost: process.env.DOCKER_HOST }),
+    realpath: (p) => realpathSync(p),
   }
 }
 
