@@ -72,7 +72,7 @@ describe('saveMfa', () => {
     expect(env).not.toContain('PHONE')
 
     const compose = await fsp.readFile(path.join(docker(), 'docker-compose.yml'), 'utf8')
-    expect(compose).toContain('GOTRUE_MFA_PHONE_ENROLL_ENABLED: ${GOTRUE_MFA_PHONE_ENROLL_ENABLED:-false}')
+    expect(compose).toContain('GOTRUE_MFA_PHONE_ENROLL_ENABLED: ${GOTRUE_MFA_PHONE_ENROLL_ENABLED:-${MFA_PHONE_ENROLL_ENABLED:-false}}')
 
     expect(mocks.recreate).toHaveBeenCalledTimes(1)
     expect(mocks.recreate.mock.calls[0].slice(0, 2)).toEqual([docker(), ['auth']])

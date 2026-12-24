@@ -143,16 +143,23 @@ export function ensureAuthProviderEnv(composeContent: string): string {
  * Add `KEY: value` lines to the `environment:` block of the `auth` service for keys that have no
  * active line there (a commented-out line counts as missing). Only that block is touched.
  */
-function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string]>): string {
+/** The `auth:` service block of a compose file: where it starts, ends and its text. */
+function authServiceBlock(composeContent: string): { start: number; end: number; block: string } | null {
   const serviceMatch = composeContent.match(/^([ \t]*)auth:[ \t]*$/m)
-  if (!serviceMatch) return composeContent
+  if (!serviceMatch) return null
 
   const serviceIndent = serviceMatch[1]
-  const blockStart = (serviceMatch.index ?? 0) + serviceMatch[0].length
-  const rest = composeContent.slice(blockStart)
+  const start = (serviceMatch.index ?? 0) + serviceMatch[0].length
+  const rest = composeContent.slice(start)
   const endMatch = rest.match(new RegExp(`\\n${serviceIndent}\\S|\\n\\S`))
-  const blockEnd = endMatch?.index !== undefined ? blockStart + endMatch.index : composeContent.length
-  const block = composeContent.slice(blockStart, blockEnd)
+  const end = endMatch?.index !== undefined ? start + endMatch.index : composeContent.length
+  return { start, end, block: composeContent.slice(start, end) }
+}
+
+function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string]>): string {
+  const found = authServiceBlock(composeContent)
+  if (!found) return composeContent
+  const { start: blockStart, block } = found
 
   const environmentMatch = block.match(/^([ \t]*)environment:[ \t]*$/m)
   if (!environmentMatch) return composeContent // not a GoTrue block we understand; leave it alone
@@ -172,7 +179,7 @@ function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string
 /**
  * Multi-factor authentication for a project's Auth service (GoTrue).
  *
- * TOTP is what an app like TMS uses (enrol a factor, verify a code at login). Phone MFA needs an SMS
+ * TOTP is what a typical app uses (enrol a factor, verify a code at login). Phone MFA needs an SMS
  * provider the panel does not configure, so it is shown but never switched on from here: the compose
  * keeps it `false` and nothing in this module writes it.
  */
@@ -205,10 +212,20 @@ export interface MfaView extends MfaSettings {
   phoneEnabled: boolean
 }
 
+/** strconv.ParseBool, which is how GoTrue reads every boolean setting. */
 function readBool(value: string | undefined, fallback: boolean): boolean {
-  if (value === 'true') return true
-  if (value === 'false') return false
+  if (value === undefined) return fallback
+  if (['1', 't', 'T', 'TRUE', 'true', 'True'].includes(value)) return true
+  if (['0', 'f', 'F', 'FALSE', 'false', 'False'].includes(value)) return false
   return fallback
+}
+
+/** The panel's own variable, else the stock template's `MFA_*` one an operator may have set by hand. */
+function mfaRaw(env: Record<string, string>, key: string): string | undefined {
+  const own = env[key]
+  if (own !== undefined && own !== '') return own
+  const legacy = env[key.replace(/^GOTRUE_/, '')]
+  return legacy === '' ? undefined : legacy
 }
 
 function readFactors(value: string | undefined): number {
@@ -220,10 +237,11 @@ function readFactors(value: string | undefined): number {
 /** The project's MFA settings from its environment; anything missing or malformed reads as the default. */
 export function mfaView(env: Record<string, string>): MfaView {
   return {
-    totpEnrollEnabled: readBool(env[mfaKeys.totpEnroll], MFA_DEFAULTS.totpEnrollEnabled),
-    totpVerifyEnabled: readBool(env[mfaKeys.totpVerify], MFA_DEFAULTS.totpVerifyEnabled),
-    maxEnrolledFactors: readFactors(env[mfaKeys.maxFactors]),
-    phoneEnabled: env[mfaKeys.phoneEnroll] === 'true' || env[mfaKeys.phoneVerify] === 'true',
+    totpEnrollEnabled: readBool(mfaRaw(env, mfaKeys.totpEnroll), MFA_DEFAULTS.totpEnrollEnabled),
+    totpVerifyEnabled: readBool(mfaRaw(env, mfaKeys.totpVerify), MFA_DEFAULTS.totpVerifyEnabled),
+    maxEnrolledFactors: readFactors(mfaRaw(env, mfaKeys.maxFactors)),
+    phoneEnabled:
+      readBool(mfaRaw(env, mfaKeys.phoneEnroll), false) || readBool(mfaRaw(env, mfaKeys.phoneVerify), false),
   }
 }
 
@@ -281,18 +299,30 @@ export function mfaEnvEntries(settings: MfaSettings): Record<string, string> {
  * `GOTRUE_MFA_*` names, with GoTrue's defaults and phone MFA off. Idempotent; never overwrites a
  * hand-edited line.
  *
- * The one line it does rewrite is the stock template's `GOTRUE_MFA_X: ${MFA_X}` when that has been
- * uncommented: it reads a variable the panel never writes, so the panel's setting would be ignored.
+ * The one line it does rewrite is the stock template's `GOTRUE_MFA_X: ${MFA_X}` (once uncommented)
+ * for the five variables the panel manages, inside the auth service only. That line reads a variable
+ * the panel never writes, so the panel's setting would be ignored. The old variable stays as the
+ * fallback, `${GOTRUE_MFA_X:-${MFA_X:-default}}`, so a value an operator set there keeps applying until
+ * the panel saves its own. Other MFA settings (expiry durations, WebAuthn) are left alone.
  */
 export function ensureAuthMfaEnv(composeContent: string): string {
-  const stock = composeContent.replace(
-    /^([ \t]+)(GOTRUE_MFA_[A-Z_]+):[ \t]*\$\{MFA_[A-Z_]+\}[ \t]*$/gm,
-    (_m, indent: string, key: string) => `${indent}${key}: \${${key}:-${mfaComposeDefault(key)}}`
+  const found = authServiceBlock(composeContent)
+  if (!found) return composeContent
+  const managed = Object.values(mfaKeys).join('|')
+  const stockLine = new RegExp(`^([ \\t]+)(${managed}):[ \\t]*\\$\\{(MFA_[A-Z_]+)\\}[ \\t]*$`, 'gm')
+  const block = found.block.replace(
+    stockLine,
+    (_m, indent: string, key: string, legacy: string) => `${indent}${key}: ${mfaComposeValue(key, legacy)}`
   )
+  const stock = composeContent.slice(0, found.start) + block + composeContent.slice(found.end)
   return addMissingAuthEnv(
     stock,
-    Object.values(mfaKeys).map((key): [string, string] => [key, '${' + key + ':-' + mfaComposeDefault(key) + '}'])
+    Object.values(mfaKeys).map((key): [string, string] => [key, mfaComposeValue(key, key.replace(/^GOTRUE_/, ''))])
   )
+}
+
+function mfaComposeValue(key: string, legacy: string): string {
+  return '${' + key + ':-${' + legacy + ':-' + mfaComposeDefault(key) + '}}'
 }
 
 function mfaComposeDefault(key: string): string {

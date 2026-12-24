@@ -160,11 +160,11 @@ describe('ensureAuthMfaEnv', () => {
   it('adds the MFA variables to the auth service only, with GoTrue defaults and phone off', () => {
     const out = ensureAuthMfaEnv(COMPOSE)
     const [auth, rest] = out.split('  rest:')
-    expect(auth).toContain('      GOTRUE_MFA_TOTP_ENROLL_ENABLED: ${GOTRUE_MFA_TOTP_ENROLL_ENABLED:-true}')
-    expect(auth).toContain('      GOTRUE_MFA_TOTP_VERIFY_ENABLED: ${GOTRUE_MFA_TOTP_VERIFY_ENABLED:-true}')
-    expect(auth).toContain('      GOTRUE_MFA_MAX_ENROLLED_FACTORS: ${GOTRUE_MFA_MAX_ENROLLED_FACTORS:-10}')
-    expect(auth).toContain('      GOTRUE_MFA_PHONE_ENROLL_ENABLED: ${GOTRUE_MFA_PHONE_ENROLL_ENABLED:-false}')
-    expect(auth).toContain('      GOTRUE_MFA_PHONE_VERIFY_ENABLED: ${GOTRUE_MFA_PHONE_VERIFY_ENABLED:-false}')
+    expect(auth).toContain('      GOTRUE_MFA_TOTP_ENROLL_ENABLED: ${GOTRUE_MFA_TOTP_ENROLL_ENABLED:-${MFA_TOTP_ENROLL_ENABLED:-true}}')
+    expect(auth).toContain('      GOTRUE_MFA_TOTP_VERIFY_ENABLED: ${GOTRUE_MFA_TOTP_VERIFY_ENABLED:-${MFA_TOTP_VERIFY_ENABLED:-true}}')
+    expect(auth).toContain('      GOTRUE_MFA_MAX_ENROLLED_FACTORS: ${GOTRUE_MFA_MAX_ENROLLED_FACTORS:-${MFA_MAX_ENROLLED_FACTORS:-10}}')
+    expect(auth).toContain('      GOTRUE_MFA_PHONE_ENROLL_ENABLED: ${GOTRUE_MFA_PHONE_ENROLL_ENABLED:-${MFA_PHONE_ENROLL_ENABLED:-false}}')
+    expect(auth).toContain('      GOTRUE_MFA_PHONE_VERIFY_ENABLED: ${GOTRUE_MFA_PHONE_VERIFY_ENABLED:-${MFA_PHONE_VERIFY_ENABLED:-false}}')
     expect(rest).not.toContain('GOTRUE_MFA')
   })
 
@@ -190,7 +190,7 @@ describe('ensureAuthMfaEnv', () => {
     )
     const out = ensureAuthMfaEnv(uncommented)
     expect(out.match(/^\s*GOTRUE_MFA_TOTP_ENROLL_ENABLED:/gm)).toHaveLength(1)
-    expect(out).toContain('GOTRUE_MFA_TOTP_ENROLL_ENABLED: ${GOTRUE_MFA_TOTP_ENROLL_ENABLED:-true}')
+    expect(out).toContain('GOTRUE_MFA_TOTP_ENROLL_ENABLED: ${GOTRUE_MFA_TOTP_ENROLL_ENABLED:-${MFA_TOTP_ENROLL_ENABLED:-true}}')
     expect(out).not.toContain('${MFA_TOTP_ENROLL_ENABLED}')
   })
 
