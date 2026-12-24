@@ -451,5 +451,79 @@ eq "corrupt index: nothing created" no "$([ -e "$tmp/r4d/data" ] && echo yes || 
 eq "corrupt index: no docker build" 0 "$(grep -c 'DOCKER build' "$STUB_LOG" || true)"
 cp "$tmp/index.bak" "$REPO/.git/index"
 
+# === reviewer attacks (smt-reviewer, rounds 4-5): foreign git env, odd repo paths, bad build output ===
+own="ail/supabase-multitenant:$(gitc rev-parse --short=12 HEAD)"
+git -C "$OTHER" add -A
+git -C "$OTHER" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm clean
+other="ail/supabase-multitenant:$(git -C "$OTHER" rev-parse --short=12 HEAD)"
+
+# RA1: GIT_DIR/GIT_WORK_TREE of another repo in the env (git hooks export these)
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra1/data" GIT_DIR="$OTHER/.git" GIT_WORK_TREE="$OTHER" run_in "$tmp/nogit" up
+eq "RA1 GIT_DIR+GIT_WORK_TREE of another repo: never builds it" 0 "$(built "$other")"
+eq "RA1 builds own HEAD or refuses" ok "$( if { [ "$rc" = 0 ] && [ "$(built "$own")" = 1 ]; } || [ "$rc" = 1 ]; then echo ok; else echo bad; fi)"
+
+# RA1b: only GIT_DIR
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra1b/data" GIT_DIR="$OTHER/.git" run_in "$tmp/nogit" up
+eq "RA1b GIT_DIR only: never builds the env's repo" 0 "$(built "$other")"
+
+# RA1c: GIT_DIR+GIT_WORK_TREE of a clean clone of the SAME repo, one commit ahead
+CL="$tmp/clone"; git clone -q "$REPO" "$CL"
+git -C "$CL" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m ahead
+clone="ail/supabase-multitenant:$(git -C "$CL" rev-parse --short=12 HEAD)"
+clsnap() { (cd "$CL" && { git config --local --list; cat .git/info/sparse-checkout 2>/dev/null; ls -A; } | sha256sum); }
+clbefore=$(clsnap)
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra1c/data" GIT_DIR="$CL/.git" GIT_WORK_TREE="$CL" run_in "$tmp/nogit" up
+eq "RA1c GIT_DIR+GIT_WORK_TREE of a clone: never builds the clone" 0 "$(built "$clone")"
+eq "RA1c the repo named by GIT_DIR is left untouched (config, sparse-checkout, files)" "$clbefore" "$(clsnap)"
+[ "$clbefore" = "$(clsnap)" ] || { echo "RA1c clone after up:"; (cd "$CL" && git config --local --get remote.origin.url; ls -A); }
+# RA1d: GIT_INDEX_FILE of another repo (exported to every commit hook) must not blind the dirty check
+echo dirt >"$REPO/dirty-r4"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra1d/data" GIT_INDEX_FILE="$OTHER/.git/index" run_in "$tmp/nogit" up
+eq "RA1d foreign GIT_INDEX_FILE: dirty tree still refused" 1 "$rc"
+rm -f "$REPO/dirty-r4"
+# RA1e: core already seeded by a normal up; second up with GIT_DIR+GIT_WORK_TREE of the clone
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra1e/data" run_in "$tmp/nogit" up
+eq "RA1e first (normal) up ok" 0 "$rc"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra1e/data" GIT_DIR="$CL/.git" GIT_WORK_TREE="$CL" run_in "$tmp/nogit" up
+eq "RA1e git env of a clone: never builds the clone" 0 "$(built "$clone")"
+eq "RA1e git env of a clone: builds own HEAD or refuses" ok "$( if { [ "$rc" = 0 ] && [ "$(built "$own")" = 1 ]; } || [ "$rc" = 1 ]; then echo ok; else echo bad; fi)"
+# RA1f: GIT_DIR+GIT_WORK_TREE of a committed repo WITHOUT an origin remote (e.g. a fresh local repo):
+# up must not turn it into a sparse, promisor clone of supabase or touch its working tree.
+V="$tmp/victim"; mkdir -p "$V/src" "$V/scripts"; cp "$REPO/scripts/ail-build-image.sh" "$V/scripts/"
+echo keep >"$V/src/app.ts"; echo r >"$V/README"
+git -C "$V" init -q; git -C "$V" add -A; git -C "$V" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm v
+vsnap() { (cd "$V" && { git config --local --list; cat .git/info/sparse-checkout 2>/dev/null; find . -path ./.git -prune -o -type f -print | sort; } | sha256sum); }
+vbefore=$(vsnap)
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra1f/data" GIT_DIR="$V/.git" GIT_WORK_TREE="$V" run_in "$tmp/nogit" up
+eq "RA1f repo named by GIT_DIR untouched by up (config, sparse-checkout, files)" "$vbefore" "$(vsnap)"
+[ "$vbefore" = "$(vsnap)" ] || { echo "RA1f victim after up: remote=$(git -C "$V" config --get remote.origin.url) sparse=$(tr '\n' ' ' <"$V/.git/info/sparse-checkout" 2>/dev/null) files: $(find "$V" -mindepth 1 -maxdepth 1 -printf '%f ')"; }
+eq "RA1f never builds the victim repo" 0 "$(built "ail/supabase-multitenant:$(git -C "$V" rev-parse --short=12 HEAD)")"
+
+# RA2: repo path with a space
+SP="$tmp/sp ace/repo"; mkdir -p "$(dirname "$SP")"; cp -a "$REPO" "$SP"
+P0=$P; P="$SP/scripts/ail-preview/preview.sh"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra2/data" run_in "$tmp/nogit" up
+eq "RA2 repo path with a space: up ok" 0 "$rc"
+
+# RA3: preview.sh via a symlink outside the repo
+mkdir -p "$tmp/bin2"; ln -sf "$P0" "$tmp/bin2/smt-preview.sh"; P="$tmp/bin2/smt-preview.sh"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra3/data" run_in "$tmp/nogit" up
+eq "RA3 symlinked script: builds own HEAD, or refuses before creating anything" ok "$( if { [ "$rc" = 0 ] && [ "$(built "$own")" = 1 ]; } || { [ "$rc" != 0 ] && [ ! -e "$tmp/ra3/data" ]; }; then echo ok; else echo bad; fi)"
+P=$P0
+
+# RA4: build script emits a different tag -> must die before compose up
+cp "$REPO/scripts/ail-build-image.sh" "$tmp/bis.bak"
+printf '#!/bin/bash\necho ail/supabase-multitenant:deadbeefdead\n' >"$REPO/scripts/ail-build-image.sh"; gitc commit -qam evil
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra4/data" run_in "$tmp/nogit" up
+eq "RA4 wrong tag from build script refused" 1 "$rc"
+eq "RA4 no compose up with the wrong tag" 0 "$(grep -c 'DOCKER compose .* up' "$STUB_LOG" || true)"
+
+# RA5: build script fails (exit 1) after printing the right tag: pipefail through `| tail -n1`
+printf '#!/bin/bash\ngit rev-parse --short=12 HEAD | sed "s|^|ail/supabase-multitenant:|"; exit 1\n' >"$REPO/scripts/ail-build-image.sh"; gitc commit -qam failing
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/ra5/data" run_in "$tmp/nogit" up
+eq "RA5 failing build script refused" 1 "$rc"
+eq "RA5 no compose up" 0 "$(grep -c 'DOCKER compose .* up' "$STUB_LOG" || true)"
+cp "$tmp/bis.bak" "$REPO/scripts/ail-build-image.sh"; gitc commit -qam restore
+
 echo "selftest-cli: $pass passed, $fail failed"
 [ "$fail" = 0 ]
