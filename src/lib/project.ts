@@ -12,6 +12,7 @@ import { mergeEnvFile } from './env-file'
 import { removeProjectTraefikConfig } from './traefik'
 import { getCoreBasePath, getProjectsBasePath } from './paths'
 import { composeEnv } from './compose-env'
+import { tenantNetwork } from './tenant-gateway-apply'
 import { ensureCoreSeeded } from './core-seed'
 import { ensureTenantPostgresPassword } from './tenant-db-auth'
 import { ensurePublicSchemaGrants } from './tenant-schema-grants'
@@ -168,6 +169,88 @@ export async function initializeSupabaseCore() {
   }
 }
 
+/** What one `createProject` call has made so far, and therefore what it may remove again. */
+export interface CreatedProjectResources {
+  id: string
+  slug: string
+  projectDir: string
+}
+
+/**
+ * Undo a failed `createProject`: stop and remove whatever compose started, drop the project
+ * network, the router file, the project folder and the database row (its env rows cascade).
+ *
+ * Without it a failed create leaves half a project behind, and since the slug is never reused the
+ * leftovers cannot be retried over: they have to be found and deleted by hand.
+ *
+ * Every step runs even if an earlier one failed, and nothing here throws: a rollback error is
+ * logged and must never replace the error the caller is about to report. Returns the names of the
+ * steps that failed, so a caller or test can tell a clean rollback from a partial one.
+ */
+export async function rollbackFailedCreate(created: CreatedProjectResources): Promise<string[]> {
+  const { id, slug, projectDir } = created
+  const failed: string[] = []
+  const step = async (label: string, run: () => Promise<unknown>) => {
+    try {
+      await run()
+    } catch (error) {
+      failed.push(label)
+      console.error(`Rollback of failed project ${slug}: ${label} failed:`, error)
+    }
+  }
+
+  // The folder is removed recursively below, so refuse anything that is not a folder named after
+  // the slug directly inside the projects directory. The slug is derived from user input.
+  const resolved = path.resolve(projectDir)
+  const safeFolder =
+    // createProject's own alphabet. A leading '-' is possible there (name '../x'), so it is allowed
+    // here too: the folder exists and must go, and every command below passes the slug after `--`.
+    /^[a-z0-9-]+$/.test(slug) &&
+    path.dirname(resolved) === path.resolve(getProjectsBasePath()) &&
+    path.basename(resolved) === slug
+
+  if (!safeFolder) {
+    console.error(`Rollback of failed project ${slug}: refusing to touch unexpected path ${projectDir}`)
+    failed.push('project folder')
+  } else {
+    const dockerDir = path.join(resolved, 'docker')
+
+    await step('compose down', async () => {
+      // No compose file means compose never started anything from this folder.
+      const hasCompose = await fs.access(path.join(dockerDir, 'docker-compose.yml')).then(
+        () => true,
+        () => false,
+      )
+      if (!hasCompose) return
+      await execAsync('docker compose down --volumes --remove-orphans', {
+        cwd: dockerDir,
+        env: await composeEnv(dockerDir),
+        timeout: 120000,
+        maxBuffer: 1024 * 1024 * 5,
+      })
+    })
+
+    // `down` removes the network when it works; this covers a failed `down`. Already gone is the
+    // normal case and not an error.
+    await step('network remove', async () => {
+      try {
+        await execAsync(`docker network rm -- ${tenantNetwork(slug)}`, { timeout: 30000 })
+      } catch (error) {
+        const text = error instanceof Error ? error.message : String(error)
+        if (!/no such network|not found/i.test(text)) throw error
+      }
+    })
+
+    await step('router file', () => removeTenantRouterFile(slug))
+    await step('project folder', () => fs.rm(resolved, { recursive: true, force: true }))
+  }
+
+  // The row is dropped even when the folder was refused: it is this call's own.
+  await step('database row', () => prisma.project.delete({ where: { id } }))
+
+  return failed
+}
+
 export async function createProject(
   name: string,
   userId: string,
@@ -189,6 +272,7 @@ export async function createProject(
     enabledServices?: string[]
   } = {},
 ) {
+  let created: CreatedProjectResources | null = null
   try {
     const requestedRaw = [...new Set(options.enabledServices ?? [])]
     const unknownOptional = requestedRaw.filter((s) => !PER_PROJECT_OPTIONAL.includes(s as OptionalService))
@@ -220,8 +304,13 @@ export async function createProject(
       },
     })
 
-    // Create project directory
+    // From here on this call owns the row, the folder and anything compose starts, and a failure
+    // below rolls all of it back. Nothing before this point may be rolled back: a failed `create`
+    // (slug collision) must never delete another project's folder.
     const projectDir = path.join(getProjectsBasePath(), slug)
+    created = { id: project.id, slug, projectDir }
+
+    // Create project directory
     const coreDockerDir = path.join(getCoreBasePath(), 'docker')
 
     // Copy docker folder from supabase-core
@@ -419,7 +508,10 @@ export async function createProject(
     return { success: true, project }
   } catch (error) {
     console.error('Failed to create project:', error)
-    return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
+    // Capture the message first: nothing the rollback does may change what the user is told.
+    const message = error instanceof Error ? error.message : 'Unknown error'
+    if (created) await rollbackFailedCreate(created)
+    return { success: false, error: message }
   }
 }
 
