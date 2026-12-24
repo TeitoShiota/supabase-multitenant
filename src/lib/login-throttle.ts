@@ -59,7 +59,9 @@ export interface AttemptResult {
  * addresses without the server secret. The secret is optional so tests and fresh installs work.
  */
 export function throttleKey(kind: ThrottleKind, identifier: string): string {
-  const secret = process.env.AUTH_SECRET || process.env.NEXTAUTH_SECRET || ''
+  // Same chain as the session secret in src/auth.ts.
+  const secret =
+    process.env.AUTH_SECRET || process.env.NEXTAUTH_SECRET || process.env.SERVICE_PASSWORD_NEXTAUTHSECRET || ''
   return `${kind}:${createHmac('sha256', secret).update(`${kind}\0${identifier}`).digest('hex')}`
 }
 
