@@ -27,12 +27,33 @@ afterEach(() => {
 })
 
 describe('startup hook', () => {
-  it('refuses to start the server when the data path is wrong, before anything else runs', async () => {
+  // Next's standalone server catches whatever register() throws ("Failed to prepare server") and
+  // keeps answering 500, so a throw alone is not a refusal to start: the process must exit.
+  it('exits the process non-zero, naming the paths, when the data path is wrong; nothing else starts', async () => {
     vi.stubEnv('NEXT_RUNTIME', 'nodejs')
-    verify.mockRejectedValue(new Error('DATA_PATH /srv/smt is not visible'))
+    const { DataPathError } = await import('../src/lib/data-path-guard')
+    verify.mockRejectedValue(new DataPathError('DATA_PATH /srv/smt is not visible'))
+    const err = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const exit = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`exit:${code}`)
+    }) as never)
     const { register } = await import('../src/instrumentation')
-    await expect(register()).rejects.toThrow(/DATA_PATH \/srv\/smt/)
+    await expect(register()).rejects.toThrow('exit:1')
+    expect(exit).toHaveBeenCalledWith(1)
+    expect(err.mock.calls.flat().join(' ')).toMatch(/DATA_PATH \/srv\/smt is not visible/)
     expect(started).toEqual([])
+    exit.mockRestore()
+    err.mockRestore()
+  })
+
+  it('does not exit on an unexpected error from the guard itself (it still propagates)', async () => {
+    vi.stubEnv('NEXT_RUNTIME', 'nodejs')
+    verify.mockRejectedValue(new Error('boom'))
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    const { register } = await import('../src/instrumentation')
+    await expect(register()).rejects.toThrow('boom')
+    expect(exit).not.toHaveBeenCalled()
+    exit.mockRestore()
   })
 
   it('starts the housekeeping when the data path is fine', async () => {

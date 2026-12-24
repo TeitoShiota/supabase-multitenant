@@ -74,9 +74,28 @@ const DEFAULT_SOCKET = '/var/run/docker.sock'
  * hex before they go into an API path.
  */
 export function findSelfContainerId(mountinfo: string, hostname: string): string | null {
-  const fromMounts = /\/docker\/containers\/([0-9a-f]{64})\//.exec(mountinfo)
-  if (fromMounts) return fromMounts[1]
+  // Only the files Docker itself places in the container's own directory count: a bind of ANOTHER
+  // container's directory (a log shipper) has a different mount point. Field 4 is the path inside
+  // the source filesystem, so with a data-root on its own disk or at a custom path it reads
+  // `/containers/<id>/hostname` without any `/docker/` in front.
+  for (const line of mountinfo.split('\n')) {
+    const fields = line.split(' ')
+    if (!OWN_CONTAINER_FILES.has(fields[4] ?? '')) continue
+    const m = CONTAINER_DIR.exec(fields[3] ?? '')
+    if (m) return m[1]
+  }
   return HEX_ID.test(hostname) ? hostname : null
+}
+
+const OWN_CONTAINER_FILES = new Set(['/etc/hostname', '/etc/hosts', '/etc/resolv.conf'])
+const CONTAINER_DIR = /(?:^|\/)containers\/([0-9a-f]{64})\//
+
+/** True when mountinfo shows Docker's per-container files, i.e. this process runs in a container. */
+function hasContainerFiles(mountinfo: string): boolean {
+  return mountinfo.split('\n').some((line) => {
+    const fields = line.split(' ')
+    return OWN_CONTAINER_FILES.has(fields[4] ?? '') && CONTAINER_DIR.test(fields[3] ?? '')
+  })
 }
 
 /** Absolute, normalised, no trailing slash. */
@@ -108,7 +127,7 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
     // no /proc (not Linux): the .dockerenv test below still decides
   }
   const inContainer =
-    deps.exists('/.dockerenv') || deps.exists('/run/.containerenv') || /\/docker\/containers\/[0-9a-f]{64}\//.test(mountinfo)
+    deps.exists('/.dockerenv') || deps.exists('/run/.containerenv') || hasContainerFiles(mountinfo)
   if (!inContainer) return { status: 'ok', reason: 'not-in-container', dataPath }
 
   const mismatch = (detail: string): GuardResult => ({

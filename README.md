@@ -184,6 +184,8 @@ The installation script will:
 
 After installation, access `http://YOUR_SERVER_IP:3000` to create your admin account.
 
+> **Upgrading an existing `install.sh` install:** older versions mounted `${DATA_PATH}/core:/data/core` and `${DATA_PATH}/projects:/data/projects` with `DATA_PATH=/data` inside the panel container. The panel now refuses to start with that layout (see the same-path rule under [Docker](#docker) below). Re-run `sh install.sh`: it rewrites `docker-compose.yml` with `${DATA_PATH}:${DATA_PATH}` and `DATA_PATH=<host path>`, and `docker compose up -d` recreates the panel. Nothing on disk moves, because the files already live under that host directory. If you start the panel any other way (your own compose file, `docker run`, Coolify), change the mount to the same path inside and outside, or the container exits at start with a message naming both paths.
+
 ### Local Development
 
 For local development setup, see the [Testing Guide](docs/TESTING.md).

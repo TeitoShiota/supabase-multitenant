@@ -3,6 +3,7 @@ import * as path from 'path'
 import { exec } from 'child_process'
 import { promisify } from 'util'
 import { prisma } from './db'
+import { DataPathError } from './data-path-guard'
 import { writeSecretFile } from './secret-file'
 import { storageEnvVars } from './storage-env'
 import { studioNameEnv } from './studio-names'
@@ -816,6 +817,9 @@ export async function deleteProject(projectId: string) {
         maxBuffer: 1024 * 1024 * 5 // 5MB buffer
       })
     } catch (dockerError) {
+      // A refusal by the data-path guard is not "containers not running": nothing was stopped, so
+      // removing the directory and the row now would orphan a live stack. Abort the delete.
+      if (dockerError instanceof DataPathError) throw dockerError
       console.warn('Failed to stop Docker containers (they may not be running):', dockerError)
       // Continue with deletion even if Docker cleanup fails
     }
