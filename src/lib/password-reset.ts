@@ -1,6 +1,12 @@
 import { createHash, randomBytes } from 'crypto'
 import { prisma } from './db'
 import { hashPassword } from './auth'
+import { validateNewPassword } from './password-policy'
+
+// The policy moved to ./password-policy so the browser can import it without pulling in the
+// database; it is re-exported so existing callers keep working.
+export { MAX_PASSWORD_BYTES, MIN_PASSWORD_LENGTH, validateNewPassword } from './password-policy'
+export type { PasswordCheck } from './password-policy'
 
 /**
  * Password reset.
@@ -21,7 +27,6 @@ import { hashPassword } from './auth'
  */
 
 export const RESET_TTL_MINUTES = 60
-export const MIN_PASSWORD_LENGTH = 8
 
 /** The answer given to every request, so a caller cannot tell if it exists. */
 export const NEUTRAL_RESET_MESSAGE =
@@ -62,28 +67,6 @@ export function describeResetProblem(row: ResetLike | null, now: Date = new Date
     return 'This reset link has expired. Request a new one.'
   }
   return null
-}
-
-export interface PasswordCheck {
-  ok: boolean
-  reason?: string
-}
-
-/** Password policy, kept in one place so every entry point agrees. */
-export function validateNewPassword(password: unknown): PasswordCheck {
-  if (typeof password !== 'string' || password.length === 0) {
-    return { ok: false, reason: 'A password is required.' }
-  }
-  if (password.trim().length === 0) {
-    return { ok: false, reason: 'A password cannot be only whitespace.' }
-  }
-  if (password.length < MIN_PASSWORD_LENGTH) {
-    return {
-      ok: false,
-      reason: `The password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
-    }
-  }
-  return { ok: true }
 }
 
 export function buildResetUrl(origin: string, token: string): string {

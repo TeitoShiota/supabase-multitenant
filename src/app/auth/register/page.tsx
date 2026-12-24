@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { validateNewPassword } from '@/lib/password-policy'
 
 export default function RegisterPage() {
   const [name, setName] = useState('')
@@ -71,8 +72,9 @@ export default function RegisterPage() {
       return
     }
 
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters long')
+    const policy = validateNewPassword(password)
+    if (!policy.ok) {
+      setError(policy.reason ?? 'Choose a different password')
       setLoading(false)
       return
     }
@@ -199,6 +201,7 @@ export default function RegisterPage() {
               <Input
                 id="email"
                 type="email"
+                autoComplete="email"
                 placeholder="Enter your email"
                 value={email}
                 onChange={handleEmailChange}
@@ -210,6 +213,7 @@ export default function RegisterPage() {
               <Input
                 id="password"
                 type="password"
+                autoComplete="new-password"
                 placeholder="Enter your password"
                 value={password}
                 onChange={handlePasswordChange}
@@ -221,6 +225,7 @@ export default function RegisterPage() {
               <Input
                 id="confirmPassword"
                 type="password"
+                autoComplete="new-password"
                 placeholder="Confirm your password"
                 value={confirmPassword}
                 onChange={handleConfirmPasswordChange}
