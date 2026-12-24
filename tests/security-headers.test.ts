@@ -87,19 +87,21 @@ describe('security headers (next.config.js)', () => {
     expect(c['img-src']).toEqual(expect.arrayContaining(["'self'", 'data:', 'https:']))
   })
 
-  it("does not put the panel's CSP/framing rules on Studio, which the gateway proxies", async () => {
-    const rs = await rules()
-    for (const key of ['Content-Security-Policy', 'X-Frame-Options']) {
-      const holders = rs.filter((r) => r.headers.some((h) => h.key === key))
-      expect(holders.length).toBeGreaterThan(0)
-      for (const r of holders) {
-        const missing = JSON.stringify(r.missing ?? [])
-        expect(missing, key).toMatch(/x-studio-gateway/i)
-        expect(r.source, key).not.toMatch(/^\/gateway/)
-      }
+  // Which paths the rules really match (including /gateway/studiox) is asserted against Next's own
+  // route matcher in login-hardening-attacks.test.ts.
+  it("keeps the panel's CSP off Studio, which the gateway proxies and which ships its own", async () => {
+    const holders = (await rules()).filter((r) => r.headers.some((h) => h.key === 'Content-Security-Policy'))
+    expect(holders.length).toBeGreaterThan(0)
+    for (const r of holders) expect(JSON.stringify(r.missing ?? [])).toMatch(/x-studio-gateway/i)
+  })
+
+  it('denies framing on every path, the Studio host included (no has/missing condition)', async () => {
+    const holders = (await rules()).filter((r) => r.headers.some((h) => h.key === 'X-Frame-Options'))
+    expect(holders.length).toBeGreaterThan(0)
+    for (const r of holders) {
+      expect(r.source).toBe('/:path*')
+      expect(r.has ?? []).toEqual([])
+      expect(r.missing ?? []).toEqual([])
     }
-    // And the path-based gateway entry is excluded as well.
-    const cspRule = rs.find((r) => r.headers.some((h) => h.key === 'Content-Security-Policy'))!
-    expect(cspRule.source).toMatch(/\?!gateway\/studio|gateway/)
   })
 })

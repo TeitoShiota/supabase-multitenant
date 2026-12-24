@@ -4,10 +4,13 @@
  * Everywhere: nosniff, a referrer policy and HSTS (browsers ignore HSTS over plain http, so local
  * http access keeps working).
  *
- * Panel pages only: a Content-Security-Policy and X-Frame-Options DENY. Studio is proxied through
- * the panel (path /gateway/studio/*, or a project's Studio host, where the proxy injects
- * x-studio-gateway) and ships its own scripts and framing needs, so it is excluded from both rules.
- * The panel itself never frames anything and is framed by nobody.
+ * Also everywhere: X-Frame-Options DENY. The panel frames nothing and is framed by nobody, and Studio
+ * (proxied through the panel under /gateway/studio/*, or on a project's Studio host where the proxy
+ * injects x-studio-gateway) sends DENY and frame-ancestors 'none' itself. The panel's own login and
+ * register pages are also served on the Studio host, so framing must stay denied there too.
+ *
+ * Panel pages only: a Content-Security-Policy. Studio ships its own scripts and policy, so the
+ * /gateway/studio/ subtree and requests carrying x-studio-gateway are excluded from that one rule.
  *
  * script-src keeps 'unsafe-inline' because Next injects inline bootstrap scripts and the root layout
  * sets the theme before paint; a nonce would force every page to render dynamically. Everything else
@@ -34,15 +37,14 @@ function securityHeaders() {
         { key: 'X-Content-Type-Options', value: 'nosniff' },
         { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
         { key: 'Strict-Transport-Security', value: 'max-age=31536000' },
+        { key: 'X-Frame-Options', value: 'DENY' },
       ],
     },
     {
-      source: '/((?!gateway/studio).*)',
+      // Anchored: /gateway/studiox and /gateway/studio-foo are panel paths and keep the CSP.
+      source: '/((?!gateway/studio(?:/|$)).*)',
       missing: [{ type: 'header', key: 'x-studio-gateway' }],
-      headers: [
-        { key: 'Content-Security-Policy', value: csp },
-        { key: 'X-Frame-Options', value: 'DENY' },
-      ],
+      headers: [{ key: 'Content-Security-Policy', value: csp }],
     },
   ]
 }
