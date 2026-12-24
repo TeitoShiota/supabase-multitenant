@@ -132,8 +132,14 @@ function bucket(raw: string): string | null {
  * on the left and the trustworthy one is on the right. `hops` is how many trusted proxies sit in
  * front of the panel (LOGIN_TRUSTED_PROXY_HOPS, default 1 = just the gateway). Anything that is not
  * an IP address yields null, and the email limit still applies without an IP.
+ *
+ * Caveat: this only holds when every request really passes through those proxies. A client that
+ * reaches the panel's port directly chooses X-Forwarded-For itself and can dodge the per-IP limit
+ * (the per-email limit is unaffected). Set LOGIN_TRUSTED_PROXY_HOPS=0 when no proxy is trusted: the
+ * forwarding headers are then ignored entirely and only the per-email limit applies.
  */
 export function clientIp(headers: Headers, hops = trustedProxyHops()): string | null {
+  if (hops === 0) return null
   const xff = headers.get('x-forwarded-for')
   if (xff !== null) {
     const parts = xff.split(',')
@@ -145,7 +151,7 @@ export function clientIp(headers: Headers, hops = trustedProxyHops()): string | 
 
 function trustedProxyHops(): number {
   const n = Number.parseInt(process.env.LOGIN_TRUSTED_PROXY_HOPS ?? '', 10)
-  return Number.isInteger(n) && n >= 1 && n <= 10 ? n : 1
+  return Number.isInteger(n) && n >= 0 && n <= 10 ? n : 1
 }
 
 // ---------------------------------------------------------------------------

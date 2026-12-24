@@ -371,8 +371,8 @@ model ApiToken {
 model LoginThrottle {
   key         String    @id
   attempts    Int       @default(0)
-  windowStart DateTime  @map("window_start")
-  lockedUntil DateTime? @map("locked_until")
+  windowStart DateTime  @map("window_start") @db.Timestamptz(3)
+  lockedUntil DateTime? @map("locked_until") @db.Timestamptz(3)
 
   @@index([windowStart])
   @@map("login_throttles")

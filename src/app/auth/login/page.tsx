@@ -91,7 +91,7 @@ export default function LoginPage() {
         // Auth.js hands back the error code the server threw; a lockout is not a wrong password.
         setError(
           result.code === 'too_many_attempts'
-            ? 'Too many sign-in attempts. Wait 15 minutes and try again.'
+            ? 'Too many sign-in attempts. Try again in up to 15 minutes.'
             : 'Invalid email or password',
         )
       } else {
