@@ -48,7 +48,9 @@ export const ALWAYS_ON_GROUPS = ['core'] as const
 export class ServiceGroupError extends Error {
   constructor(
     message: string,
-    readonly detail: string[] = []
+    readonly detail: string[] = [],
+    /** The docker command was killed because its timeout expired (not because it failed). */
+    readonly timedOut = false
   ) {
     super(message)
     this.name = 'ServiceGroupError'
@@ -175,6 +177,23 @@ export interface ApplyGroupsOptions {
   timeoutMs?: number
 }
 
+/** Default for the image pull that precedes `up -d`: a cold storage-api pull is ~1.2 GB. */
+export const DEFAULT_PULL_TIMEOUT_MS = 15 * 60 * 1000
+/** `child_process` timers overflow above this (the timer then fires at once). */
+const MAX_TIMER_MS = 2 ** 31 - 1
+
+/**
+ * How long `docker compose pull` may run. `SMT_PULL_TIMEOUT_MS` overrides the default; anything that
+ * is not a positive whole number of milliseconds a timer can hold is ignored rather than trusted,
+ * because `0` or a negative value would otherwise kill every pull at once.
+ */
+export function pullTimeoutMs(): number {
+  const raw = process.env.SMT_PULL_TIMEOUT_MS?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_PULL_TIMEOUT_MS
+  const value = Number(raw)
+  return value > 0 && value <= MAX_TIMER_MS ? value : DEFAULT_PULL_TIMEOUT_MS
+}
+
 export interface ApplyGroupsResult {
   started: string[]
   stopped: string[]
@@ -204,7 +223,35 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
   let stopped: string[] = []
 
   if (wanted.length > 0) {
-    await compose(projectDir, ['up', '-d', ...wanted], timeout)
+    // Download first, with its own long timeout: `up -d` pulls missing images itself, but a first
+    // pull of storage-api/imgproxy takes longer than the short `up` timeout and the user then only
+    // saw a truncated pull log. `--policy missing` keeps this a no-op when the images are present,
+    // which is the case on every Studio page load.
+    try {
+      await compose(projectDir, ['pull', '--policy', 'missing', ...wanted], pullTimeoutMs())
+    } catch (error) {
+      if (error instanceof ServiceGroupError && error.timedOut) {
+        throw new ServiceGroupError(
+          `timed out while downloading images for ${wanted.join(', ')}; ` +
+            'try again, the download continues in the background',
+          error.detail,
+          true
+        )
+      }
+      throw error
+    }
+    try {
+      await compose(projectDir, ['up', '-d', ...wanted], timeout)
+    } catch (error) {
+      if (error instanceof ServiceGroupError && error.timedOut) {
+        throw new ServiceGroupError(
+          `timed out while starting ${wanted.join(', ')} after ${Math.round(timeout / 1000)}s; try again`,
+          error.detail,
+          true
+        )
+      }
+      throw error
+    }
     started = wanted
   }
   if (unwanted.length > 0) {
@@ -243,12 +290,54 @@ async function compose(
     })
     return { stdout, stderr }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    const message = sanitizeComposeOutput(error instanceof Error ? error.message : String(error))
     throw new ServiceGroupError(
-      `docker compose ${args.slice(0, 2).join(' ')} failed in ${path.basename(projectDir)}: ${message}`,
-      [message]
+      `docker compose ${args[0]} failed in ${path.basename(projectDir)}: ${message}`,
+      [message],
+      isExecTimeout(error)
     )
   }
+}
+
+/**
+ * `child_process.exec` reports an expired `timeout` as `killed` + `SIGTERM` with a null exit code. A
+ * process killed for exceeding `maxBuffer` is also `killed`, but carries a string error code, and is
+ * a real failure the user must see.
+ */
+function isExecTimeout(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const e = error as { killed?: unknown; signal?: unknown; code?: unknown }
+  return e.killed === true && e.signal === 'SIGTERM' && typeof e.code !== 'string'
+}
+
+/** Image-layer progress from the daemon: `<layer id> Downloading [====>   ] 1MB/9MB`. */
+const LAYER_PROGRESS =
+  /^[0-9a-f]{3,64}\s+(Pulling fs layer|Waiting|Downloading|Extracting|Verifying Checksum|Download complete|Pull complete|Already exists)\b/
+/** Compose status lines: ` ⠿ storage Pulling`, ` ✔ Container demo-db Healthy`. */
+const COMPOSE_STATUS =
+  /^(?:[\u2800-\u28ff✔✘]\s+)?(?:(?:Container|Image|Network|Volume)\s+\S+\s+(?:Pulling|Pulled|Creating|Created|Starting|Started|Running|Waiting|Healthy|Stopping|Stopped|Recreate|Recreated|Removing|Removed)|\S+\s+Pulling)$/
+/** Blank-default env warnings (`variable is not set`) are noise, not the cause of a failure. */
+const COMPOSE_WARNING = /^time="[^"]*"\s+level=(?:warning|info)\b/
+
+const MAX_ERROR_CHARS = 2000
+
+/**
+ * Make docker compose output fit for a user: drop image-pull progress, redraws and env warnings,
+ * keep the lines that say what went wrong, and cap the length at the tail (where the error is).
+ */
+export function sanitizeComposeOutput(text: string): string {
+  const kept = text
+    .split(/\r\n|\r|\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line !== '' &&
+        !LAYER_PROGRESS.test(line) &&
+        !COMPOSE_STATUS.test(line) &&
+        !COMPOSE_WARNING.test(line)
+    )
+    .join('\n')
+  return kept.length > MAX_ERROR_CHARS ? kept.slice(-MAX_ERROR_CHARS) : kept
 }
 
 /**
