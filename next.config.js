@@ -51,6 +51,10 @@ function securityHeaders() {
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // Header sources match case-insensitively by default, but the app router does not: without this,
+  // /GATEWAY/STUDIO/x (a panel 404) would be treated as Studio and served without the panel CSP.
+  experimental: { caseSensitiveRoutes: true },
+
   headers: async () => securityHeaders(),
 
   // Enable standalone output for Docker deployment
