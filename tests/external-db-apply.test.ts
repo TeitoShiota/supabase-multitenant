@@ -24,7 +24,12 @@ import { loadExternalDbConfig } from '../src/lib/external-db'
 class FakeHost {
   containers = new Map<string, { running: boolean; labels: Record<string, string>; args: string[] }>()
   networks = new Set<string>()
+  /** Project networks a relay is attached to (the pooler itself must never appear here). */
   joined = new Set<string>()
+  relayNet = new Map<string, string>()
+  /** `POSTGRES_DB` lines per `<slug>-db`; a slug missing from `dbMissing` gets the new-project default. */
+  dbEnv = new Map<string, string[]>()
+  dbMissing = new Set<string>()
   tenants = new Map<string, unknown>()
   calls: Array<{ command: string; args: string[]; input?: string }> = []
   failJoinFor = new Set<string>()
@@ -62,25 +67,34 @@ class FakeHost {
         if (verb === 'connect') {
           const net = names[0]
           if (this.failJoinFor.has(net)) return fail(`network ${net} not found`)
-          if (this.joined.has(net)) return fail('endpoint with name smbt-shared-pooler already exists in network')
+          if (this.joined.has(net)) return fail('endpoint with name already exists in network')
           this.joined.add(net)
+          this.relayNet.set(names[1], net)
           return ok()
         }
-        if (verb === 'disconnect') {
-          const net = names[1]
-          if (!this.joined.has(net)) return fail(`container ${POOLER_CONTAINER} is not connected to network ${net}`)
-          this.joined.delete(net)
+        if (verb === 'rm') {
+          this.networks.delete(names[0])
           return ok()
         }
         return fail('unknown network verb')
       }
       case 'inspect': {
         const name = rest[rest.length - 1]
+        if (rest.includes('--format')) {
+          // the project's own db container: its environment is the source of the database name
+          if (this.dbMissing.has(name)) return fail('No such object')
+          return ok((this.dbEnv.get(name) ?? ['PATH=/usr/bin', 'POSTGRES_DB=supabase_multitenant']).join('\n'))
+        }
         const c = this.containers.get(name)
         if (!c) return fail('No such object')
         if (rest[1].includes('Health')) return ok(this.unhealthy ? 'starting' : 'healthy')
-        return ok(`${c.running}|${c.labels['ail.smt.managed'] ?? ''}|${c.labels['ail.smt.pooler-config'] ?? ''}`)
+        return ok(`${c.running}|${c.labels['smbt.managed'] ?? ''}|${c.labels['smbt.config'] ?? ''}`)
       }
+      case 'ps': {
+        const names = [...this.containers].filter(([, c]) => c.labels['smbt.managed'] === 'relay').map(([n]) => n)
+        return ok(names.join('\n'))
+      }
+      case 'create':
       case 'run': {
         const name = args[args.indexOf('--name') + 1]
         if (this.containers.has(name)) return fail('Conflict. The container name is already in use')
@@ -91,7 +105,7 @@ class FakeHost {
             labels[k] = v
           }
         })
-        this.containers.set(name, { running: true, labels, args })
+        this.containers.set(name, { running: sub === 'run', labels, args })
         return ok('id')
       }
       case 'start': {
@@ -101,7 +115,12 @@ class FakeHost {
         return ok()
       }
       case 'rm': {
-        this.containers.delete(rest[rest.length - 1])
+        const gone = rest[rest.length - 1]
+        if (!this.containers.has(gone)) return fail(`No such container: ${gone}`)
+        this.containers.delete(gone)
+        const net = this.relayNet.get(gone)
+        if (net) this.joined.delete(net)
+        this.relayNet.delete(gone)
         return ok()
       }
       case 'exec': {
@@ -148,7 +167,7 @@ const env = (over: Record<string, string> = {}) => ({
 })
 const tenant = (s = slug, password = 'tenant-pw-1') => ({
   slug: s,
-  env: { POSTGRES_PASSWORD: password, POSTGRES_PORT: '5432', POSTGRES_DB: 'postgres' },
+  env: { POSTGRES_PASSWORD: password, POSTGRES_PORT: '5432' },
 })
 
 describe('external-db-apply', () => {
@@ -176,8 +195,10 @@ describe('external-db-apply', () => {
     it('runs no docker command at all when EXTERNAL_DB_HOST is unset (register, sync)', async () => {
       const off = { ...deps, env: {} }
       expect(await registerTenantOnPooler(tenant(), off)).toEqual({ status: 'disabled' })
-      expect((await syncExternalDb([tenant()], off)).enabled).toBe(false)
       expect(host.calls).toHaveLength(0)
+      // A sync with the feature off only looks, and starts or changes nothing when nothing is there.
+      expect((await syncExternalDb([tenant()], off)).enabled).toBe(false)
+      expect(host.calls.every((c) => ['inspect', 'ps'].includes(c.args[0]))).toBe(true)
     })
 
     it('unregister on an install that never had a pooler is a no-op that only inspects', async () => {
@@ -211,10 +232,12 @@ describe('external-db-apply', () => {
     })
 
     it('uses a supplied certificate instead of generating one', async () => {
-      const d = make({ EXTERNAL_DB_TLS_CERT_PATH: '/etc/ssl/db/full.pem', EXTERNAL_DB_TLS_KEY_PATH: '/etc/ssl/db/key.pem' })
+      await fs.writeFile(path.join(dir, 'ops-full.pem'), 'OPS CERT')
+      await fs.writeFile(path.join(dir, 'ops-key.pem'), 'OPS KEY')
+      const d = make({ EXTERNAL_DB_TLS_CERT_PATH: path.join(dir, 'ops-full.pem'), EXTERNAL_DB_TLS_KEY_PATH: path.join(dir, 'ops-key.pem') })
       await ensureSharedPooler(loadExternalDbConfig(d.env)!, d)
       expect(host.calls.some((c) => c.command === 'openssl')).toBe(false)
-      expect(host.containers.get(POOLER_CONTAINER)!.args.join(' ')).toContain('/etc/ssl/db/key.pem:/etc/pooler-tls/key.pem:ro')
+      expect(host.containers.get(POOLER_CONTAINER)!.args.join(' ')).toContain(`${dir}/ops-key.pem:/etc/pooler-tls/key.pem:ro`)
     })
 
     it('generates a self-signed certificate for the configured host, with a private key (0600) and a SAN', async () => {
@@ -312,12 +335,14 @@ describe('external-db-apply', () => {
   })
 
   describe('tenants', () => {
-    it('registers with TLS enforced, one login, its own db host, and joins the tenant network', async () => {
+    it('registers with TLS enforced, one login, its own relay as db host; the relay joins the tenant network, the pooler never does', async () => {
       const r = await registerTenantOnPooler(tenant(), deps)
       expect(r).toEqual({ status: 'registered' })
+      expect(host.relayNet.get(`${slug}-xr`)).toBe(`${slug}_default`)
       expect(host.joined.has(`${slug}_default`)).toBe(true)
+      expect(host.calls.some((c) => c.args[0] === 'network' && c.args[1] === 'connect' && c.args.includes(POOLER_CONTAINER))).toBe(false)
       const t = host.tenants.get(slug) as { tenant: Record<string, unknown> & { users: unknown[] } }
-      expect(t.tenant).toMatchObject({ external_id: slug, db_host: `${slug}-db`, enforce_ssl: true, require_user: true })
+      expect(t.tenant).toMatchObject({ external_id: slug, db_host: `${slug}-xr`, db_port: 5432, db_database: 'supabase_multitenant', enforce_ssl: true, require_user: true })
       expect(t.tenant.users).toHaveLength(1)
     })
 
@@ -360,7 +385,6 @@ describe('external-db-apply', () => {
       ['empty password', { POSTGRES_PASSWORD: '' }],
       ['missing password', {}],
       ['port with junk', { POSTGRES_PASSWORD: 'x', POSTGRES_PORT: '5432; id' }],
-      ['database with a slash', { POSTGRES_PASSWORD: 'x', POSTGRES_DB: 'a/b' }],
     ])('a project with %s is skipped with an error and nothing is registered', async (_label, e) => {
       const r = await registerTenantOnPooler({ slug, env: e as Record<string, string> }, deps)
       expect(r.status).toBe('error')
@@ -432,8 +456,8 @@ describe('external-db-apply', () => {
       await registerTenantOnPooler(tenant('b-2', 'pw-b'), deps)
       const a = host.tenants.get('a-1') as { tenant: { db_host: string; users: Array<{ db_password: string }> } }
       const b = host.tenants.get('b-2') as { tenant: { db_host: string; users: Array<{ db_password: string }> } }
-      expect(a.tenant.db_host).toBe('a-1-db')
-      expect(b.tenant.db_host).toBe('b-2-db')
+      expect(a.tenant.db_host).toBe('a-1-xr')
+      expect(b.tenant.db_host).toBe('b-2-xr')
       expect(a.tenant.users[0].db_password).toBe('pw-a')
       expect(b.tenant.users[0].db_password).toBe('pw-b')
     })

@@ -2,10 +2,13 @@
  * External database access (#164, ADR-0004): the half that touches the machine.
  *
  * Owns one shared Supavisor (`smbt-shared-pooler`) plus a private metadata Postgres
- * (`smbt-shared-pooler-db`) and keeps the pooler in step with the projects: joined to each
- * tenant's compose network, registered as a tenant (TLS enforced, one login), and removed again on
- * delete. Everything is opt-in through `EXTERNAL_DB_HOST` (see `external-db.ts`); with it unset no
- * function here runs a single docker command except the cleanup of a pooler that already exists.
+ * (`smbt-shared-pooler-db`) on a private network, and one tiny TCP relay per project (`<slug>-xr`)
+ * that is the ONLY thing sitting on both the private network and the project's own network. The
+ * pooler itself never joins a project network, so nothing a tenant can reach exposes the pooler's
+ * Erlang distribution port, its management API, its plaintext proxy ports or its routing table
+ * (constitution I). Everything is opt-in through `EXTERNAL_DB_HOST` (see `external-db.ts`); with it
+ * unset no function here runs a docker command, except that a sync removes what an earlier run
+ * left behind.
  *
  * Failure policy (constitution II): nothing here throws into a project's deploy or delete. A tenant
  * that cannot be registered is reported and skipped, and `syncExternalDb` carries on with the next.
@@ -22,10 +25,12 @@ import {
   SLUG_RULE,
   isValidTenantSlug,
   loadExternalDbConfig,
+  relayHost,
   signPoolerJwt,
   type ExternalDbConfig,
 } from './external-db'
 import { DEFAULT_DATA_DIR, ENV_DATA_PATH, getMode } from './paths'
+import { databaseFromEnvLines, inspectEnvArgs } from './tenant-database'
 
 export const POOLER_CONTAINER = 'smbt-shared-pooler'
 export const POOLER_DB_CONTAINER = 'smbt-shared-pooler-db'
@@ -33,8 +38,13 @@ export const POOLER_NETWORK = 'smbt-shared-pooler-net'
 export const POOLER_DB_VOLUME = 'smbt-shared-pooler-pgdata'
 export const POOLER_IMAGE = 'supabase/supavisor:2.10.6'
 export const POOLER_DB_IMAGE = 'postgres:16-alpine'
-const MANAGED_LABEL = 'ail.smt.managed'
-const CONFIG_LABEL = 'ail.smt.pooler-config'
+/** One tiny TCP relay per project: the only thing that sits on both the pooler's and the project's network. */
+export const RELAY_IMAGE = 'alpine/socat:1.8.0.3'
+/** The port every relay listens on (the pooler's view of a project's database). */
+export const RELAY_PORT = 5432
+export const MANAGED_LABEL = 'smbt.managed'
+export const CONFIG_LABEL = 'smbt.config'
+type Kind = 'pooler' | 'pooler-db' | 'relay'
 
 export interface CommandResult {
   code: number
@@ -75,7 +85,7 @@ export function sharedPoolerDir(deps: Pick<PoolerDeps, 'env' | 'dir'> = defaultD
 /* Secrets                                                                                    */
 /* ------------------------------------------------------------------------------------------ */
 
-const SECRET_KEYS = ['SECRET_KEY_BASE', 'VAULT_ENC_KEY', 'API_JWT_SECRET', 'METRICS_JWT_SECRET', 'DATABASE_URL', 'POSTGRES_PASSWORD'] as const
+const SECRET_KEYS = ['SECRET_KEY_BASE', 'VAULT_ENC_KEY', 'API_JWT_SECRET', 'METRICS_JWT_SECRET', 'DATABASE_URL', 'POSTGRES_PASSWORD', 'RELEASE_COOKIE'] as const
 
 function parseEnvFile(text: string): Record<string, string> {
   const out: Record<string, string> = {}
@@ -97,6 +107,9 @@ function generateSecretsFile(): string {
       `API_JWT_SECRET=${jwtSecret}`,
       `METRICS_JWT_SECRET=${jwtSecret}`,
       `POSTGRES_PASSWORD=${dbPassword}`,
+      // The image ships one Erlang cookie, identical in every copy of the public image. A node that
+      // keeps it can be driven by anyone who can reach its distribution port.
+      `RELEASE_COOKIE=${randomBytes(32).toString('hex')}`,
       `DATABASE_URL=ecto://supavisor:${dbPassword}@${POOLER_DB_CONTAINER}:5432/_supabase`,
     ].join('\n') + '\n'
   )
@@ -106,12 +119,17 @@ function generateSecretsFile(): string {
  * Create `pooler.env` once and never rewrite it: `VAULT_ENC_KEY` encrypts every stored tenant
  * password, so a regenerated key would orphan them. The file appears atomically at mode 0600
  * (written under a private name, then hard-linked), so a crash or a second panel process never
- * sees a half-written or world-readable file.
+ * sees a half-written or world-readable file. A file from before the Erlang cookie existed only
+ * gains that one line.
  */
 async function ensureSecrets(dir: string): Promise<Record<string, string>> {
   const file = path.join(dir, 'pooler.env')
   const read = async () => {
-    const parsed = parseEnvFile(await fs.readFile(file, 'utf8'))
+    let parsed = parseEnvFile(await fs.readFile(file, 'utf8'))
+    if (!parsed.RELEASE_COOKIE) {
+      await fs.appendFile(file, `RELEASE_COOKIE=${randomBytes(32).toString('hex')}\n`)
+      parsed = parseEnvFile(await fs.readFile(file, 'utf8'))
+    }
     for (const key of SECRET_KEYS) {
       if (!parsed[key]) throw new ExternalDbConfigError(`${file} is missing ${key}; restore it or remove the shared pooler`)
     }
@@ -182,13 +200,22 @@ async function ensureSelfSigned(dir: string, host: string, deps: PoolerDeps): Pr
 /* Containers                                                                                 */
 /* ------------------------------------------------------------------------------------------ */
 
+/**
+ * Every container here gets the same lockdown, because they all share a kernel with the host:
+ * no packet forwarding between the networks they sit on (a multi-homed box with forwarding on is a
+ * router) and no privilege gain.
+ */
+const NO_FORWARDING = ['--sysctl', 'net.ipv4.ip_forward=0', '--sysctl', 'net.ipv6.conf.all.forwarding=0']
+const NO_NEW_PRIVILEGES = ['--security-opt', 'no-new-privileges']
+
 interface Inspected {
   running: boolean
+  /** Carries this panel's label for the expected kind of container. */
   managed: boolean
   config: string
 }
 
-async function inspect(name: string, deps: PoolerDeps): Promise<Inspected | null> {
+async function inspect(name: string, kind: Kind, deps: PoolerDeps): Promise<Inspected | null> {
   const r = await deps.run('docker', [
     'inspect',
     '-f',
@@ -197,7 +224,7 @@ async function inspect(name: string, deps: PoolerDeps): Promise<Inspected | null
   ])
   if (r.code !== 0) return null
   const [running, managed, config] = r.stdout.trim().split('|')
-  return { running: running === 'true', managed: managed === 'true', config: config ?? '' }
+  return { running: running === 'true', managed: managed === kind, config: config ?? '' }
 }
 
 async function mustDocker(deps: PoolerDeps, args: string[], what: string, timeoutMs = 120_000): Promise<CommandResult> {
@@ -219,13 +246,70 @@ async function waitFor(check: () => Promise<boolean>, what: string, deps: Pooler
   throw new Error(`${what} did not become ready`)
 }
 
-function configFingerprint(config: ExternalDbConfig, files: { cert: string; key: string }): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify([POOLER_IMAGE, config.bind, config.sessionPort, config.transactionPort, files.cert, files.key])
+function fingerprintOf(parts: unknown): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16)
+}
+
+/** Content hash of a file the pooler serves: a renewed certificate must change the fingerprint. */
+async function contentHash(file: string): Promise<string> {
+  try {
+    return createHash('sha256').update(await fs.readFile(file)).digest('hex')
+  } catch {
+    throw new ExternalDbConfigError(
+      `Cannot read ${file} from inside the panel: mount the certificate and key into the panel at the same absolute path`
     )
-    .digest('hex')
-    .slice(0, 16)
+  }
+}
+
+/**
+ * The `docker run` for the pooler, split at the image so the config label can go in between. Pure.
+ * The fingerprint is a hash of exactly this list plus the content of the files it mounts, so no
+ * input to the pooler (image, ports, bind address, environment, mounts, lockdown) can change
+ * without the container being recreated.
+ */
+export function buildPoolerRunArgs(
+  config: ExternalDbConfig,
+  files: { cert: string; key: string },
+  envFile: string
+): { options: string[]; image: string[] } {
+  return {
+    options: [
+      'run', '-d', '--name', POOLER_CONTAINER, '--restart', 'unless-stopped', '--network', POOLER_NETWORK,
+      '--label', `${MANAGED_LABEL}=pooler`, '--env-file', envFile,
+      ...NO_FORWARDING, ...NO_NEW_PRIVILEGES,
+      '-p', `${config.bind}:${config.sessionPort}:5432`,
+      '-p', `${config.bind}:${config.transactionPort}:6543`,
+      '-e', 'PORT=4000', '-e', 'PROXY_PORT_SESSION=5432', '-e', 'PROXY_PORT_TRANSACTION=6543',
+      '-e', 'REGION=local', '-e', 'ERL_AFLAGS=-proto_dist inet_tcp', '-e', 'DB_POOL_SIZE=5',
+      '-e', 'GLOBAL_DOWNSTREAM_CERT_PATH=/etc/pooler-tls/cert.pem',
+      '-e', 'GLOBAL_DOWNSTREAM_KEY_PATH=/etc/pooler-tls/key.pem',
+      '-v', `${files.cert}:/etc/pooler-tls/cert.pem:ro`,
+      '-v', `${files.key}:/etc/pooler-tls/key.pem:ro`,
+      '--health-cmd', 'curl -sSf http://127.0.0.1:4000/api/health', '--health-interval', '10s',
+    ],
+    image: [POOLER_IMAGE, '/bin/sh', '-c', '/app/bin/migrate && /app/bin/server'],
+  }
+}
+
+/**
+ * The `docker create` for one project's relay. It listens on one port and forwards to the
+ * project's own database container and nothing else: the target is derived from the slug and a
+ * validated port, never from a caller. Read-only, unprivileged, no capabilities, bounded.
+ */
+export function buildRelayCreateArgs(slug: string, targetPort: number): { options: string[]; image: string[] } {
+  if (!isValidTenantSlug(slug)) throw new ExternalDbConfigError(SLUG_RULE)
+  if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+    throw new ExternalDbConfigError('Invalid database port')
+  }
+  return {
+    options: [
+      'create', '--name', relayHost(slug), '--restart', 'unless-stopped', '--network', POOLER_NETWORK,
+      '--label', `${MANAGED_LABEL}=relay`,
+      ...NO_FORWARDING, ...NO_NEW_PRIVILEGES, '--cap-drop', 'ALL',
+      '--read-only', '--user', '65534:65534', '--memory', '64m', '--pids-limit', '256',
+    ],
+    image: [RELAY_IMAGE, `TCP-LISTEN:${RELAY_PORT},fork,reuseaddr,max-children=100`, `TCP:${slug}-db:${targetPort}`],
+  }
 }
 
 let chain: Promise<unknown> = Promise.resolve()
@@ -237,10 +321,8 @@ function serialised<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export interface EnsureResult {
-  /** True when the pooler container was (re)created: tenant network joins are gone and need redoing. */
+  /** True when the pooler container was (re)created. Tenants live in its metadata database, so none need redoing. */
   recreated: boolean
-  /** True when an existing pooler was replaced (new ports or certificate): other tenants must rejoin. */
-  replaced: boolean
   jwtSecret: string
 }
 
@@ -262,8 +344,7 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
   if (net.code !== 0) await mustDocker(deps, ['network', 'create', POOLER_NETWORK], 'docker network create')
 
   // Metadata database.
-  const labels = ['--label', `${MANAGED_LABEL}=true`]
-  const db = await inspect(POOLER_DB_CONTAINER, deps)
+  const db = await inspect(POOLER_DB_CONTAINER, 'pooler-db', deps)
   if (db && !db.managed) {
     throw new Error(`A container named ${POOLER_DB_CONTAINER} exists that this panel did not create; refusing to touch it`)
   }
@@ -273,7 +354,7 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
       deps,
       [
         'run', '-d', '--name', POOLER_DB_CONTAINER, '--restart', 'unless-stopped', '--network', POOLER_NETWORK,
-        ...labels, '--env-file', envFile, '-e', 'POSTGRES_USER=supavisor', '-e', 'POSTGRES_DB=_supabase',
+        ...NO_FORWARDING, '--label', `${MANAGED_LABEL}=pooler-db`, '--env-file', envFile, '-e', 'POSTGRES_USER=supavisor', '-e', 'POSTGRES_DB=_supabase',
         '-v', `${POOLER_DB_VOLUME}:/var/lib/postgresql/data`,
         '-v', `${path.join(dir, 'init')}:/docker-entrypoint-initdb.d:ro`,
         POOLER_DB_IMAGE,
@@ -290,14 +371,21 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
     deps
   )
 
-  // The pooler.
-  const fingerprint = configFingerprint(config, files)
-  const existing = await inspect(POOLER_CONTAINER, deps)
+  // The pooler. Its fingerprint covers every input: the run arguments, the content of the
+  // certificate, the key and the environment file. A renewed certificate or a changed host
+  // therefore replaces the container instead of reporting "unchanged" while serving the old one.
+  const built = buildPoolerRunArgs(config, files, envFile)
+  const fingerprint = fingerprintOf([
+    built,
+    await contentHash(files.cert),
+    await contentHash(files.key),
+    await contentHash(envFile),
+  ])
+  const existing = await inspect(POOLER_CONTAINER, 'pooler', deps)
   if (existing && !existing.managed) {
     throw new Error(`A container named ${POOLER_CONTAINER} exists that this panel did not create; refusing to touch it`)
   }
   let recreated = false
-  const replaced = Boolean(existing && existing.config !== fingerprint)
   if (existing && existing.config !== fingerprint) {
     await mustDocker(deps, ['rm', '-f', POOLER_CONTAINER], 'removal of the outdated pooler')
     recreated = true
@@ -308,20 +396,7 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
     await ensureImage(POOLER_IMAGE, deps)
     await mustDocker(
       deps,
-      [
-        'run', '-d', '--name', POOLER_CONTAINER, '--restart', 'unless-stopped', '--network', POOLER_NETWORK,
-        ...labels, '--label', `${CONFIG_LABEL}=${fingerprint}`, '--env-file', envFile,
-        '-p', `${config.bind}:${config.sessionPort}:5432`,
-        '-p', `${config.bind}:${config.transactionPort}:6543`,
-        '-e', 'PORT=4000', '-e', 'PROXY_PORT_SESSION=5432', '-e', 'PROXY_PORT_TRANSACTION=6543',
-        '-e', 'REGION=local', '-e', 'ERL_AFLAGS=-proto_dist inet_tcp', '-e', 'DB_POOL_SIZE=5',
-        '-e', 'GLOBAL_DOWNSTREAM_CERT_PATH=/etc/pooler-tls/cert.pem',
-        '-e', 'GLOBAL_DOWNSTREAM_KEY_PATH=/etc/pooler-tls/key.pem',
-        '-v', `${files.cert}:/etc/pooler-tls/cert.pem:ro`,
-        '-v', `${files.key}:/etc/pooler-tls/key.pem:ro`,
-        '--health-cmd', 'curl -sSf http://127.0.0.1:4000/api/health', '--health-interval', '10s',
-        POOLER_IMAGE, '/bin/sh', '-c', '/app/bin/migrate && /app/bin/server',
-      ],
+      [...built.options, '--label', `${CONFIG_LABEL}=${fingerprint}`, ...built.image],
       'start of the pooler'
     )
     recreated = true
@@ -335,7 +410,7 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
     deps
   )
 
-  return { recreated, replaced, jwtSecret: secrets.API_JWT_SECRET }
+  return { recreated, jwtSecret: secrets.API_JWT_SECRET }
 }
 
 /** Create or repair the shared pooler. Idempotent: a healthy, unchanged pooler costs a few inspects. */
@@ -400,12 +475,76 @@ export type PoolerTenantResult =
 
 export interface TenantDatabase {
   slug: string
-  /** The project's stored env (`POSTGRES_PASSWORD`, `POSTGRES_PORT`, `POSTGRES_DB`). */
+  /** The project's stored env (`POSTGRES_PASSWORD`, `POSTGRES_PORT`). */
   env: Record<string, string>
 }
 
 function tenantMarker(dir: string, slug: string): string {
   return path.join(dir, 'tenants', `${slug}.hmac`)
+}
+
+/**
+ * Make sure a project has its relay: created on the private network, attached to the project's
+ * network, running, and built from the current arguments. A relay that differs from what the panel
+ * would build now (new image, other database port) is replaced. A foreign container with the
+ * relay's name is never touched.
+ */
+function ensureRelay(slug: string, targetPort: number, deps: PoolerDeps): Promise<void> {
+  return serialised(async () => {
+    const built = buildRelayCreateArgs(slug, targetPort)
+    const fingerprint = fingerprintOf(built)
+    const name = relayHost(slug)
+    const tenantNet = `${slug}_default`
+
+    const existing = await inspect(name, 'relay', deps)
+    if (existing && !existing.managed) {
+      throw new Error(`A container named ${name} exists that this panel did not create; refusing to touch it`)
+    }
+    const stale = !existing || existing.config !== fingerprint
+    if (existing && stale) await mustDocker(deps, ['rm', '-f', name], 'removal of the outdated relay')
+    if (stale) {
+      await ensureImage(RELAY_IMAGE, deps)
+      await mustDocker(
+        deps,
+        [...built.options, '--label', `${CONFIG_LABEL}=${fingerprint}`, ...built.image],
+        'creation of the relay'
+      )
+    }
+
+    const join = await deps.run('docker', ['network', 'connect', tenantNet, name])
+    if (join.code !== 0 && !/already exists/i.test(join.stderr)) {
+      // A relay that cannot reach its project is useless and would pin the private network: undo it.
+      if (stale) await deps.run('docker', ['rm', '-f', name])
+      throw new Error(`could not join ${tenantNet}: ${join.stderr.trim().slice(0, 160)}`)
+    }
+    if (stale || !existing?.running) await mustDocker(deps, ['start', name], 'start of the relay')
+  })
+}
+
+/** Remove one project's relay. Safe when there is none; refuses a foreign container of that name. */
+function removeRelay(slug: string, deps: PoolerDeps): Promise<{ problem?: string }> {
+  return serialised(async () => {
+    const name = relayHost(slug)
+    const existing = await inspect(name, 'relay', deps)
+    if (!existing) return {}
+    if (!existing.managed) return { problem: `a container named ${name} exists that this panel did not create; left alone` }
+    const r = await deps.run('docker', ['rm', '-f', name])
+    if (r.code !== 0 && !/no such container/i.test(r.stderr)) {
+      return { problem: `could not remove the relay ${name}: ${r.stderr.trim().slice(0, 160)}` }
+    }
+    return {}
+  })
+}
+
+/**
+ * The database the project's data is in, read from its running database container (the source of
+ * truth, see `tenant-database.ts`). A project whose container does not exist cannot be reached
+ * anyway, so it is reported instead of guessed.
+ */
+async function projectDatabase(slug: string, deps: PoolerDeps): Promise<string> {
+  const r = await deps.run('docker', inspectEnvArgs(slug))
+  if (r.code !== 0) throw new Error(`the database container of ${slug} was not found: deploy the project first`)
+  return databaseFromEnvLines(r.stdout.split('\n'))
 }
 
 async function registerOne(
@@ -421,17 +560,14 @@ async function registerOne(
     if (!/^[0-9]{1,5}$/.test(portText)) throw new ExternalDbConfigError('Invalid database port')
     const registration = buildTenantRegistration({
       slug,
-      dbHost: `${slug}-db`,
-      dbPort: Number(portText),
-      database: env.POSTGRES_DB ?? 'postgres',
+      dbHost: relayHost(slug),
+      dbPort: RELAY_PORT,
+      database: await projectDatabase(slug, deps),
       password,
     })
 
-    const net = `${slug}_default`
-    const join = await deps.run('docker', ['network', 'connect', net, POOLER_CONTAINER])
-    if (join.code !== 0 && !/already exists/i.test(join.stderr)) {
-      return { status: 'error', detail: `could not join ${net}: ${join.stderr.trim().slice(0, 160)}` }
-    }
+    // The relay joins the project's network; the pooler never does.
+    await ensureRelay(slug, Number(portText), deps)
 
     // An unchanged tenant is left alone: updating a tenant makes Supavisor terminate its pools,
     // which would cut live client connections on every deploy and every sync.
@@ -477,28 +613,28 @@ export async function registerTenantOnPooler(
   if (!isValidTenantSlug(tenant.slug)) return { status: 'error', detail: SLUG_RULE }
   try {
     const ensured = await ensureSharedPooler(config, deps)
-    const dir = sharedPoolerDir(deps)
-    const result = await registerOne(tenant, { jwtSecret: ensured.jwtSecret, dir }, deps)
-    if (ensured.replaced) {
-      console.warn('The shared pooler was recreated; run POST /api/external-db/sync to rejoin the other projects')
-    }
-    return result
+    return await registerOne(tenant, { jwtSecret: ensured.jwtSecret, dir: sharedPoolerDir(deps) }, deps)
   } catch (error) {
     return describeConfigError(error)
   }
 }
 
-/** Remove a project from the pooler (login, then network). Safe when nothing was ever set up. */
+/**
+ * Remove a project from the pooler (login, marker, relay). Safe when nothing was ever set up. It
+ * does not depend on the feature still being switched on: a project that is deleted must always
+ * let go of its network, or `compose down` cannot remove it.
+ */
 export async function unregisterTenantFromPooler(slug: string, deps: PoolerDeps = defaultDeps): Promise<PoolerTenantResult> {
   if (!isValidTenantSlug(slug)) return { status: 'error', detail: SLUG_RULE }
   try {
-    const pooler = await inspect(POOLER_CONTAINER, deps)
-    if (!pooler || !pooler.managed) return { status: 'disabled' }
+    const pooler = await inspect(POOLER_CONTAINER, 'pooler', deps)
+    const relay = await inspect(relayHost(slug), 'relay', deps)
+    if (!pooler?.managed && !relay?.managed) return { status: 'disabled' }
     const dir = sharedPoolerDir(deps)
-    // Each step runs whatever the others did: the pooler must always let go of the project's network,
-    // or `compose down` cannot remove it and the delete is stuck.
+    // Each step runs whatever the others did: the relay must always let go of the project's
+    // network, or `compose down` cannot remove it and the delete is stuck.
     const problems: string[] = []
-    if (pooler.running) {
+    if (pooler?.managed && pooler.running) {
       try {
         const secrets = parseEnvFile(await fs.readFile(path.join(dir, 'pooler.env'), 'utf8'))
         const del = await poolerApi(deps, secrets.API_JWT_SECRET ?? '', 'DELETE', `/api/tenants/${slug}`)
@@ -510,14 +646,47 @@ export async function unregisterTenantFromPooler(slug: string, deps: PoolerDeps 
       }
     }
     await fs.unlink(tenantMarker(dir, slug)).catch(() => undefined)
-    const leave = await deps.run('docker', ['network', 'disconnect', '-f', `${slug}_default`, POOLER_CONTAINER])
-    if (leave.code !== 0 && !/not connected|no such network|not found/i.test(leave.stderr)) {
-      problems.push(`could not leave ${slug}_default: ${leave.stderr.trim().slice(0, 160)}`)
-    }
+    const gone = await removeRelay(slug, deps)
+    if (gone.problem) problems.push(gone.problem)
     return problems.length > 0 ? { status: 'error', detail: problems.join('; ') } : { status: 'registered' }
   } catch (error) {
     return describeConfigError(error)
   }
+}
+
+/**
+ * Take the whole feature down: every relay, the pooler (which un-publishes its ports) and its
+ * metadata database. Volumes, certificates and `pooler.env` stay, and the tenant markers are
+ * dropped, so switching the feature on again registers everyone afresh. Only containers this panel
+ * labelled are touched.
+ */
+async function disableExternalDb(
+  deps: PoolerDeps
+): Promise<{ removed: string[]; failed: Array<{ name: string; detail: string }> }> {
+  const removed: string[] = []
+  const failed: Array<{ name: string; detail: string }> = []
+  const listed = await deps.run('docker', ['ps', '-a', '--filter', `label=${MANAGED_LABEL}=relay`, '--format', '{{.Names}}'])
+  const relays =
+    listed.code === 0
+      ? listed.stdout.split('\n').map((n) => n.trim()).filter((n) => /^[a-z0-9-]{1,60}-xr$/.test(n))
+      : []
+  const targets: Array<[string, Kind]> = [
+    ...relays.map((n): [string, Kind] => [n, 'relay']),
+    [POOLER_CONTAINER, 'pooler'],
+    [POOLER_DB_CONTAINER, 'pooler-db'],
+  ]
+  for (const [name, kind] of targets) {
+    const found = await inspect(name, kind, deps)
+    if (!found || !found.managed) continue
+    const r = await deps.run('docker', ['rm', '-f', name])
+    if (r.code === 0) removed.push(name)
+    else failed.push({ name, detail: r.stderr.trim().slice(0, 160) })
+  }
+  if (removed.length > 0) {
+    await deps.run('docker', ['network', 'rm', POOLER_NETWORK])
+    await fs.rm(path.join(sharedPoolerDir(deps), 'tenants'), { recursive: true, force: true }).catch(() => undefined)
+  }
+  return { removed, failed }
 }
 
 export interface ExternalDbSyncResult {
@@ -526,16 +695,26 @@ export interface ExternalDbSyncResult {
   unchanged: string[]
   skipped: Array<{ slug: string; detail: string }>
   recreated: boolean
+  /** Containers removed because the feature is switched off. */
+  removed: string[]
 }
 
-/** Re-derive every registration from the stored projects. A tenant that fails is skipped. */
+/**
+ * Re-derive every registration from the stored projects. A tenant that fails is skipped. With the
+ * feature off this removes what an earlier run left behind, so "off" means no port is published.
+ */
 export async function syncExternalDb(
   projects: TenantDatabase[],
   deps: PoolerDeps = defaultDeps
 ): Promise<ExternalDbSyncResult> {
-  const result: ExternalDbSyncResult = { enabled: false, registered: [], unchanged: [], skipped: [], recreated: false }
+  const result: ExternalDbSyncResult = { enabled: false, registered: [], unchanged: [], skipped: [], recreated: false, removed: [] }
   const config = loadExternalDbConfig(deps.env)
-  if (!config) return result
+  if (!config) {
+    const off = await serialised(() => disableExternalDb(deps))
+    result.removed = off.removed
+    for (const f of off.failed) result.skipped.push({ slug: f.name, detail: f.detail })
+    return result
+  }
   result.enabled = true
   const ensured = await ensureSharedPooler(config, deps)
   result.recreated = ensured.recreated

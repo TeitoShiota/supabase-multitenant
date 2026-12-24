@@ -6,7 +6,7 @@ import { ORG_PERMISSIONS, hasPermission, type Permission } from '@/lib/authz'
 import { readProjectRequestActivity, type RequestActivity } from '@/lib/project-requests'
 import { loadOrgAccess, type OrgAccess } from '@/lib/access'
 import { prisma } from '@/lib/db'
-import { listBackups } from '@/lib/backup'
+import { listBackups, tenantDatabaseName } from '@/lib/backup'
 import { connectionStringsForProject } from '@/lib/external-db'
 import { ProjectClient } from './project-client'
 import { displayStatus } from '@/lib/runtime-state'
@@ -63,6 +63,18 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
 
   const permissions = access.permissions
   const can = (permission: Permission) => hasPermission(permissions, permission)
+
+  // The Connect dialog's database name comes from the project's running db container, the same
+  // source backups use. If it cannot be read (project stopped, docker down) the dialog shows no
+  // endpoint rather than a URL that lands in the wrong, empty database.
+  let database: ReturnType<typeof connectionStringsForProject> = null
+  if (can('env:read')) {
+    try {
+      database = connectionStringsForProject(process.env, project.slug, await tenantDatabaseName(project.slug))
+    } catch {
+      database = null
+    }
+  }
 
   // Request activity comes from service logs and needs analytics:read, like the usage API.
   let requestActivity: RequestActivity | null = null
@@ -169,7 +181,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
         requestActivity={requestActivity}
         studioBaseUrl={panelHost ? `https://${panelHost}` : null}
         publicUrl={publicUrl}
-        database={can('env:read') ? connectionStringsForProject(process.env, project.slug) : null}
+        database={database}
         internalUrl={internalUrl}
         keys={keys}
         backups={backups.map((b) => ({

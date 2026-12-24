@@ -181,13 +181,13 @@ describe('buildConnectionStrings', () => {
   const slug = 'shop-1700000000000'
 
   it('routes by user name postgres.<slug>, never by host, in session and transaction mode', () => {
-    const c = buildConnectionStrings(cfg, slug)
+    const c = buildConnectionStrings(cfg, slug, { database: 'supabase_multitenant' })
     expect(c.user).toBe(`postgres.${slug}`)
     expect(c.session.url).toBe(
-      `postgresql://postgres.${slug}:[YOUR-PASSWORD]@db.example.test:5432/postgres?sslmode=require`
+      `postgresql://postgres.${slug}:[YOUR-PASSWORD]@db.example.test:5432/supabase_multitenant?sslmode=require`
     )
     expect(c.transaction.url).toBe(
-      `postgresql://postgres.${slug}:[YOUR-PASSWORD]@db.example.test:6543/postgres?sslmode=require`
+      `postgresql://postgres.${slug}:[YOUR-PASSWORD]@db.example.test:6543/supabase_multitenant?sslmode=require`
     )
     expect(c.session.port).toBe(5432)
     expect(c.transaction.port).toBe(6543)
@@ -200,17 +200,17 @@ describe('buildConnectionStrings', () => {
       EXTERNAL_DB_TLS_CERT_PATH: '/c.pem',
       EXTERNAL_DB_TLS_KEY_PATH: '/k.pem',
     })!
-    expect(buildConnectionStrings(real, slug).session.url).toContain('sslmode=verify-full')
-    const self = buildConnectionStrings(cfg, slug)
+    expect(buildConnectionStrings(real, slug, { database: 'supabase_multitenant' }).session.url).toContain('sslmode=verify-full')
+    const self = buildConnectionStrings(cfg, slug, { database: 'supabase_multitenant' })
     expect(self.sslmode).toBe('require')
     expect(self.sslNote).toMatch(/verify-full/)
     expect(self.sslNote).toMatch(/self-signed/i)
-    expect(buildConnectionStrings(real, slug).sslNote).toMatch(/verify-full/)
+    expect(buildConnectionStrings(real, slug, { database: 'supabase_multitenant' }).sslNote).toMatch(/verify-full/)
   })
 
   it('never puts a password in the string unless asked, and percent-encodes it when asked', () => {
     const awkward = "p@ss:w/rd?#%&=+ 'æøå\"\n!*()"
-    const c = buildConnectionStrings(cfg, slug, { password: awkward })
+    const c = buildConnectionStrings(cfg, slug, { database: 'supabase_multitenant', password: awkward })
     const url = new URL(c.session.url)
     expect(decodeURIComponent(url.password)).toBe(awkward)
     expect(url.username).toBe(`postgres.${slug}`)
@@ -223,7 +223,7 @@ describe('buildConnectionStrings', () => {
 
   it('refuses a slug that could change the user name or the URL', () => {
     for (const bad of ['a.b', 'a@b', 'a/b', 'a\nb', '', 'A']) {
-      expect(() => buildConnectionStrings(cfg, bad)).toThrow(ExternalDbConfigError)
+      expect(() => buildConnectionStrings(cfg, bad, { database: 'supabase_multitenant' })).toThrow(ExternalDbConfigError)
     }
   })
 
@@ -235,8 +235,8 @@ describe('buildConnectionStrings', () => {
   })
 
   it('is a pure function of its input: two projects differ only by user name', () => {
-    const a = buildConnectionStrings(cfg, 'a-1').session.url
-    const b = buildConnectionStrings(cfg, 'b-2').session.url
+    const a = buildConnectionStrings(cfg, 'a-1', { database: 'supabase_multitenant' }).session.url
+    const b = buildConnectionStrings(cfg, 'b-2', { database: 'supabase_multitenant' }).session.url
     expect(a.replace('a-1', 'X')).toBe(b.replace('b-2', 'X'))
   })
 })
@@ -244,7 +244,7 @@ describe('buildConnectionStrings', () => {
 describe('buildTenantRegistration', () => {
   const input = {
     slug: 'shop-1700000000000',
-    dbHost: 'shop-1700000000000-db',
+    dbHost: 'shop-1700000000000-xr',
     dbPort: 5432,
     database: 'postgres',
     password: 'tenant-secret',
@@ -257,13 +257,13 @@ describe('buildTenantRegistration', () => {
     expect(t.require_user).toBe(true)
     expect(t.users).toHaveLength(1)
     expect(t.users[0]).toMatchObject({ db_user: 'postgres', db_password: 'tenant-secret' })
-    expect(t.db_host).toBe('shop-1700000000000-db')
+    expect(t.db_host).toBe('shop-1700000000000-xr')
     expect(t.upstream_ssl).toBe(false)
   })
 
   it('targets only the tenant\'s own database host, derived from its slug', () => {
-    expect(buildTenantRegistration(input).tenant.db_host).toBe(`${input.slug}-db`)
-    expect(() => buildTenantRegistration({ ...input, dbHost: 'other-db' })).toThrow(ExternalDbConfigError)
+    expect(buildTenantRegistration(input).tenant.db_host).toBe(`${input.slug}-xr`)
+    expect(() => buildTenantRegistration({ ...input, dbHost: 'other-xr' })).toThrow(ExternalDbConfigError)
     expect(() => buildTenantRegistration({ ...input, dbHost: `${input.slug}-db.evil.test` })).toThrow(
       ExternalDbConfigError
     )
@@ -346,17 +346,17 @@ describe('curlConfig', () => {
 
 describe('connectionStringsForProject (what the project page shows)', () => {
   it('is null when the feature is off, so the dialog keeps saying it is unavailable', () => {
-    expect(connectionStringsForProject({}, 'shop-1')).toBeNull()
+    expect(connectionStringsForProject({}, 'shop-1', 'supabase_multitenant')).toBeNull()
   })
 
   it('is null, not a crash, when the operator misconfigured it or the slug is hostile', () => {
-    expect(connectionStringsForProject({ EXTERNAL_DB_HOST: 'bad host' }, 'shop-1')).toBeNull()
-    expect(connectionStringsForProject({ EXTERNAL_DB_HOST: 'db.example.test' }, 'a.b')).toBeNull()
-    expect(connectionStringsForProject({ EXTERNAL_DB_HOST: 'db.example.test' }, '')).toBeNull()
+    expect(connectionStringsForProject({ EXTERNAL_DB_HOST: 'bad host' }, 'shop-1', 'supabase_multitenant')).toBeNull()
+    expect(connectionStringsForProject({ EXTERNAL_DB_HOST: 'db.example.test' }, 'a.b', 'supabase_multitenant')).toBeNull()
+    expect(connectionStringsForProject({ EXTERNAL_DB_HOST: 'db.example.test' }, '', 'supabase_multitenant')).toBeNull()
   })
 
   it('returns strings without a password for a configured install', () => {
-    const c = connectionStringsForProject({ EXTERNAL_DB_HOST: 'db.example.test' }, 'shop-1')
+    const c = connectionStringsForProject({ EXTERNAL_DB_HOST: 'db.example.test' }, 'shop-1', 'supabase_multitenant')
     expect(c?.session.url).toContain('postgres.shop-1:[YOUR-PASSWORD]@db.example.test:5432')
     expect(JSON.stringify(c)).not.toMatch(/password=|:[^@\[]+@db/)
   })
@@ -371,14 +371,14 @@ describe('every connection string round-trips through a real URL parser (class: 
       for (const pw of passwords) {
         it(`host=${h} slug=${s.slice(0, 12)} pw=${JSON.stringify(pw)?.slice(0, 14)}`, () => {
           const cfg = loadExternalDbConfig({ EXTERNAL_DB_HOST: h })!
-          const c = buildConnectionStrings(cfg, s, pw === undefined ? {} : { password: pw })
+          const c = buildConnectionStrings(cfg, s, pw === undefined ? { database: 'supabase_multitenant' } : { database: 'supabase_multitenant', password: pw })
           for (const [e, port] of [[c.session, 5432], [c.transaction, 6543]] as const) {
             const u = new URL(e.url)
             expect(u.protocol).toBe('postgresql:')
             expect(u.hostname).toBe(h)
             expect(u.port).toBe(String(port))
             expect(decodeURIComponent(u.username)).toBe(`postgres.${s}`)
-            expect(u.pathname).toBe('/postgres')
+            expect(u.pathname).toBe('/supabase_multitenant')
             expect(u.search).toBe('?sslmode=require')
             expect(u.hash).toBe('')
             if (pw !== undefined) expect(decodeURIComponent(u.password)).toBe(pw)

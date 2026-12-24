@@ -139,6 +139,14 @@ function requireDatabase(database: unknown): string {
   return database
 }
 
+/**
+ * The name of the per-project relay container, which is also the host name the pooler reaches it
+ * on. Derived from the slug only, never taken from a caller (see `buildTenantRegistration`).
+ */
+export function relayHost(slug: string): string {
+  return `${requireSlug(slug)}-xr`
+}
+
 /** Percent-encode everything that is not an unreserved URI character, including `! * ' ( )`. */
 function encodeUserInfo(value: string): string {
   return encodeURIComponent(value).replace(/[!*'()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
@@ -171,10 +179,12 @@ export const PASSWORD_PLACEHOLDER = '[YOUR-PASSWORD]'
 export function buildConnectionStrings(
   config: ExternalDbConfig,
   slug: string,
-  options: { password?: string; database?: string } = {}
+  options: { password?: string; database: string }
 ): ConnectionStrings {
   const safeSlug = requireSlug(slug)
-  const database = requireDatabase(options.database ?? 'postgres')
+  // No default: a guessed name is the bug this replaces. The caller reads it from the project's
+  // database container (`databaseFromContainerEnv`), the one place that name is derived.
+  const database = requireDatabase(options.database)
   const user = `postgres.${safeSlug}`
   const sslmode = config.selfSigned ? 'require' : 'verify-full'
   const secret = options.password === undefined ? PASSWORD_PLACEHOLDER : encodeUserInfo(options.password)
@@ -207,11 +217,12 @@ export function buildConnectionStrings(
  */
 export function connectionStringsForProject(
   env: Record<string, string | undefined>,
-  slug: string
+  slug: string,
+  database: string
 ): ConnectionStrings | null {
   try {
     const config = loadExternalDbConfig(env)
-    return config ? buildConnectionStrings(config, slug) : null
+    return config ? buildConnectionStrings(config, slug, { database }) : null
   } catch {
     return null
   }
@@ -253,16 +264,17 @@ export interface PoolerTenantRegistration {
 /**
  * The body of `PUT /api/tenants/<slug>` on the pooler.
  *
- * Isolation (constitution I): the tenant can only ever point at its OWN database container
- * (`<slug>-db`, derived here, never taken from the caller), accepts one login (`postgres`) whose
+ * Isolation (constitution I): the tenant can only ever point at its OWN relay container
+ * (`<slug>-xr`, derived here, never taken from the caller), which forwards to that project's
+ * database and nothing else. It accepts one login (`postgres`) whose
  * password is this project's, and refuses plaintext. Another project's credentials fail the
  * password check against this tenant's stored secret.
  */
 export function buildTenantRegistration(input: TenantRegistrationInput): PoolerTenantRegistration {
   const slug = requireSlug(input.slug)
   const database = requireDatabase(input.database)
-  if (input.dbHost !== `${slug}-db`) {
-    throw new ExternalDbConfigError('A tenant may only be registered against its own database container')
+  if (input.dbHost !== relayHost(slug)) {
+    throw new ExternalDbConfigError('A tenant may only be registered against its own relay container')
   }
   if (!Number.isInteger(input.dbPort) || input.dbPort < 1 || input.dbPort > 65535) {
     throw new ExternalDbConfigError('Invalid database port')
