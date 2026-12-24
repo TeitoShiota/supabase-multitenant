@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:isolation": "vitest run -c vitest.isolation.config.ts",
+    "test:isolation:dataplane": "python3 tests/isolation/dataplane/dataplane.py --report reports/isolation/dataplane.json",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
     "db:studio": "prisma studio",

@@ -302,6 +302,19 @@ The suite truncates every table, so it refuses to start unless `ISOLATION_DATABA
 (never the ambient `DATABASE_URL`) and the database name contains `iso`, `isolation`, `test`,
 `throwaway` or `tmp`. `npm test` does not run it.
 
+**Data plane** (`tests/isolation/dataplane/dataplane.py`): needs a running preview
+(`scripts/ail-preview/preview.sh up`) and Docker; it is not part of CI. It creates two tenants
+through the panel, then probes from inside Docker: tenant A's database password and anon/service_role
+JWTs are refused by tenant B's Postgres, PostgREST and GoTrue (while B's own are accepted, as a
+control), B's database is unreachable from A's network, no tenant container mounts `docker.sock`
+or runs privileged / in a host namespace, and nothing answers on the Envoy admin ports of the
+network gateway. Credentials reach the probes through `docker run -e NAME` and are scrubbed from
+the report. Run it under the preview lock, and it deletes its tenants when done:
+
+```bash
+flock ~/.hermes/smt-preview.lock npm run test:isolation:dataplane   # exit 2 + "SKIP" if no preview
+```
+
 ---
 
 ## 🔧 Troubleshooting
