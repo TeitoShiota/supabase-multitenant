@@ -222,7 +222,10 @@ export async function rollbackFailedCreate(created: CreatedProjectResources): Pr
         () => false,
       )
       if (!hasCompose) return
-      await execAsync('docker compose down --volumes --remove-orphans', {
+      // Name the project explicitly. A failure before the compose rewrite leaves the raw template,
+      // whose `name: supabase` would otherwise point `down -v` at someone else's stack. The `=` form
+      // keeps a slug with a leading '-' from being read as an option.
+      await execAsync(`docker compose --project-name=${slug} down --volumes --remove-orphans`, {
         cwd: dockerDir,
         env: await composeEnv(dockerDir),
         timeout: 120000,

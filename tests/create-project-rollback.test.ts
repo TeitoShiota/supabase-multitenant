@@ -188,9 +188,12 @@ describe('createProject rolls back a failed create', () => {
     expect(result).toEqual({ success: false, error: 'ENOSPC: no space left on device' })
     expect(await projectFolders()).toEqual([])
     expect(mocks.projectDelete).toHaveBeenCalledTimes(1)
-    expect(dockerCall('compose down --volumes --remove-orphans')).toHaveLength(1)
+    const downs = dockerCall('down --volumes --remove-orphans')
+    expect(downs).toHaveLength(1)
+    // Scoped to this project, never to the compose file's own `name:`.
+    expect(downs[0]).toMatch(/^docker compose --project-name=acme-\d+ down /)
     expect(dockerCall('network rm')).toHaveLength(1)
-    const downOpts = mocks.exec.mock.calls.find((c) => String(c[0]).includes('compose down'))?.[1] as { cwd: string }
+    const downOpts = mocks.exec.mock.calls.find((c) => String(c[0]).includes('down --volumes'))?.[1] as { cwd: string }
     expect(downOpts.cwd).toMatch(/projects\/acme-\d+\/docker$/)
     expect(mocks.removeRouter).toHaveBeenCalledTimes(1)
   })
