@@ -317,3 +317,106 @@ describe('rollbackFailedCreate', () => {
     expect(await rollbackFailedCreate({ id: 'p1', slug: 'acme-1', projectDir: dir })).toEqual([])
   })
 })
+
+// ---- Reviewer attack tests (smt-reviewer, SMT-15 round 1) ----
+// The core template is copied verbatim and only gets `name: <slug>` when the rewritten compose is
+// written back. A failure in between leaves a compose file whose project is `supabase`, and a
+// rollback `docker compose down --volumes` from that folder then removes whatever stack on the host
+// is called `supabase` (reproduced live: a foreign `supabase` container and volume were deleted).
+
+/** Compose project a `docker compose` call acts on: `-p`/`--project-name`, else `name:` in cwd's file. */
+async function effectiveComposeProject(cmd: string, cwd: string | undefined): Promise<string> {
+  const flag = /(?:^|\s)(?:-p|--project-name)(?:\s+|=)(\S+)/.exec(cmd)
+  if (flag) return flag[1].replace(/^['"]|['"]$/g, '')
+  if (/COMPOSE_PROJECT_NAME=/.test(cmd)) return 'env-in-command'
+  const file = await fsp.readFile(path.join(cwd ?? '.', 'docker-compose.yml'), 'utf8')
+  return /^name:\s*(\S+)\s*$/m.exec(file)?.[1] ?? path.basename(cwd ?? '')
+}
+
+describe('reviewer attacks: the rollback only ever tears down this project', () => {
+  let composeProjects: string[]
+  let slugs: string[]
+
+  beforeEach(() => {
+    composeProjects = []
+    slugs = []
+    mocks.projectCreate.mockImplementation(async ({ data }) => {
+      slugs.push(data.slug)
+      return { id: 'p1', ...data }
+    })
+    mocks.exec.mockImplementation((cmd: string, ...rest: unknown[]) => {
+      const cb = rest[rest.length - 1] as (err: Error | null, out?: unknown) => void
+      const opts = (rest.length > 1 ? rest[0] : {}) as { cwd?: string; env?: NodeJS.ProcessEnv }
+      if (cmd.startsWith('docker compose')) {
+        const fromEnv = opts.env?.COMPOSE_PROJECT_NAME
+        const done = (p: string) => {
+          composeProjects.push(p)
+          cb(null, { stdout: '', stderr: '' })
+        }
+        if (fromEnv && !/(?:^|\s)(?:-p|--project-name)(?:\s|=)/.test(cmd)) return done(fromEnv)
+        effectiveComposeProject(cmd, opts.cwd).then(done, (e) => cb(e))
+        return
+      }
+      if (cmd.startsWith('docker ')) {
+        dockerCalls.push(cmd)
+        return cb(null, { stdout: '', stderr: '' })
+      }
+      ;(mocks.actualExec as unknown as (c: string, cb: (e: Error | null, o?: unknown) => void) => void)(cmd, cb)
+    })
+  })
+
+  const expectOnlyOwnProject = () => {
+    expect(slugs).toHaveLength(1)
+    for (const p of composeProjects) expect(p).toBe(slugs[0])
+    expect(composeProjects).not.toContain('supabase')
+  }
+
+  it('slot allocation fails (raw template on disk): compose down never targets the `supabase` project', async () => {
+    mocks.allocateSlot.mockRejectedValue(new Error('no free gateway slot'))
+
+    const result = await createProject('Acme', 'user-1')
+
+    expect(result).toEqual({ success: false, error: 'no free gateway slot' })
+    expectOnlyOwnProject()
+    expect(await projectFolders()).toEqual([])
+  })
+
+  it('AUTH_URL unset (base domain throws mid-rewrite): compose down never targets `supabase`', async () => {
+    delete process.env.AUTH_URL
+    const savedNextAuth = process.env.NEXTAUTH_URL
+    delete process.env.NEXTAUTH_URL
+    try {
+      const result = await createProject('Acme', 'user-1')
+
+      expect(result.success).toBe(false)
+      expectOnlyOwnProject()
+      expect(await projectFolders()).toEqual([])
+    } finally {
+      if (savedNextAuth !== undefined) process.env.NEXTAUTH_URL = savedNextAuth
+    }
+  })
+
+  it.each(['Ørestad', 'Æblehaven', 'Åbyhøj', '-x', '../x', '.env'])(
+    'a user-chosen name %j that the namespacing rejects cannot make the rollback tear down `supabase`',
+    async (name) => {
+      const result = await createProject(name, 'user-1')
+
+      expect(result.success).toBe(false)
+      expectOnlyOwnProject()
+      expect(await projectFolders()).toEqual([])
+      expect(mocks.projectDelete).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('control: env write fails after the namespaced compose is written; down targets the slug', async () => {
+    mocks.writeSecretFile.mockImplementation(async (file: string) => {
+      if (file.endsWith(`${path.sep}.env`)) throw new Error('ENOSPC')
+    })
+
+    const result = await createProject('Acme', 'user-1')
+
+    expect(result).toEqual({ success: false, error: 'ENOSPC' })
+    expect(composeProjects.length).toBeGreaterThan(0)
+    expectOnlyOwnProject()
+  })
+})
