@@ -155,9 +155,29 @@ function authServiceBlock(
   if (!serviceMatch) return null
   const start = afterServices + serviceMatch.index + serviceMatch[0].length
   const rest = composeContent.slice(start)
-  const endMatch = rest.match(new RegExp(`\\n${serviceIndent}\\S|\\n\\S`))
-  const end = endMatch?.index !== undefined ? start + endMatch.index : composeContent.length
+  // The service ends at the next content line at or above the service indent. Blank lines and comments
+  // are free-form YAML wherever they sit, so they never end it.
+  let end = composeContent.length
+  let offset = 0
+  for (const line of rest.split('\n')) {
+    const content = line.trim()
+    if (offset > 0 && content !== '' && !content.startsWith('#') && /^[ \t]*/.exec(line)![0].length <= serviceIndent.length) {
+      end = start + offset - 1 // before the newline that precedes this line
+      break
+    }
+    offset += line.length + 1
+  }
   return { start, end, block: composeContent.slice(start, end), serviceIndent }
+}
+
+/**
+ * The `environment:` key of the auth service, at the indent of the service's own keys. An
+ * `environment:` nested deeper (inside an `x-*` extension field) is not the container's environment.
+ */
+function authEnvironmentMatch(block: string): RegExpMatchArray | null {
+  const first = /^([ \t]+)[^\s#]/m.exec(block.replace(/^[^\n]*/, ''))
+  if (!first) return null
+  return block.match(new RegExp(`^(${first[1]})["']?environment["']?:[ \\t]*(?:#.*)?$`, 'm'))
 }
 
 /** An active (not commented-out) line that sets `key`, in map (`KEY: v`) or list (`- KEY=v`) form. */
@@ -175,7 +195,7 @@ function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string
   if (!found) return composeContent
   const { start: blockStart, block } = found
 
-  const environmentMatch = block.match(/^([ \t]*)["']?environment["']?:[ \t]*(?:#.*)?$/m)
+  const environmentMatch = authEnvironmentMatch(block)
   if (!environmentMatch) return composeContent // not a GoTrue block we understand; leave it alone
 
   const missing = wanted.filter(([key]) => !hasActiveKey(block, key))
@@ -349,7 +369,7 @@ export function ensureAuthMfaEnv(composeContent: string): string {
 export function mfaComposeStructureProblem(composeContent: string): string | null {
   const found = authServiceBlock(composeContent)
   if (!found) return "has no auth service the panel can find (it must be a plain `auth:` key under `services:`)"
-  if (!/^[ \t]*["']?environment["']?:[ \t]*(?:#.*)?$/m.test(found.block)) {
+  if (!authEnvironmentMatch(found.block)) {
     return 'has an auth service without a plain `environment:` block (env_file, a flow map or an anchor are not supported)'
   }
   return null
@@ -374,7 +394,22 @@ function unquote(value: string): string | null {
  * `${KEY_OVERRIDE:-5}` and `${OTHER:-${KEY:-true}}` only mention it, and something else wins there.
  */
 function readsPanelVariable(value: string, key: string): boolean {
-  return new RegExp('^\\$\\{' + key + '(?::-.*)?\\}$').test(value)
+  const head = '${' + key
+  if (!value.startsWith(head) || !value.endsWith('}')) return false
+  const rest = value.slice(head.length)
+  if (rest !== '}' && !rest.startsWith(':-')) return false
+  // The first `${` must close at the very end: `${KEY:-a}${OTHER:-b}` is two expressions, rendered side by side.
+  let depth = 0
+  for (let i = 0; i < value.length; i++) {
+    if (value.startsWith('${', i)) {
+      depth++
+      i++
+    } else if (value[i] === '}') {
+      depth--
+      if (depth === 0) return i === value.length - 1
+    }
+  }
+  return false
 }
 
 function lineReadsPanelVariable(line: string, key: string): boolean {
