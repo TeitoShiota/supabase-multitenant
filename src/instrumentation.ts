@@ -14,6 +14,12 @@ export async function register(): Promise<void> {
   // with it the import — from the edge bundle. With an early return the import survives into the
   // edge compilation, which then fails on the node-only modules it pulls in.
   if (process.env.NEXT_RUNTIME === 'nodejs') {
+    // First, and NOT inside a try/catch: a panel whose data directory the host daemon cannot see at
+    // the same path must not run, because every project it creates would be broken in ways that do
+    // not name the cause (see data-path-guard.ts). Throwing here stops the server from starting.
+    const { verifyDataPathAtStartup } = await import('./lib/data-path-guard')
+    await verifyDataPathAtStartup()
+
     try {
       const { startOnce } = await import('./lib/idle-reaper-runtime')
       startOnce()

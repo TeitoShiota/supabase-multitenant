@@ -1,0 +1,282 @@
+/**
+ * Guard: the panel's data directory must be visible to the host Docker daemon at the SAME path.
+ *
+ * The panel writes each project's files under `DATA_PATH` in its own container, but runs
+ * `docker compose` for the project through `docker.sock`, i.e. on the host. The bind paths in the
+ * project's compose file are therefore resolved by the host daemon. When the panel container maps
+ * the data directory to a different path (the old `${DATA_PATH}/core:/data/core` layout), the host
+ * does not find the files the panel just wrote, Docker creates empty root-owned directories in
+ * their place, and the symptoms are far away from the cause (`98-webhooks.sql: Is a directory`,
+ * `password authentication failed for user "supabase_auth_admin"`, `container <proj>-db is
+ * unhealthy`).
+ *
+ * This module asks the daemon how the panel's own container is mounted and refuses to go on when
+ * `DATA_PATH` is not bind-mounted at the identical path.
+ *
+ * Not applicable (verdict `ok`): development mode, and a panel that does not run in a container
+ * (its paths are host paths already). `DATA_PATH_GUARD_DISABLED=1` switches the guard off for
+ * setups that know better (e.g. a remote daemon with its own path mapping).
+ */
+import { existsSync, readFileSync } from 'fs'
+import * as http from 'http'
+import * as os from 'os'
+import * as path from 'path'
+
+import { ENV_MODE, getDataPath } from './paths'
+
+/** One entry of `Mounts` in `GET /containers/<id>/json`. Only the fields the guard reads. */
+export interface InspectedMount {
+  Type?: string
+  Source?: string
+  Destination?: string
+  Name?: string
+  RW?: boolean
+}
+
+export interface InspectedContainer {
+  Mounts?: InspectedMount[]
+}
+
+type Env = Record<string, string | undefined>
+
+/** Everything the guard touches outside itself, injectable so tests never need a real daemon. */
+export interface GuardDeps {
+  env: Env
+  exists: (p: string) => boolean
+  readFile: (p: string) => string
+  hostname: () => string
+  inspect: (containerId: string) => Promise<InspectedContainer>
+}
+
+export type GuardResult =
+  | { status: 'ok'; reason: 'bind-mount' | 'not-in-container' | 'development' | 'disabled'; dataPath: string; message?: undefined }
+  | { status: 'mismatch'; dataPath: string; message: string }
+  | { status: 'unverified'; dataPath: string; message: string }
+
+/** Raised when a compose call (or startup) must not go on. `message` is meant for the log/UI. */
+export class DataPathError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'DataPathError'
+  }
+}
+
+const HEX_ID = /^[0-9a-f]{12,64}$/
+const MAX_BODY_BYTES = 4 * 1024 * 1024
+const DEFAULT_SOCKET = '/var/run/docker.sock'
+
+/**
+ * The id of the container this process runs in.
+ *
+ * Primary source: `/proc/self/mountinfo`. Docker bind-mounts `/etc/hostname`, `/etc/hosts` and
+ * `/etc/resolv.conf` from `/var/lib/docker/containers/<64-hex id>/`, which survives a custom
+ * `hostname:`. Fallback: the default hostname, which is the 12-hex short id. Both are validated as
+ * hex before they go into an API path.
+ */
+export function findSelfContainerId(mountinfo: string, hostname: string): string | null {
+  const fromMounts = /\/docker\/containers\/([0-9a-f]{64})\//.exec(mountinfo)
+  if (fromMounts) return fromMounts[1]
+  return HEX_ID.test(hostname) ? hostname : null
+}
+
+/** Absolute, normalised, no trailing slash. */
+function norm(p: string): string {
+  return path.posix.normalize(p).replace(/(.)\/+$/, '$1')
+}
+
+/** True when `child` is `dir` itself or below it (whole path segments, not a string prefix). */
+function isUnder(child: string, dir: string): boolean {
+  return child === dir || child.startsWith(dir === '/' ? '/' : `${dir}/`)
+}
+
+/** Reads the mounts and decides. Pure apart from the injected deps. */
+export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
+  const env = deps.env
+  const dataPath = norm(getDataPath(env))
+
+  if (env.DATA_PATH_GUARD_DISABLED === '1' || env.DATA_PATH_GUARD_DISABLED === 'true') {
+    return { status: 'ok', reason: 'disabled', dataPath }
+  }
+  if ((env[ENV_MODE] || 'development') !== 'production') {
+    return { status: 'ok', reason: 'development', dataPath }
+  }
+
+  let mountinfo = ''
+  try {
+    mountinfo = deps.readFile('/proc/self/mountinfo')
+  } catch {
+    // no /proc (not Linux): the .dockerenv test below still decides
+  }
+  const inContainer =
+    deps.exists('/.dockerenv') || deps.exists('/run/.containerenv') || /\/docker\/containers\/[0-9a-f]{64}\//.test(mountinfo)
+  if (!inContainer) return { status: 'ok', reason: 'not-in-container', dataPath }
+
+  const mismatch = (detail: string): GuardResult => ({
+    status: 'mismatch',
+    dataPath,
+    message:
+      `DATA_PATH ${dataPath} is not visible to the host Docker daemon at the same path: ${detail}. ` +
+      `Project files are written here but \`docker compose\` runs on the host, so the data directory must be ` +
+      `bind-mounted at the identical path inside and outside the container ` +
+      `(\`-v ${dataPath}:${dataPath}\`, \`DATA_PATH=${dataPath}\`).`,
+  })
+
+  if (!path.posix.isAbsolute(dataPath)) {
+    return mismatch(`it is not an absolute path, so compose would resolve it against the host's working directory (set an absolute DATA_PATH)`)
+  }
+
+  const unverified = (why: string): GuardResult => ({
+    status: 'unverified',
+    dataPath,
+    message: `could not verify that DATA_PATH ${dataPath} is mounted at the same path on the host: ${why}`,
+  })
+
+  const id = findSelfContainerId(mountinfo, deps.hostname())
+  if (!id) return unverified('could not determine this container\'s id (custom hostname and no container mounts in /proc/self/mountinfo)')
+
+  let container: InspectedContainer
+  try {
+    container = await deps.inspect(id)
+  } catch (error) {
+    return unverified(error instanceof Error ? error.message : String(error))
+  }
+
+  const raw = container?.Mounts
+  if (!Array.isArray(raw)) return unverified('the Docker API answer has no Mounts list')
+  const mounts: (InspectedMount & { Destination: string })[] = []
+  for (const m of raw) {
+    if (!m || typeof m !== 'object' || typeof m.Destination !== 'string') {
+      return unverified('the Docker API answer has a malformed mount entry')
+    }
+    mounts.push({ ...m, Destination: norm(m.Destination) })
+  }
+
+  // 1. The mount that holds DATA_PATH: the most specific one whose destination covers it.
+  const covering = mounts.filter((m) => isUnder(dataPath, m.Destination)).sort((a, b) => b.Destination.length - a.Destination.length)[0]
+  if (!covering) {
+    const sub = mounts.filter((m) => isUnder(m.Destination, dataPath)).map((m) => m.Destination)
+    return mismatch(
+      sub.length
+        ? `it is not a mount of its own: only ${sub.join(', ')} are mounted, the rest of the data directory lives in the container's own filesystem and the host cannot see it`
+        : `the container has no mount for it`
+    )
+  }
+  if (covering.Type !== 'bind' || typeof covering.Source !== 'string') {
+    const where = covering.Source ? ` (host side ${covering.Source})` : ''
+    return mismatch(`the container mounts it as ${covering.Type ?? 'unknown'} at ${covering.Destination}${where}, not as a host bind mount`)
+  }
+  const hostPath = norm(path.posix.join(covering.Source, path.posix.relative(covering.Destination, dataPath)))
+  if (hostPath !== dataPath) {
+    return mismatch(`on the host it is ${hostPath} (mount ${covering.Source} -> ${covering.Destination})`)
+  }
+
+  // 2. Mounts nested below DATA_PATH must also be same-path binds, or compose resolves that part elsewhere.
+  for (const m of mounts) {
+    if (m === covering || !isUnder(m.Destination, dataPath) || m.Destination === dataPath) continue
+    if (m.Type !== 'bind' || typeof m.Source !== 'string' || norm(m.Source) !== m.Destination) {
+      return mismatch(`the nested mount ${m.Destination} comes from ${m.Source ?? m.Type ?? 'elsewhere'}, not from the same path on the host`)
+    }
+  }
+
+  return { status: 'ok', reason: 'bind-mount', dataPath }
+}
+
+export interface DockerInspectOptions {
+  socketPath?: string
+  /** Value of `DOCKER_HOST`; only `unix://` is supported. */
+  dockerHost?: string
+  timeoutMs?: number
+}
+
+/** `GET /containers/<id>/json` over the docker unix socket, with a size cap and a timeout. */
+export function dockerInspect(options: DockerInspectOptions = {}): (id: string) => Promise<InspectedContainer> {
+  return (id) =>
+    new Promise<InspectedContainer>((resolve, reject) => {
+      if (!HEX_ID.test(id)) return reject(new Error('refusing to inspect: not a container id'))
+      let socketPath = options.socketPath
+      if (!socketPath) {
+        const host = options.dockerHost
+        if (host && !host.startsWith('unix://')) {
+          return reject(new Error(`DOCKER_HOST ${host.split('@').pop()} is not a unix socket; the guard can only inspect over a unix socket`))
+        }
+        socketPath = host ? host.slice('unix://'.length) : DEFAULT_SOCKET
+      }
+      const timeoutMs = options.timeoutMs ?? 5000
+      const req = http.request({ socketPath, path: `/containers/${id}/json`, method: 'GET', timeout: timeoutMs }, (res) => {
+        const chunks: Buffer[] = []
+        let size = 0
+        res.on('data', (c: Buffer) => {
+          size += c.length
+          if (size > MAX_BODY_BYTES) {
+            reject(new Error('Docker API answer too large'))
+            req.destroy()
+            return
+          }
+          chunks.push(c)
+        })
+        res.on('end', () => {
+          if (res.statusCode !== 200) return reject(new Error(`Docker API answered ${res.statusCode} for container ${id.slice(0, 12)}`))
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')) as InspectedContainer)
+          } catch {
+            reject(new Error('Docker API answer is not JSON'))
+          }
+        })
+        res.on('error', reject)
+      })
+      req.on('timeout', () => {
+        reject(new Error(`Docker API timed out after ${timeoutMs} ms`))
+        req.destroy()
+      })
+      req.on('error', reject)
+      req.end()
+    })
+}
+
+function realDeps(): GuardDeps {
+  return {
+    env: process.env,
+    exists: existsSync,
+    readFile: (p) => readFileSync(p, 'utf8'),
+    hostname: () => os.hostname(),
+    inspect: dockerInspect({ dockerHost: process.env.DOCKER_HOST }),
+  }
+}
+
+let okResult: GuardResult | null = null
+
+/** For tests: forget a cached `ok`. */
+export function resetDataPathGuardCache(): void {
+  okResult = null
+}
+
+/**
+ * Before any compose call: resolves when the data path is fine, throws {@link DataPathError} when
+ * it is wrong OR cannot be verified (fail closed: a compose run on an unverifiable path is exactly
+ * the silent-corruption case). A positive verdict is cached: a running container's mounts cannot
+ * change.
+ */
+export async function assertDataPath(deps: GuardDeps = realDeps()): Promise<GuardResult> {
+  if (okResult) return okResult
+  const result = await checkDataPath(deps)
+  if (result.status === 'ok') {
+    okResult = result
+    return result
+  }
+  throw new DataPathError(result.message)
+}
+
+/**
+ * At boot: throws {@link DataPathError} on a proven mismatch so the panel refuses to run. When the
+ * daemon cannot be asked yet (restarting, socket not ready) it only warns: the panel must not
+ * crash-loop on a transient docker outage, and {@link assertDataPath} still blocks every compose call.
+ */
+export async function verifyDataPathAtStartup(deps: GuardDeps = realDeps(), warn: (message: string) => void = console.warn): Promise<void> {
+  const result = await checkDataPath(deps)
+  if (result.status === 'mismatch') throw new DataPathError(result.message)
+  if (result.status === 'unverified') {
+    warn(`[data-path-guard] ${result.message}; compose calls stay blocked until it can be verified`)
+    return
+  }
+  if (result.status === 'ok') okResult = result
+}
