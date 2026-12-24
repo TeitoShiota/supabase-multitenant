@@ -51,6 +51,15 @@ export interface GuardDeps {
   readFile: (p: string) => string
   hostname: () => string
   inspect: (containerId: string) => Promise<InspectedContainer>
+  /** `GET /containers/json`: running containers, to spot ones that share another's network namespace. */
+  listContainers: () => Promise<ListedContainer[]>
+}
+
+/** One entry of `GET /containers/json`. Only the fields the guard reads. */
+export interface ListedContainer {
+  Id?: string
+  Names?: string[]
+  HostConfig?: { NetworkMode?: string }
 }
 
 export type GuardResult =
@@ -281,6 +290,38 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
         `Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
     )
   }
+  //     (3) no writable-layer proof (the containerd snapshotter, Docker 29's default, reports no
+  //         UpperDir): the bind sources are all we could compare, and a wrong panel whose bind comes
+  //         from another filesystem can look the same. The id came from /etc/hostname, which a
+  //         container shares with the one whose network namespace it joins, so when ANY container
+  //         joins the inspected one's namespace we cannot tell who we are: unverified.
+  if (!(upper && typeof claimedUpper === 'string')) {
+    let listed: ListedContainer[]
+    try {
+      listed = await deps.listContainers()
+    } catch (error) {
+      return unverified(
+        `could not list the containers to rule out a shared network namespace: ${error instanceof Error ? error.message : String(error)}`
+      )
+    }
+    if (!Array.isArray(listed)) return unverified('the Docker API container list is malformed')
+    const names = [container?.Name, ...(listed.find((c) => c?.Id === id)?.Names ?? [])]
+      .filter((n): n is string => typeof n === 'string')
+      .map((n) => n.replace(/^\//, ''))
+    const sharer = listed.find((c) => {
+      const mode = c?.HostConfig?.NetworkMode
+      if (typeof mode !== 'string' || !mode.startsWith('container:') || c?.Id === id) return false
+      const target = mode.slice('container:'.length)
+      return target !== '' && (id === target || (target.length >= 12 && id.startsWith(target)) || names.includes(target))
+    })
+    if (sharer) {
+      return unverified(
+        `container ${id.slice(0, 12)} is the network namespace of another container (\`network_mode: container:<x>\`), ` +
+          `and the Docker daemon reports no writable layer to prove which of them this process is. ` +
+          `Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
+      )
+    }
+  }
   for (const m of mounts) {
     if (!near(m.Destination) || m.Type !== 'bind' || typeof m.Source !== 'string') continue
     const here = ownMounts.find((o) => o.point === m.Destination)
@@ -339,11 +380,9 @@ export interface DockerInspectOptions {
   timeoutMs?: number
 }
 
-/** `GET /containers/<id>/json` over the docker unix socket, with a size cap and a timeout. */
-export function dockerInspect(options: DockerInspectOptions = {}): (id: string) => Promise<InspectedContainer> {
-  return (id) =>
-    new Promise<InspectedContainer>((resolve, reject) => {
-      if (!HEX_ID.test(id)) return reject(new Error('refusing to inspect: not a container id'))
+/** `GET <apiPath>` over the docker unix socket, with a size cap and a timeout; resolves the JSON body. */
+function dockerGet<T>(options: DockerInspectOptions, apiPath: string, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
       let socketPath = options.socketPath
       if (!socketPath) {
         const host = options.dockerHost
@@ -353,7 +392,7 @@ export function dockerInspect(options: DockerInspectOptions = {}): (id: string) 
         socketPath = host ? host.slice('unix://'.length) : DEFAULT_SOCKET
       }
       const timeoutMs = options.timeoutMs ?? 5000
-      const req = http.request({ socketPath, path: `/containers/${id}/json`, method: 'GET', timeout: timeoutMs }, (res) => {
+      const req = http.request({ socketPath, path: apiPath, method: 'GET', timeout: timeoutMs }, (res) => {
         const chunks: Buffer[] = []
         let size = 0
         res.on('data', (c: Buffer) => {
@@ -366,9 +405,9 @@ export function dockerInspect(options: DockerInspectOptions = {}): (id: string) 
           chunks.push(c)
         })
         res.on('end', () => {
-          if (res.statusCode !== 200) return reject(new Error(`Docker API answered ${res.statusCode} for container ${id.slice(0, 12)}`))
+          if (res.statusCode !== 200) return reject(new Error(`Docker API answered ${res.statusCode} for ${what}`))
           try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')) as InspectedContainer)
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')) as T)
           } catch {
             reject(new Error('Docker API answer is not JSON'))
           }
@@ -381,7 +420,20 @@ export function dockerInspect(options: DockerInspectOptions = {}): (id: string) 
       })
       req.on('error', reject)
       req.end()
-    })
+  })
+}
+
+/** `GET /containers/<id>/json`. */
+export function dockerInspect(options: DockerInspectOptions = {}): (id: string) => Promise<InspectedContainer> {
+  return (id) => {
+    if (!HEX_ID.test(id)) return Promise.reject(new Error('refusing to inspect: not a container id'))
+    return dockerGet<InspectedContainer>(options, `/containers/${id}/json`, `container ${id.slice(0, 12)}`)
+  }
+}
+
+/** `GET /containers/json` (running containers). */
+export function dockerList(options: DockerInspectOptions = {}): () => Promise<ListedContainer[]> {
+  return () => dockerGet<ListedContainer[]>(options, '/containers/json', 'the container list')
 }
 
 function realDeps(): GuardDeps {
@@ -391,6 +443,7 @@ function realDeps(): GuardDeps {
     readFile: (p) => readFileSync(p, 'utf8'),
     hostname: () => os.hostname(),
     inspect: dockerInspect({ dockerHost: process.env.DOCKER_HOST }),
+    listContainers: dockerList({ dockerHost: process.env.DOCKER_HOST }),
   }
 }
 

@@ -26,6 +26,7 @@ function deps(container: InspectedContainer, env: Record<string, string | undefi
     exists: (p: string) => p === '/.dockerenv',
     readFile: () => mountinfoFor(ID, container),
     hostname: () => 'panel',
+    listContainers: async () => [],
     inspect: async () => {
       d.calls++
       return container

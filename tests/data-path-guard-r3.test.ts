@@ -46,6 +46,7 @@ function deps(mountinfo: string, byId: Record<string, InspectedContainer>, hostn
       throw new Error(`ENOENT ${p}`)
     },
     hostname: () => hostname,
+    listContainers: async () => [],
     inspect: async (id) => {
       const c = byId[id]
       if (!c) throw new Error(`Docker API answered 404 for container ${id.slice(0, 12)}`)

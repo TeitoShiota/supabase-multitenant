@@ -35,6 +35,7 @@ function inContainer(
       throw new Error(`ENOENT ${p}`)
     },
     hostname: () => ID.slice(0, 12),
+    listContainers: async () => [],
     inspect: async (id) => {
       inspected.push(id)
       if (container instanceof Error) throw container

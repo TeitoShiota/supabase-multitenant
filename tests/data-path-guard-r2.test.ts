@@ -42,6 +42,7 @@ function deps(mountinfo: string, byId: Record<string, InspectedContainer>, hostn
       throw new Error(`ENOENT ${p}`)
     },
     hostname: () => hostname,
+    listContainers: async () => [],
     inspect: async (id) => {
       inspected.push(id)
       const c = byId[id]
