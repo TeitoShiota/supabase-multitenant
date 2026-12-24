@@ -50,7 +50,7 @@ function footprint(slug: string): string[] {
   return out.sort()
 }
 
-describe('multi-file function with _shared (the TMS layout)', () => {
+describe('multi-file function with _shared (the Supabase CLI layout)', () => {
   it('stores a function that imports ../_shared/cors.ts where the runtime resolves it', async () => {
     await deploySharedArchive('p-1', buildTgz([{ path: 'cors.ts', data: CORS }]))
     const fn = await deployFunctionArchive(

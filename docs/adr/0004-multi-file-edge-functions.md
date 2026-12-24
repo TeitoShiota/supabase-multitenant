@@ -17,7 +17,7 @@ supabase/functions/
   hello/lib/format.ts     import { fmt } from './lib/format.ts'
 ```
 
-One of our target apps has about 75 functions, most of which import from `../_shared/`. The edge
+A typical app has about 75 functions, most of which import from `../_shared/`. The edge
 runtime's `main` router starts a worker with `servicePath = /home/deno/functions/<name>`, and Deno
 resolves relative imports on disk, so `../_shared/x.ts` works if (and only if) `_shared/` sits
 beside the function folders under `volumes/functions/`.
@@ -38,13 +38,20 @@ beside the function folders under `volumes/functions/`.
    refuses everything it does not need.
 4. **Limits.** Total uncompressed size defaults to 20 MiB (`FUNCTIONS_MAX_UPLOAD_BYTES`, clamped to
    1 KiB–64 MiB), file count 5000, path depth 16. The compressed body is bounded while it is read and
-   decompression is capped, so a gzip bomb cannot exhaust memory. Next.js clones request bodies for
-   middleware and silently truncates them at 10 MiB; `experimental.middlewareClientMaxBodySize` is
-   raised to the 64 MiB hard maximum, and the route also rejects a body shorter than its
-   `Content-Length`.
+   decompression is capped, so a gzip bomb cannot exhaust memory. Next.js clones the body of every request
+   that middleware matches and silently truncates the clone at 10 MiB, so the upload route is excluded
+   from the middleware matcher (it checks the session and caps the body itself; on a Studio host the
+   `x-studio-gateway` header still routes it through the middleware). The global
+   `middlewareClientMaxBodySize` stays at its default, so no other route buffers more than 10 MiB
+   before authentication. The route also rejects a body shorter than its `Content-Length`.
 5. **Replace semantics.** Deploying a function folder replaces the whole folder (stale files from the
    last deploy disappear), like the CLI. `_shared` is **merged** by default, because one function's
-   deploy must not delete files other functions import; `replace=1` wipes it first.
+   deploy must not delete files other functions import; `replace=1` wipes it first. Because the runtime
+   serves any folder under `functions/` that has a root `index.{ts,js,mjs,tsx,jsx}`, an upload to
+   `_shared` containing such a root file is refused (400), and a merge into a `_shared` that already
+   holds one is refused (409, upload with `replace=1` to clear it); otherwise `/functions/v1/_shared`
+   would be a public function running with the project's service-role env. Names that differ only by
+   case or Unicode form are refused across the stored tree and the upload, not only inside one archive.
 6. **Atomic swap.** The archive is extracted into a staging folder on the same filesystem, outside
    `volumes/functions/` (the router would serve a folder in there), then renamed into place. Failure at
    any step leaves the previous version in place and removes the staging folder. Writes per project are
@@ -54,7 +61,7 @@ beside the function folders under `volumes/functions/`.
 
 ## Consequences
 
-- TMS-style functions deploy with one request per function plus one for `_shared`.
+- Apps that follow the Supabase CLI layout deploy with one request per function plus one for `_shared`.
 - The import map is still the project-wide `volumes/functions/deno.jsonc`; per-function `deno.json`
   is not honoured by the router and is out of scope here.
 - Deploying a function whose `_shared` dependencies are missing succeeds and fails at request time,
