@@ -16,14 +16,17 @@ const read = (p: string) => readFileSync(join(root, p), 'utf8')
 
 type Rule = { source: string; has?: unknown[]; missing?: unknown[]; headers: { key: string; value: string }[] }
 
-/** Headers Next would add, using its own matcher with its default (case-insensitive) routing. */
+/** Headers Next would add, using its own matcher and the config's caseSensitiveRoutes setting. */
 async function responseHeaders(pathname: string, reqHeaders: Record<string, string> = {}) {
   const prev = process.env.NODE_ENV
   ;(process.env as Record<string, string | undefined>).NODE_ENV = 'production'
   let rules: Rule[]
+  let caseSensitive = false
   try {
     delete require.cache[require.resolve(join(root, 'next.config.js'))]
-    rules = await require(join(root, 'next.config.js')).headers()
+    const cfg = require(join(root, 'next.config.js'))
+    caseSensitive = !!cfg.experimental?.caseSensitiveRoutes
+    rules = await cfg.headers()
   } finally {
     ;(process.env as Record<string, string | undefined>).NODE_ENV = prev
   }
@@ -37,7 +40,7 @@ async function responseHeaders(pathname: string, reqHeaders: Record<string, stri
       strict: true,
       removeUnnamedParams: true,
       regexModifier: (re: string) => modifyRouteRegex(re),
-      sensitive: false, // experimental.caseSensitiveRoutes defaults to false
+      sensitive: caseSensitive, // what Next passes from experimental.caseSensitiveRoutes
     })
     if (!match(pathname)) continue
     if ((rule.has || rule.missing) && !matchHas(req, {}, rule.has, rule.missing)) continue
