@@ -34,6 +34,8 @@ export interface InspectedMount {
 }
 
 export interface InspectedContainer {
+  /** Full 64-hex id; the short id (hostname fallback) is resolved to it. */
+  Id?: string
   Name?: string
   /** Overlay layer paths on the host; `UpperDir` is the container's writable layer. */
   GraphDriver?: { Data?: { UpperDir?: string } | null } | null
@@ -305,14 +307,22 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
       )
     }
     if (!Array.isArray(listed)) return unverified('the Docker API container list is malformed')
-    const names = [container?.Name, ...(listed.find((c) => c?.Id === id)?.Names ?? [])]
+    // The hostname fallback yields the 12-hex short id, but Docker lists a sharer's NetworkMode as
+    // `container:<full 64-hex id>`. Take the full id from the daemon's own answer, which must be a
+    // 64-hex id that the id we asked for is a prefix of; without it no sharer can be matched.
+    const answeredId = typeof container?.Id === 'string' ? container.Id.toLowerCase() : ''
+    const fullId = id.length === 64 ? id : /^[0-9a-f]{64}$/.test(answeredId) && answeredId.startsWith(id) ? answeredId : null
+    if (!fullId) {
+      return unverified(`the Docker API answer for container ${id.slice(0, 12)} does not carry its full id, so a shared network namespace cannot be ruled out`)
+    }
+    const names = [container?.Name, ...(listed.find((c) => c?.Id === fullId)?.Names ?? [])]
       .filter((n): n is string => typeof n === 'string')
       .map((n) => n.replace(/^\//, ''))
     const sharer = listed.find((c) => {
       const mode = c?.HostConfig?.NetworkMode
-      if (typeof mode !== 'string' || !mode.startsWith('container:') || c?.Id === id) return false
+      if (typeof mode !== 'string' || !mode.startsWith('container:') || c?.Id === fullId) return false
       const target = mode.slice('container:'.length)
-      return target !== '' && (id === target || (target.length >= 12 && id.startsWith(target)) || names.includes(target))
+      return target !== '' && (fullId === target || (target.length >= 12 && fullId.startsWith(target)) || names.includes(target))
     })
     if (sharer) {
       return unverified(
