@@ -401,6 +401,89 @@ export function mfaComposeStructureProblem(composeContent: string): string | nul
   return null
 }
 
+/**
+ * Resolve compose interpolation the way `docker compose` does, for the forms a value can take here:
+ * `${VAR}`, `${VAR:-default}`, `${VAR-default}`, nested defaults and `$$`. Returns null for anything
+ * else (`${VAR:?err}`, `${VAR:+x}`, a bare `$VAR`), which callers treat as "cannot tell".
+ */
+export function resolveComposeValue(value: string, vars: Record<string, string>): string | null {
+  let out = ''
+  for (let i = 0; i < value.length; i++) {
+    if (value.startsWith('$$', i)) {
+      out += '$'
+      i++
+    } else if (value.startsWith('${', i)) {
+      let depth = 0
+      let close = -1
+      for (let j = i; j < value.length; j++) {
+        if (value.startsWith('${', j)) {
+          depth++
+          j++
+        } else if (value[j] === '}') {
+          depth--
+          if (depth === 0) {
+            close = j
+            break
+          }
+        }
+      }
+      if (close < 0) return null
+      const inner = value.slice(i + 2, close)
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)(?::?-([\s\S]*))?$/.exec(inner)
+      if (!m) return null
+      const name = m[1]
+      const current = vars[name]
+      const colon = inner.startsWith(name + ':-')
+      const hasDefault = m[2] !== undefined
+      if (hasDefault && (current === undefined || (colon && current === ''))) {
+        const resolved = resolveComposeValue(m[2], vars)
+        if (resolved === null) return null
+        out += resolved
+      } else {
+        out += current ?? ''
+      }
+      i = close
+    } else if (value[i] === '$') {
+      return null
+    } else {
+      out += value[i]
+    }
+  }
+  return out
+}
+
+/**
+ * The MFA settings auth actually runs with. For each managed variable that has an active line in the
+ * auth service's `environment:` block, that line's value is resolved the way compose does, against
+ * `vars` (the project's `.env` over the panel's own environment). A variable with no line reads from
+ * `vars`, which is what the line `ensureAuthMfaEnv` adds will say. `unresolved` lists the managed
+ * keys whose line the panel cannot evaluate; those read as the default and must not be trusted.
+ */
+export function mfaViewFromCompose(
+  composeContent: string | null,
+  vars: Record<string, string>
+): { view: MfaView; unresolved: string[] } {
+  const derived: Record<string, string> = { ...vars }
+  const unresolved: string[] = []
+  const env = composeContent === null ? null : authEnvironmentBlock(composeContent)
+  if (env) {
+    const managed = new Set<string>(Object.values(mfaKeys))
+    for (const line of env.text.split('\n')) {
+      const m = MFA_LINE.exec(line)
+      if (!m || line.trimStart().startsWith('#') || !managed.has(m[4])) continue
+      const key = m[4]
+      const unquoted = unquote(m[5].replace(/^(["'])(.*)\1(?:[ \t]+#.*)?$/, '$1$2$1'))
+      const text = unquoted === null ? null : /^["']/.test(m[5]) ? unquoted : unquoted.replace(/[ \t]+#.*$/, '')
+      const resolved = text === null ? null : resolveComposeValue(text, vars)
+      delete derived[key.replace(/^GOTRUE_/, '')]
+      delete derived[key]
+      if (resolved === null) unresolved.push(key)
+      else derived[key] = resolved
+    }
+  }
+  return { view: mfaView(derived), unresolved }
+}
+
 /** Managed MFA keys whose line in the auth service the panel cannot safely re-point; saving would be ignored. */
 export function mfaComposeBlockers(composeContent: string): string[] {
   const env = authEnvironmentBlock(composeContent)

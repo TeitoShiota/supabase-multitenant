@@ -9,7 +9,8 @@ import {
   mfaComposeStructureProblem,
   ensureAuthProviderEnv,
   mfaEnvEntries,
-  mfaView,
+  mfaKeys,
+  mfaViewFromCompose,
   type MfaView,
   validateMfaInput,
   providerEnvEntries,
@@ -103,9 +104,82 @@ async function applyProvider(projectId: string, input: ProviderInput): Promise<S
   return { ok: true, providers, recreated }
 }
 
+/** `KEY=value` lines of a `.env` file, quotes stripped: the variables compose interpolates with. */
+function parseEnvText(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of text.split('\n')) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line)
+    if (!m) continue
+    out[m[1]] = m[2].replace(/^(["'])(.*)\1$/, '$2')
+  }
+  return out
+}
+
+async function readOptional(file: string): Promise<string | null> {
+  try {
+    return await fs.readFile(file, 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw err
+  }
+}
+
+/** The variables compose interpolates with: the panel process environment, the panel's records, and the `.env` file over both. */
+async function projectVars(dockerDir: string, recorded: Record<string, string>): Promise<Record<string, string>> {
+  const text = await readOptional(path.join(dockerDir, '.env')).catch(() => null)
+  // composeEnv hands compose the panel's own environment minus the keys the project's .env defines.
+  const panel = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined))
+  return { ...panel, ...recorded, ...(text === null ? {} : parseEnvText(text)) }
+}
+
+const MANAGED_MFA_KEY = new RegExp(`\\b(${Object.values(mfaKeys).join('|')})\\b`)
+
+/**
+ * Compose merges every file it loads, and a managed key in any of them beats the line the panel writes
+ * in docker-compose.yml. The panel edits only that file, so a project where another file could decide
+ * the value is refused (with the reason) instead of reporting a save that auth does not run.
+ * Returns the reason, or null when docker-compose.yml is all that matters for the MFA keys.
+ */
+async function composeFilesProblem(dockerDir: string, vars: Record<string, string>): Promise<string | null> {
+  for (const name of ['compose.yaml', 'compose.yml']) {
+    if ((await readOptional(path.join(dockerDir, name))) !== null) {
+      return `has a ${name}, which compose loads instead of docker-compose.yml`
+    }
+  }
+  let names = [
+    'docker-compose.override.yml',
+    'docker-compose.override.yaml',
+    'compose.override.yml',
+    'compose.override.yaml',
+  ]
+  if (vars.COMPOSE_FILE) {
+    const sep = vars.COMPOSE_PATH_SEPARATOR || ':'
+    const listed = vars.COMPOSE_FILE.split(sep).filter(Boolean)
+    const resolved = listed.map((f) => path.resolve(dockerDir, f))
+    if (resolved.some((f) => path.relative(dockerDir, f).startsWith('..'))) {
+      return 'sets COMPOSE_FILE to a file outside the project'
+    }
+    if (!resolved.includes(path.join(dockerDir, 'docker-compose.yml'))) {
+      return 'sets COMPOSE_FILE without docker-compose.yml'
+    }
+    names = [...names, ...listed.filter((f) => path.resolve(dockerDir, f) !== path.join(dockerDir, 'docker-compose.yml'))]
+  }
+  for (const name of names) {
+    const text = await readOptional(path.join(dockerDir, name))
+    if (text === null) continue
+    if (text.split('\n').some((l) => !l.trimStart().startsWith('#') && MANAGED_MFA_KEY.test(l))) {
+      return `sets an MFA variable in ${name}, which overrides docker-compose.yml`
+    }
+  }
+  return null
+}
+
 export async function readMfa(projectId: string): Promise<MfaView | null> {
   const found = await projectEnv(projectId)
-  return found ? mfaView(found.env) : null
+  if (!found) return null
+  const dockerDir = path.join(getProjectsBasePath(), found.slug, 'docker')
+  const compose = await readOptional(path.join(dockerDir, 'docker-compose.yml')).catch(() => null)
+  return mfaViewFromCompose(compose, await projectVars(dockerDir, found.env)).view
 }
 
 export type SaveMfaResult =
@@ -137,26 +211,50 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     const found = await projectEnv(projectId)
     if (!found) return { ok: false, error: 'No such project', status: 404 } as const
 
-    const checked = validateMfaInput(body, mfaView(found.env))
+    const dockerDir = path.join(getProjectsBasePath(), found.slug, 'docker')
+    const composePath = path.join(dockerDir, 'docker-compose.yml')
+
+    // A project made before this feature has an auth service that would drop these variables.
+    let compose: string | null = null
+    let vars: Record<string, string>
+    try {
+      compose = await readOptional(composePath)
+      vars = await projectVars(dockerDir, found.env)
+    } catch (err) {
+      // No compose on disk: the recreate below finds no auth service and reports that.
+      console.error('MFA save: cannot read the project files', (err as NodeJS.ErrnoException).code)
+      return { ok: false, status: 500, error: "Could not read the project's docker-compose.yml" } as const
+    }
+
+    // What auth runs now, read the way compose reads it (defaults, hard-coded values), not just the panel's variables.
+    const current = mfaViewFromCompose(compose, vars)
+    const checked = validateMfaInput(body, current.view)
     if (!checked.ok) return { ok: false, error: checked.error, status: 400 } as const
 
     // Only what the caller sent: a partial save must not rewrite settings it did not mention.
     const sent = MFA_SETTING_KEYS.filter((k) => k in (body as Record<string, unknown>))
     const entries = mfaEnvEntries(checked.value, sent)
 
-    const dockerDir = path.join(getProjectsBasePath(), found.slug, 'docker')
-    const composePath = path.join(dockerDir, 'docker-compose.yml')
-
-    // A project made before this feature has an auth service that would drop these variables.
-    let compose: string | null = null
+    let otherFiles: string | null
     try {
-      compose = await fs.readFile(composePath, 'utf8')
+      otherFiles = compose === null ? null : await composeFilesProblem(dockerDir, vars)
     } catch (err) {
-      // No compose on disk: the recreate below finds no auth service and reports that.
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        console.error('MFA save: cannot read docker-compose.yml', (err as NodeJS.ErrnoException).code)
-        return { ok: false, status: 500, error: "Could not read the project's docker-compose.yml" } as const
-      }
+      console.error('MFA save: cannot read a compose file', (err as NodeJS.ErrnoException).code)
+      return { ok: false, status: 500, error: "Could not read the project's compose files" } as const
+    }
+    if (otherFiles) {
+      return {
+        ok: false,
+        status: 409,
+        error: `This project ${otherFiles}, so MFA settings saved here might not reach auth. Remove that, then save again.`,
+      } as const
+    }
+    if (current.unresolved.length > 0) {
+      return {
+        ok: false,
+        status: 409,
+        error: `The auth service in this project's docker-compose.yml sets ${current.unresolved.join(', ')} in a form the panel cannot evaluate. Make it a plain value or a \${VAR:-default}, then save again.`,
+      } as const
     }
     let ensured = compose
     if (compose !== null) {
@@ -201,6 +299,8 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     await mergeEnvFile(path.join(dockerDir, '.env'), entries)
 
     const recreated = await recreateServices(dockerDir, ['auth'])
-    return { ok: true, mfa: mfaView({ ...found.env, ...entries }), recreated } as const
+    // Report what auth will run: the saved compose and variables, read back the way compose reads them.
+    const after = mfaViewFromCompose(ensured, { ...vars, ...entries }).view
+    return { ok: true, mfa: after, recreated } as const
   })
 }
