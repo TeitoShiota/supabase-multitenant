@@ -37,9 +37,12 @@ it inherits instead of deadlocking.
    `cb36bb53949a`); `selftest.sh` fails when that pin moves so both get bumped together.
 4. Every literal `image:` in `<data>/core/docker/docker-compose.yml` is pulled up front, so
    enabling a service group never runs into the panel's 120 s `compose up` timeout.
-5. The panel image `ail/supabase-multitenant:<12-char HEAD sha>` is built by
-   `scripts/ail-build-image.sh` (git archive of HEAD; it refuses a dirty tree, so commit first).
-   An existing tag is reused; `SMT_AIL_REBUILD=1` forces a rebuild.
+5. `up` refuses a working tree with uncommitted changes (tracked or untracked), before it looks at
+   the image cache: the preview runs the image of `HEAD`, so local edits would silently not be in
+   it. The panel image `ail/supabase-multitenant:<12-char HEAD sha>` is built by
+   `scripts/ail-build-image.sh` (git archive of HEAD).
+   An existing tag is reused; `SMT_AIL_REBUILD=1` forces a rebuild. Every image an `up` started
+   is appended to `<data>/images`, so `down --purge` can remove all of them.
 6. Compose project `smt-ail` (`compose.yml`): `db`, `panel` on `127.0.0.1:3100`, `proxy` on
    `127.0.0.1:3543`. It does not collide with the live preview (`smt-preview`, 3000/3443). Every
    container, volume and network carries the label `ail.smt-preview.data=<data dir>`; `up`, `smoke`
@@ -69,8 +72,14 @@ Health (`/api/health` on 3100, login page over https), register the first user v
 `/api/auth/register` (skipped when registration is already closed from an earlier run), sign in
 through Auth.js credentials, create and deploy a project, enable every service group the panel
 lists (including storage), wait for all project containers to be running and healthy, then check
-that the Studio host answers `307` to `/auth/login` without a session. Each `smoke` creates a new
-project; `down --purge` removes them all.
+that the Studio host answers `307` to `/auth/login` without a session.
+
+Smoke projects are named `ail-preview-smoke`. A green `smoke` deletes its project through
+`DELETE /api/projects/<id>` and checks that no container, volume or network of it is left, so
+repeated runs do not pile up tenant stacks. A failed `smoke` keeps its project for debugging
+(`SMT_AIL_SMOKE_KEEP=1` keeps it on success too); the next `smoke` deletes every project named
+`ail-preview-smoke` with a `ail-preview-smoke-<number>` slug before it creates its own, and never
+touches any other project.
 
 ## `down` and `down --purge`
 
@@ -78,8 +87,14 @@ Before the first docker call, `down` checks that every `smt-ail` object belongs 
 and that the data dir (if it exists) passes the purge rules below; otherwise it stops and touches
 nothing. Plain `down` stops the control plane and the tenant stacks. `--purge` also removes the
 `smt-ail` containers, volumes and network; every tenant stack: containers, volumes, networks; the
-data dir (as root in a throwaway container, since tenant bind mounts are root-owned); and the
-panel image (`SMT_AIL_KEEP_IMAGE=1` keeps it).
+data dir (as root in a throwaway container, since tenant bind mounts are root-owned); and every
+panel image listed in `<data>/images` or run by this data dir's panel container (only
+`ail/supabase-multitenant:<12 hex>` tags; `SMT_AIL_KEEP_IMAGE=1` keeps them).
+
+If the data dir was deleted by hand, `down` still looks for tenant stacks working under
+`<data>/projects/`. When an `smt-ail` object still carries this data dir's label, they are this
+preview's and get stopped/removed as usual. Otherwise nothing proves they are, so `down` names
+them, prints how to remove them by hand, touches nothing and exits non-zero.
 
 A tenant stack is a compose project whose containers all have their
 `com.docker.compose.project.working_dir` under `<data>/projects/`, or a folder there with no
@@ -101,7 +116,7 @@ label=com.docker.compose.project=smt-ail` and remove it by hand.
 | `SUPABASE_CORE_REF` | `self-hosted/v0.8.7` (tag, branch or full 40-char sha) |
 | `SUPABASE_CORE_REPO_URL` | `https://github.com/supabase/supabase` (https URL or absolute path) |
 | `SMT_AIL_BASE_DOMAIN` | `127-0-0-1.sslip.io` (lowercase DNS name) |
-| `SMT_AIL_REBUILD` / `SMT_AIL_KEEP_IMAGE` | `0` |
+| `SMT_AIL_REBUILD` / `SMT_AIL_KEEP_IMAGE` / `SMT_AIL_SMOKE_KEEP` | `0` |
 | `SMT_AIL_LOCK` | `/home/lasse/.hermes/smt-preview.lock` |
 | `SMT_AIL_LOCK_WAIT` | `1800` seconds |
 | `SMT_AIL_HEALTH_WAIT` | `180` seconds for the panel to answer after `compose up` |
