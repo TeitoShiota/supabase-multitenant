@@ -19,10 +19,44 @@ Every artifact records its size and a sha256 in the panel database (`project_bac
 
 ### Dump scope
 
-The default scope is the **application schema only** (`public`). Platform-managed schemas
-(`auth`, `storage`, `realtime`, …) are opt-in via the `schemas` option, because dumping them
-into a fresh project clashes with the roles and objects that project's own init scripts
-create. For a full platform move, request them explicitly — see #92 (auth migration).
+The default is the **whole database** (`pg_dump -Fc` as `supabase_admin`, owners and grants
+kept): every schema the application created, `auth`, `storage`, `vault`, `cron` (pg_cron jobs),
+extensions and the realtime publication. Two files sit next to the dump:
+
+| File | Content |
+| --- | --- |
+| `<dump>.roles.sql` | `pg_dumpall --roles-only`: roles and password hashes (owner-only, mode 600) |
+| `<dump>.sha256` | `sha256sum` lines for the dump and the roles file; written last, so its presence means the set is complete |
+
+If the roles dump fails, the whole backup fails: a full backup without its roles is not one.
+
+The old partial mode is still there: name `schemas` (or `"scope":"partial"`, which means
+`public`, `auth`, `storage`) and you get the previous dump, without owners or grants and without
+roles/manifest. `"scope":"full"` with `schemas` is refused rather than guessed at.
+
+The panel's **restore** into a live project replays only application schemas plus `auth.users`/
+`identities` and storage bucket/object rows; it skips extensions, event triggers, publications and
+the platform-owned schemas (`cron`, `vault`, `realtime`, `graphql*`, `extensions`, ...), because the
+target has its own. A disaster restore of a *whole database* (new server, empty database) is
+`pg_restore` of the full dump after the roles file, into a database created by the superuser
+(`pg_restore --clean --if-exists --exit-on-error -U supabase_admin -d <db>`).
+
+**Vault secrets** are stored encrypted with a key that lives in the database container
+(`pgsodium_root.key`), not in the dump. They restore as ciphertext and decrypt only on a server
+with the same key. Back that key up separately if you use Vault.
+
+**pg_cron** can only be created in the database named by `cron.database_name`; a restore target
+must be started with that setting pointing at the restored database.
+
+### Off-box copy
+
+Set `BACKUP_OFFSITE_TARGET=rsync` (see `.env.example`) and every completed database backup is also
+copied to another host over SSH: dump and roles first, the manifest last. Host keys are always
+verified against the `known_hosts` file you name; nothing is ever deleted on the target. A failed
+copy never fails the backup: the row keeps `status=completed` and an `error` starting with
+`off-box copy failed`, the detail goes to the panel log (not to the API), and the scheduler retries
+it on its next run. A misconfigured target is reported the same way, so it cannot pass unnoticed.
+New targets plug into `TARGET_FACTORIES` in `src/lib/backup-target.ts`.
 
 ## Retention
 

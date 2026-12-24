@@ -1,4 +1,4 @@
-import { promises as fs, createWriteStream } from 'fs'
+import { promises as fs, createReadStream, createWriteStream } from 'fs'
 import * as path from 'path'
 import { createHash } from 'crypto'
 import { exec, spawn } from 'child_process'
@@ -6,7 +6,26 @@ import { promisify } from 'util'
 import { prisma } from './db'
 import { getBackupsBasePath, getProjectVolumesPath } from './paths'
 import { receiveDump, parseSha256, isGzipArchive } from './backup-upload'
-import { filterRestoreList, listingHasEndUsers, listingHasStorageObjects } from './backup-restore-list'
+import {
+  filterRestoreList,
+  listingHasEndUsers,
+  listingHasStorageObjects,
+} from './backup-restore-list'
+import {
+  DEFAULT_SCHEMAS,
+  InvalidBackupOptionsError,
+  buildDumpArgs,
+  buildRolesDumpArgs,
+  formatManifest,
+  manifestFilePath,
+  resolveDumpScope,
+  rolesFilePath,
+  sidecarPaths,
+  type ManifestEntry,
+} from './backup-dump'
+import { selectBackupTarget } from './backup-target'
+
+export { DEFAULT_SCHEMAS, InvalidBackupOptionsError }
 
 /**
  * Per-project backup and restore.
@@ -23,13 +42,7 @@ import { filterRestoreList, listingHasEndUsers, listingHasStorageObjects } from 
 export const BACKUP_KINDS = ['database', 'storage'] as const
 export type BackupKind = (typeof BACKUP_KINDS)[number]
 
-/**
- * Schemas dumped by default: the application's own, plus `auth` (the people who signed up) and
- * `storage` (their uploaded files' bucket/object rows — the file bytes themselves are a separate,
- * `storage`-kind backup of the volume). A restore replays only specific tables' data out of each
- * platform schema (see backup-restore-list.ts); neither schema's DDL/ownership is ever touched.
- */
-export const DEFAULT_SCHEMAS = ['public', 'auth', 'storage']
+// DEFAULT_SCHEMAS (the schemas of a `partial` dump) lives in backup-dump.ts.
 
 const execAsync = promisify(exec)
 
@@ -222,7 +235,8 @@ interface RunResult {
 /** Run a command, streaming stdout into a file (binary-safe). */
 function pipeToFile(command: string, args: string[], filePath: string): Promise<RunResult> {
   return new Promise((resolve, reject) => {
-    const out = createWriteStream(filePath)
+    // Owner-only from the first byte: a dump holds user data and (with roles) password hashes.
+    const out = createWriteStream(filePath, { mode: 0o600 })
     let stderr = ''
     const child = spawn(command, args)
 
@@ -306,10 +320,10 @@ export async function publicTableCount(slug: string): Promise<number> {
   return Number(stdout.trim() || '0')
 }
 
+/** Streamed: a full dump of a real tenant is larger than is sensible to hold in memory. */
 async function sha256File(filePath: string): Promise<string> {
   const hash = createHash('sha256')
-  const data = await fs.readFile(filePath)
-  hash.update(data)
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk)
   return hash.digest('hex')
 }
 
@@ -351,17 +365,135 @@ async function containerIsRunning(name: string): Promise<boolean> {
   }
 }
 
+export interface DatabaseBackupResult {
+  id: string
+  fileName: string
+  sizeBytes: number
+  sha256: string
+  scope: 'full' | 'partial'
+  /** Present when an off-box target is configured. A failed copy never fails the backup. */
+  offsite?: { target: string; ok: boolean; error?: string }
+}
+
+/** Marks a backup row whose local dump is fine but whose off-box copy is missing. */
+export const OFFSITE_ERROR_PREFIX = 'off-box copy failed'
+
+/** Files that make up one backup set, dump first and manifest (the "complete" marker) last. */
+function backupSetFiles(fileName: string, withSidecars: boolean): string[] {
+  return withSidecars
+    ? [fileName, path.basename(rolesFilePath(fileName)), path.basename(manifestFilePath(fileName))]
+    : [fileName]
+}
+
+async function removeBackupFiles(filePath: string): Promise<void> {
+  await Promise.all([filePath, ...sidecarPaths(filePath)].map((f) => fs.rm(f, { force: true })))
+}
+
+/**
+ * Copy a finished backup to the configured off-box target. Never throws: the local backup is
+ * valid whether or not the copy worked, and an operator must be able to tell the two apart.
+ * A failure is recorded on the backup row (`error`, with a fixed prefix) and retried by the
+ * scheduler (`retryOffsiteCopies`). The detail (host names, rsync output) goes to the panel log
+ * only: the row and the API response are read by project members, who must not learn where the
+ * platform keeps its backups.
+ */
+export async function copyBackupOffsite(row: {
+  id: string
+  fileName: string
+  filePath: string
+  slug: string
+  sidecars: boolean
+}): Promise<{ target: string; ok: boolean; error?: string } | undefined> {
+  let target
+  try {
+    target = selectBackupTarget()
+  } catch (error) {
+    console.error(`[backup] ${row.slug}: off-box target is misconfigured: ${errorText(error)}`)
+    const message = `${OFFSITE_ERROR_PREFIX}: the off-box target is misconfigured (see the panel log)`
+    await markOffsite(row.id, message)
+    return { target: 'invalid', ok: false, error: message }
+  }
+  if (!target) return undefined
+  try {
+    await target.push({
+      slug: row.slug,
+      dir: path.dirname(row.filePath),
+      files: backupSetFiles(row.fileName, row.sidecars),
+    })
+    await markOffsite(row.id, null)
+    return { target: target.name, ok: true }
+  } catch (error) {
+    console.error(`[backup] ${row.slug}: ${row.fileName} was not copied off-box: ${errorText(error)}`)
+    const message = `${OFFSITE_ERROR_PREFIX}: see the panel log`
+    await markOffsite(row.id, message)
+    return { target: target.name, ok: false, error: message }
+  }
+}
+
+function errorText(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 600)
+}
+
+async function markOffsite(id: string, failure: string | null): Promise<void> {
+  try {
+    await prisma.projectBackup.update({ where: { id }, data: { error: failure } })
+  } catch {
+    // The row may be gone (pruned meanwhile); nothing to record on.
+  }
+}
+
+/**
+ * Try again for every completed database backup whose off-box copy failed (or never ran because
+ * the target was down). Each backup is isolated: one failing does not stop the next. Returns how
+ * many copies succeeded. A no-op when no target is configured.
+ */
+export async function retryOffsiteCopies(limit = 20): Promise<number> {
+  let configured
+  try {
+    configured = selectBackupTarget()
+  } catch {
+    return 0 // misconfigured: createDatabaseBackup already reports it per backup
+  }
+  if (!configured) return 0
+  const rows = await prisma.projectBackup.findMany({
+    where: { kind: 'database', status: 'completed', error: { startsWith: OFFSITE_ERROR_PREFIX } },
+    orderBy: { createdAt: 'asc' },
+    take: limit,
+    select: { id: true, fileName: true, filePath: true, project: { select: { slug: true } } },
+  })
+  let copied = 0
+  for (const row of rows) {
+    if (!(await fs.stat(row.filePath).catch(() => null))) continue // pruned since: nothing to copy
+    const sidecars = !!(await fs.stat(manifestFilePath(row.filePath)).catch(() => null))
+    try {
+      const result = await copyBackupOffsite({
+        id: row.id,
+        fileName: row.fileName,
+        filePath: row.filePath,
+        slug: row.project.slug,
+        sidecars,
+      })
+      if (result?.ok) copied++
+    } catch (error) {
+      console.error(`[backup] retry of ${row.fileName} failed: ${errorText(error)}`)
+    }
+  }
+  return copied
+}
+
 export async function createDatabaseBackup(
   project: { id: string; slug: string },
-  options: { schemas?: string[] } = {}
-): Promise<{ id: string; fileName: string; sizeBytes: number; sha256: string }> {
-  const schemas = options.schemas ?? DEFAULT_SCHEMAS
+  options: { schemas?: unknown; scope?: unknown } = {}
+): Promise<DatabaseBackupResult> {
+  // Validate before anything exists: a bad request leaves no row, no file, no container call.
+  const scope = resolveDumpScope(options)
+  const full = scope.scope === 'full'
   const at = new Date()
   const fileName = backupFileName(project.slug, 'database', at)
   const dir = backupDirectory(project.slug)
   const filePath = path.join(dir, fileName)
 
-  await fs.mkdir(dir, { recursive: true })
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
 
   // A project that has never been deployed, or is still starting, has no database container to dump
   // from. Say so before creating a backup row: the person can then deploy and retry, instead of
@@ -384,32 +516,37 @@ export async function createDatabaseBackup(
     },
   })
 
-  const database = await tenantDatabaseName(project.slug)
-  const args = [
-    'exec',
-    '-i',
-    dbContainerName(project.slug),
-    'pg_dump',
-    '-Fc',
-    '--no-owner',
-    '--no-acl',
-    '-U',
-    'postgres',
-    '-d',
-    database,
-  ]
-  for (const schema of schemas) {
-    args.push(`--schema=${schema}`)
-  }
-
-  const { code, stderr } = await pipeToFile('docker', args, filePath)
-
-  if (code !== 0) {
-    await fs.rm(filePath, { force: true })
+  const fail = async (message: string) => {
+    await removeBackupFiles(filePath)
     await prisma.projectBackup.update({
       where: { id: row.id },
-      data: { status: 'failed', error: stderr.slice(-2000) || `pg_dump exit ${code}` },
+      data: { status: 'failed', error: message.slice(-2000) },
     })
+  }
+
+  let database: string
+  try {
+    database = await tenantDatabaseName(project.slug)
+  } catch (error) {
+    await fail(error instanceof Error ? error.message : 'could not read the database name')
+    throw error
+  }
+
+  let args: string[]
+  try {
+    args = buildDumpArgs({ container, database, scope })
+  } catch (error) {
+    await fail(error instanceof Error ? error.message : 'invalid dump arguments')
+    throw error
+  }
+
+  const { code, stderr } = await pipeToFile('docker', args, filePath).catch(async (error) => {
+    await fail(error instanceof Error ? error.message : 'pg_dump could not be started')
+    throw error
+  })
+
+  if (code !== 0) {
+    await fail(stderr || `pg_dump exit ${code}`)
     // The container can still vanish between the check and the dump (a deploy in progress
     // recreating it); report that as "not ready" rather than as a dump failure.
     if (/No such container/i.test(stderr)) {
@@ -423,21 +560,54 @@ export async function createDatabaseBackup(
 
   const stat = await fs.stat(filePath)
   if (stat.size === 0) {
-    await fs.rm(filePath, { force: true })
-    await prisma.projectBackup.update({
-      where: { id: row.id },
-      data: { status: 'failed', error: 'pg_dump produced an empty file' },
-    })
+    await fail('pg_dump produced an empty file')
     throw new Error(`pg_dump produced an empty dump for ${project.slug}`)
   }
 
   const sha256 = await sha256File(filePath)
+  const manifest: ManifestEntry[] = [{ sha256, fileName }]
+
+  if (full) {
+    // Roles are cluster-wide, so pg_dump never carries them: without this file a restore into a
+    // fresh server has grants that point at roles that do not exist (and no password hashes).
+    const rolesPath = rolesFilePath(filePath)
+    const roles = await pipeToFile('docker', buildRolesDumpArgs({ container, database }), rolesPath).catch(
+      async (error) => {
+        await fail(error instanceof Error ? error.message : 'pg_dumpall could not be started')
+        throw error
+      }
+    )
+    const rolesStat = roles.code === 0 ? await fs.stat(rolesPath).catch(() => null) : null
+    if (roles.code !== 0 || !rolesStat || rolesStat.size === 0) {
+      // A full backup without its roles is not a full backup: fail it rather than pass it off.
+      await fail(`pg_dumpall --roles-only failed: ${roles.stderr || `exit ${roles.code}`}`)
+      throw new Error(`roles dump failed for ${project.slug}: ${roles.stderr.slice(-400)}`)
+    }
+    manifest.push({ sha256: await sha256File(rolesPath), fileName: path.basename(rolesPath) })
+    await fs.writeFile(manifestFilePath(filePath), formatManifest(manifest), { mode: 0o600 })
+  }
+
   await prisma.projectBackup.update({
     where: { id: row.id },
     data: { status: 'completed', sizeBytes: BigInt(stat.size), sha256, completedAt: new Date() },
   })
 
-  return { id: row.id, fileName, sizeBytes: stat.size, sha256 }
+  const result: DatabaseBackupResult = {
+    id: row.id,
+    fileName,
+    sizeBytes: stat.size,
+    sha256,
+    scope: scope.scope,
+  }
+  const offsite = await copyBackupOffsite({
+    id: row.id,
+    fileName,
+    filePath,
+    slug: project.slug,
+    sidecars: full,
+  })
+  if (offsite) result.offsite = offsite
+  return result
 }
 
 /**
@@ -795,7 +965,7 @@ export async function pruneBackups(
 
   for (const backup of doomed) {
     const filePath = filePaths.get(backup.id)
-    if (filePath) await fs.rm(filePath, { force: true })
+    if (filePath) await removeBackupFiles(filePath)
     await prisma.projectBackup.delete({ where: { id: backup.id } })
   }
 
@@ -823,7 +993,7 @@ export async function deleteBackup(backupId: string, projectId: string): Promise
   })
   if (!row) return false
 
-  await fs.rm(row.filePath, { force: true })
+  await removeBackupFiles(row.filePath)
   await prisma.projectBackup.delete({ where: { id: row.id } })
   return true
 }
