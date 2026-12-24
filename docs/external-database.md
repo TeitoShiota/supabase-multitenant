@@ -8,23 +8,31 @@ over TLS. Design and rejected alternatives: [ADR-0004](adr/0004-external-databas
 Set `EXTERNAL_DB_HOST` (see `.env.example` for the other `EXTERNAL_DB_*` settings) and deploy or
 re-deploy a project, or call `POST /api/external-db/sync` as a system admin. The panel then starts
 two containers it owns, `smbt-shared-pooler` (Supavisor) and `smbt-shared-pooler-db` (its private
-metadata database), joins the pooler to each project's network and registers the project.
+metadata database) on a private network, adds one tiny TCP relay per project (`<slug>-xr`) that
+sits on that private network and the project's own network, and registers the project. The pooler
+itself never joins a project network, so nothing running in a project can reach its Erlang
+distribution port, management API, plaintext proxy ports or routing table.
 
-Nothing is started and no port is published while `EXTERNAL_DB_HOST` is unset.
+Nothing is started and no port is published while `EXTERNAL_DB_HOST` is unset. Unsetting it again
+and running the sync (or deploying/deleting any project) removes the pooler, its metadata database
+and every relay and un-publishes the ports; data, certificates and secrets are kept.
 
 ## Connect
 
 Open the project's **Connect** dialog, **Postgres** tab:
 
 ```
-postgresql://postgres.<project-slug>:[YOUR-PASSWORD]@<host>:5432/postgres?sslmode=require   # session
-postgresql://postgres.<project-slug>:[YOUR-PASSWORD]@<host>:6543/postgres?sslmode=require   # transaction
+postgresql://postgres.<project-slug>:[YOUR-PASSWORD]@<host>:5432/<database>?sslmode=require   # session
+postgresql://postgres.<project-slug>:[YOUR-PASSWORD]@<host>:6543/<database>?sslmode=require   # transaction
 ```
 
 - The **user name selects the project**, not the host name: no DNS or SNI setup per project.
 - Use session mode (5432) for migrations and `supabase db push`; transaction mode (6543) for
   serverless clients.
 - The password is the project's `postgres` password. The panel never shows it here.
+- `<database>` is the project's real database (its `POSTGRES_DB`, `supabase_multitenant` for current
+  projects, `postgres` for older ones). The dialog reads it from the running project; when the project
+  is stopped it shows no endpoint rather than a URL that lands in an empty database.
 - Plain (non-TLS) connections are refused.
 
 ## Certificates
@@ -34,8 +42,10 @@ postgresql://postgres.<project-slug>:[YOUR-PASSWORD]@<host>:6543/postgres?sslmod
 | no `EXTERNAL_DB_TLS_*` | `require` | Encrypted. The certificate is self-signed, so a man in the middle is not detected. |
 | `EXTERNAL_DB_TLS_CERT_PATH` + `EXTERNAL_DB_TLS_KEY_PATH` for `EXTERNAL_DB_HOST` | `verify-full` | Encrypted and verified against the host name. Use this in production. |
 
-After changing the host, ports or certificate, run the sync: the pooler is recreated and every
-project is re-registered.
+After changing the host, ports or certificate, deploy any project or run the sync: the pooler is
+recreated (the certificate's content is part of that check, so a renewal is picked up) and every
+project stays registered. An unchanged configuration leaves the pooler alone, because restarting it
+would cut live connections.
 
 ## Operating notes
 

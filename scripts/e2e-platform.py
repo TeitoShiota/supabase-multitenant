@@ -248,6 +248,8 @@ def main() -> int:
         # us where the pooler listens. TLS is required and the project is picked by user name.
         if args.external_db_host:
             db_password = (creds.get('database') or {}).get('password')
+            # The project's real database (POSTGRES_DB), never an assumed `postgres`.
+            db_name = (creds.get('database') or {}).get('database') or 'supabase_multitenant'
             ext_env = dict(os.environ, PGPASSWORD=str(db_password or ''), PGSSLMODE='require')
 
             def ext_psql(user: str, mode: str = 'require') -> tuple[int, str]:
@@ -255,7 +257,7 @@ def main() -> int:
                 r = subprocess.run(
                     ['docker', 'run', '--rm', '--network', 'host', '-e', 'PGPASSWORD', '-e', 'PGSSLMODE',
                      'postgres:16-alpine', 'psql', '-h', args.external_db_host, '-p', str(args.external_db_port),
-                     '-U', user, '-d', 'postgres', '-tAc', 'select count(*) from e2e_items'],
+                     '-U', user, '-d', db_name, '-tAc', 'select count(*) from e2e_items'],
                     capture_output=True, text=True, timeout=120, env=env)
                 return r.returncode, (r.stdout + r.stderr).strip()
 

@@ -49,9 +49,19 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   sidecar Postgres (`smbt-shared-pooler-db`, own volume, own random password) on a private network.
   The pooler holds no control-plane credentials and the panel needs no CREATEROLE/CREATEDB rights
   on its own database.
-- **Lifecycle.** The panel owns the container the way it owns the shared gateway: the pooler joins
-  each tenant's compose network when the tenant deploys (as `<slug>-db` is only resolvable there),
-  the tenant is registered through Supavisor's authenticated management API (JWT, HS256, secret
+- **Isolation: the pooler never joins a tenant network.** Anything listening in a container that
+  sits on every `<slug>_default` network is reachable from every tenant's containers: the
+  Erlang distribution port (the cookie baked into the public image gives code execution), the
+  management API and Supavisor's internal plaintext proxy ports (which skip `enforce_ssl`). So the
+  pooler and its metadata database live on one private network, and each project gets a relay
+  (`<slug>-xr`, `alpine/socat`) that is on the private network and on that project's network, listens on
+  one port and forwards to `<slug>-db` only. A random per-install `RELEASE_COOKIE` is kept in
+  `pooler.env`, and every container created here runs with `net.ipv4.ip_forward=0` and
+  `no-new-privileges`.
+- **Database name.** The URL names the project's real database, read from its running db container
+  (the same source backups use), not an assumed `postgres`.
+- **Lifecycle.** The panel owns the containers the way it owns the shared gateway: the relay is
+  created when the tenant deploys, the tenant is registered through Supavisor's authenticated management API (JWT, HS256, secret
   generated into a `0600` file; the API is never published, the panel calls it with `docker exec`
   and passes secrets on stdin, not argv), and de-registered and detached on delete. A failure to register one
   tenant is logged and skipped, never fails the deploy or another tenant (constitution II). An admin
@@ -59,10 +69,11 @@ on it: session mode (default 5432) and transaction mode (default 6543).
 
 ## Consequences
 
-- The pooler is attached to every tenant network, like the gateway. A tenant's own containers can
-  therefore reach `smbt-shared-pooler`. Its management API is JWT-protected with a random per-install
-  secret and its tenants are protected by their own password, so this adds no credential-free path;
-  it is recorded here so a future change does not weaken either.
+- A tenant's own containers can reach only their own project's relay, which forwards to their own
+  database: no new path to the pooler or to another tenant. A future change must not attach the
+  pooler (or anything else with listeners) to a tenant network.
+- Changing any pooler input (host, ports, bind, certificate content, cookie) replaces the pooler;
+  the relays and registrations live outside it and survive.
 - The tenant password is stored (Supavisor encrypts it with a per-install `VAULT_ENC_KEY`).
   Rotating a project's database password needs a pooler sync; the sync route does it.
 - Rate and connection limits come from Supavisor's per-tenant `default_max_clients` and
