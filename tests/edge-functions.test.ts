@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { beforeEach, describe, expect, it } from 'vitest'
 
+import { makeProjectDir } from './helpers/project-dir'
 import { ENV_DATA_PATH, ENV_MODE } from '../src/lib/paths'
 import {
   EdgeFunctionError,
@@ -18,7 +19,9 @@ import {
 describe('edge functions from the panel (#149)', () => {
   beforeEach(() => {
     process.env[ENV_MODE] = 'production'
-    process.env[ENV_DATA_PATH] = mkdtempSync(path.join(os.tmpdir(), 'fns-'))
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), 'fns-'))
+    process.env[ENV_DATA_PATH] = dataDir
+    makeProjectDir(dataDir, 'p-1')
   })
 
   it('rejects unsafe or reserved names', () => {

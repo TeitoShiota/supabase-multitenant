@@ -16,6 +16,7 @@ import {
 } from '../src/lib/edge-functions'
 import { readLimitedBody } from '../src/lib/request-body'
 import { readTarGz } from '../src/lib/tar-archive'
+import { makeProjectDir } from './helpers/project-dir'
 import { ENV_DATA_PATH, ENV_MODE } from '../src/lib/paths'
 import { buildTgz } from './helpers/tar'
 
@@ -42,6 +43,7 @@ beforeEach(() => {
   process.env[ENV_MODE] = 'production'
   dataDir = mkdtempSync(path.join(os.tmpdir(), 'fns-review-'))
   process.env[ENV_DATA_PATH] = dataDir
+  makeProjectDir(dataDir, 'p-1', 'p-slow', 'p-fast')
   delete process.env.FUNCTIONS_MAX_UPLOAD_BYTES
 })
 

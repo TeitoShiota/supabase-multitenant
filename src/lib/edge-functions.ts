@@ -5,6 +5,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 
 import { getProjectsBasePath } from './paths'
+import { ServiceGroupError, runUnlessDeleting } from './service-groups'
 import { TarError, readTarGz, type TarFile, type TarLimits } from './tar-archive'
 
 const execAsync = promisify(exec)
@@ -211,7 +212,7 @@ export async function deployFunction(slug: string, name: string, source: unknown
   if (Buffer.byteLength(source, 'utf8') > MAX_SOURCE_BYTES) {
     throw new EdgeFunctionError(`Function source is larger than ${MAX_SOURCE_BYTES / 1024} KiB`)
   }
-  return withProjectLock(slug, async () => {
+  return withLiveProject(slug, async () => {
     const dir = path.join(functionsDir(slug), name)
     await fs.mkdir(dir, { recursive: true })
     const target = path.join(dir, 'index.ts')
@@ -249,6 +250,27 @@ function withProjectLock<T>(slug: string, task: () => Promise<T>): Promise<T> {
     if (projectLocks.get(slug) === tail) projectLocks.delete(slug)
   })
   return run
+}
+
+/**
+ * Run a write to a project's functions folder only while the project exists and is not being
+ * deleted. Every deploy path ends in `mkdir -p`, so without this an upload whose body finished
+ * after `DELETE /api/projects/:id` recreated `projects/<slug>/docker/volumes/functions/<name>` for
+ * a project that was gone. Two checks: a delete that is running, or ran while this call waited,
+ * refuses it (the same owner check resume and redeploy use); and the project's `docker/` folder
+ * must still be there, because a folder is the only trace a finished delete leaves.
+ */
+function withLiveProject<T>(slug: string, task: () => Promise<T>): Promise<T> {
+  const dockerDir = path.join(getProjectsBasePath(), slug, 'docker')
+  const gone = () => new EdgeFunctionError('The project does not exist or is being deleted; nothing was stored', 404)
+  return runUnlessDeleting(dockerDir, async () => {
+    const stat = await fs.lstat(dockerDir).catch(() => null)
+    if (!stat?.isDirectory()) throw gone()
+    return withProjectLock(slug, task)
+  }).catch((error) => {
+    if (error instanceof ServiceGroupError) throw gone()
+    throw error
+  })
 }
 
 const STAGING_PREFIX = '.fn-staging-'
@@ -361,7 +383,7 @@ export async function deployFunctionArchive(slug: string, name: string, archive:
       'The archive must have index.ts at its root (archive the function folder\'s content, e.g. `tar czf fn.tgz -C supabase/functions/<name> .`)'
     )
   }
-  return withProjectLock(slug, () =>
+  return withLiveProject(slug, () =>
     withStaging(slug, async (stage) => {
       const fresh = path.join(stage, 'new')
       await writeTree(fresh, files)
@@ -447,7 +469,7 @@ export async function deploySharedArchive(
   const mode = options.replace ? 'replace' : 'merge'
   const target = path.join(functionsDir(slug), SHARED_DIR)
 
-  return withProjectLock(slug, () =>
+  return withLiveProject(slug, () =>
     withStaging(slug, async (stage) => {
       const fresh = path.join(stage, 'new')
       const existing: Array<{ path: string; data: Buffer }> = []
@@ -551,6 +573,15 @@ function formatLimit(bytes: number): string {
  */
 export async function restartFunctionsRuntime(slug: string): Promise<boolean> {
   const container = `${slug}-edge-functions`
+  const probe = `docker inspect --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ${container}`
+  // `docker restart` STARTS a stopped container. A paused project, or one whose functions group is
+  // disabled, has it stopped on purpose: only a running runtime has workers to drop.
+  try {
+    const { stdout } = await execAsync(probe, { timeout: 10000 })
+    if (stdout.trim().split('|')[0] !== 'running') return false
+  } catch {
+    return false
+  }
   try {
     await execAsync(`docker restart --time 5 ${container}`, { timeout: 60000 })
   } catch {
@@ -558,10 +589,7 @@ export async function restartFunctionsRuntime(slug: string): Promise<boolean> {
   }
   for (let i = 0; i < 30; i++) {
     try {
-      const { stdout } = await execAsync(
-        `docker inspect --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ${container}`,
-        { timeout: 10000 }
-      )
+      const { stdout } = await execAsync(probe, { timeout: 10000 })
       const [status, health] = stdout.trim().split('|')
       if (status === 'running' && (health === 'healthy' || health === 'none')) return true
     } catch {

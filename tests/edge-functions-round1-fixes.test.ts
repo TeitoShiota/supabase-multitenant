@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import { config as middlewareConfig } from '../src/middleware'
 import { SHARED_DIR, deploySharedArchive, functionsDir } from '../src/lib/edge-functions'
+import { makeProjectDir } from './helpers/project-dir'
 import { ENV_DATA_PATH, ENV_MODE } from '../src/lib/paths'
 import { buildTgz } from './helpers/tar'
 
@@ -22,6 +23,7 @@ beforeEach(() => {
   process.env[ENV_MODE] = 'production'
   dataDir = mkdtempSync(path.join(os.tmpdir(), 'fns-r1fix-'))
   process.env[ENV_DATA_PATH] = dataDir
+  makeProjectDir(dataDir, 'p-1', 'p-slow', 'p-fast')
   delete process.env.FUNCTIONS_MAX_UPLOAD_BYTES
 })
 

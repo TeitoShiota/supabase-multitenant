@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { makeProjectDir } from './helpers/project-dir'
 import { ENV_DATA_PATH, ENV_MODE } from '../src/lib/paths'
 import {
   EdgeFunctionError,
@@ -25,6 +26,7 @@ beforeEach(() => {
   process.env[ENV_MODE] = 'production'
   dataDir = mkdtempSync(path.join(os.tmpdir(), 'fns-multi-'))
   process.env[ENV_DATA_PATH] = dataDir
+  makeProjectDir(dataDir, 'p-1', 'p-slow', 'p-fast')
 })
 
 afterEach(() => {

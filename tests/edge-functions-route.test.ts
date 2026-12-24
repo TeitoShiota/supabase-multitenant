@@ -5,6 +5,7 @@ import { gzipSync } from 'node:zlib'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { functionsDir } from '../src/lib/edge-functions'
+import { makeProjectDir } from './helpers/project-dir'
 import { ENV_DATA_PATH, ENV_MODE } from '../src/lib/paths'
 import { buildTgz } from './helpers/tar'
 
@@ -60,6 +61,7 @@ beforeEach(() => {
   process.env[ENV_MODE] = 'production'
   dataDir = mkdtempSync(path.join(os.tmpdir(), 'fns-route-'))
   process.env[ENV_DATA_PATH] = dataDir
+  makeProjectDir(dataDir, SLUG)
   delete process.env.FUNCTIONS_MAX_UPLOAD_BYTES
   vi.clearAllMocks()
   allowed()
@@ -106,7 +108,7 @@ describe('POST /functions with a tar.gz', () => {
       expect(res.status, bad).toBe(400)
       expect((await res.json()).error).toMatch(/Unsafe path/)
     }
-    expect(readdirSync(dataDir)).toEqual([])
+    expect(readdirSync(path.join(dataDir, 'projects', SLUG, 'docker'))).toEqual([])
     expect(mocks.recordAudit).not.toHaveBeenCalled()
   })
 
@@ -150,7 +152,7 @@ describe('POST /functions with a tar.gz', () => {
       expect(res.status, query).toBe(400)
       expect(await reason(res), query).toMatch(why)
     }
-    expect(readdirSync(dataDir)).toEqual([])
+    expect(readdirSync(path.join(dataDir, 'projects', SLUG, 'docker'))).toEqual([])
   })
 
   it('enforces the size limit with 413, from Content-Length and from the stream', async () => {
@@ -175,7 +177,7 @@ describe('POST /functions with a tar.gz', () => {
     const res = await post(new Uint8Array(10), '?name=a', { 'content-length': String(500 * 1024 * 1024) })
     expect(res.status).toBe(413)
     expect(await reason(res)).toMatch(/Upload is larger than \d+ KiB/)
-    expect(readdirSync(dataDir)).toEqual([])
+    expect(readdirSync(path.join(dataDir, 'projects', SLUG, 'docker'))).toEqual([])
   })
 
   it('refuses an empty body, a non-gzip body and a truncated archive', async () => {
@@ -189,7 +191,7 @@ describe('POST /functions with a tar.gz', () => {
     const cut = await post(tgz.subarray(0, tgz.length - 15), '?name=a')
     expect(cut.status).toBe(400)
     expect(await reason(cut)).toMatch(/not a valid \.tar\.gz/)
-    expect(readdirSync(dataDir)).toEqual([])
+    expect(readdirSync(path.join(dataDir, 'projects', SLUG, 'docker'))).toEqual([])
   })
 
   it('a body cut short of its Content-Length is refused, not stored as a smaller archive', async () => {
@@ -197,7 +199,7 @@ describe('POST /functions with a tar.gz', () => {
     const res = await post(tgz, '?name=a', { 'content-length': String(tgz.length + 100) })
     expect(res.status).toBe(400)
     expect(await reason(res)).toMatch(/cut off: \d+ of \d+ bytes arrived/)
-    expect(readdirSync(dataDir)).toEqual([])
+    expect(readdirSync(path.join(dataDir, 'projects', SLUG, 'docker'))).toEqual([])
   })
 
   it('does not leak a path or a stack trace on an internal error', async () => {
@@ -218,15 +220,17 @@ describe('authorisation', () => {
       const res = await post(buildTgz([{ path: 'index.ts', data: 'x' }]), '?name=a')
       expect(res.status).toBe(status)
     }
-    expect(readdirSync(dataDir)).toEqual([])
+    expect(readdirSync(path.join(dataDir, 'projects', SLUG, 'docker'))).toEqual([])
     // Deploy permission, never read, is what an upload needs.
     expect(mocks.requireProjectPermission.mock.calls.every((c) => c[2] === 'project:deploy')).toBe(true)
   })
 
   it('writes under the slug of the project the caller was authorised for, whatever the archive says', async () => {
     allowed('proj-b')
+    makeProjectDir(dataDir, 'proj-b')
     await post(buildTgz([{ path: 'index.ts', data: 'x' }, { path: 'proj-a/index.ts', data: 'other' }]), '?name=hello')
-    expect(readdirSync(path.dirname(path.dirname(path.dirname(path.dirname(functionsDir('proj-b'))))))).toEqual(['proj-b'])
+    expect(readdirSync(path.join(dataDir, 'projects')).sort()).toEqual(['proj-a', 'proj-b'])
+    expect(readdirSync(path.join(dataDir, 'projects', 'proj-a', 'docker'))).toEqual([])
     expect(readdirSync(path.join(functionsDir('proj-b'), 'hello')).sort()).toEqual(['index.ts', 'proj-a'])
   })
 })
