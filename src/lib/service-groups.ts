@@ -175,7 +175,19 @@ export interface ApplyGroupsOptions {
    * existing containers, so this is seconds rather than a rebuild, and it preserves volumes.
    */
   timeoutMs?: number
+  /**
+   * How long THIS caller waits for the image download before giving up (the download itself keeps
+   * running). Defaults to `pullTimeoutMs()`. Interactive callers that must answer a browser request,
+   * such as the Studio gateway, pass a short value; a later call joins the same download.
+   */
+  pullWaitMs?: number
 }
+
+/**
+ * How long a Studio page load waits for a cold image download. The download continues past this and
+ * the next page load joins it, so the browser is never held for the full pull timeout.
+ */
+export const STUDIO_PULL_WAIT_MS = 45 * 1000
 
 /** Default for the image pull that precedes `up -d`: a cold storage-api pull is ~1.2 GB. */
 export const DEFAULT_PULL_TIMEOUT_MS = 15 * 60 * 1000
@@ -223,20 +235,16 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
   let stopped: string[] = []
 
   if (wanted.length > 0) {
-    // Download first, with its own long timeout: `up -d` pulls missing images itself, but a first
+    // Download first, with its own long wait: `up -d` pulls missing images itself, but a first
     // pull of storage-api/imgproxy takes longer than the short `up` timeout and the user then only
     // saw a truncated pull log. `--policy missing` keeps this a no-op when the images are present,
-    // which is the case on every Studio page load.
+    // which is the case on every Studio page load. The wait gives up, the download does not: see
+    // `pullImages`.
     try {
-      await compose(projectDir, ['pull', '--policy', 'missing', ...wanted], pullTimeoutMs())
+      await waitForPull(pullImages(projectDir, wanted), options.pullWaitMs ?? pullTimeoutMs(), wanted)
     } catch (error) {
       if (error instanceof ServiceGroupError && error.timedOut) {
-        throw new ServiceGroupError(
-          `timed out while downloading images for ${wanted.join(', ')}; ` +
-            'try again, the download continues in the background',
-          error.detail,
-          true
-        )
+        throw downloadTimeoutError(wanted, error.detail)
       }
       throw error
     }
@@ -260,6 +268,60 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
   }
 
   return { started, stopped, absent }
+}
+
+/** Upper bound for one `docker compose pull` process, so a wedged registry connection is not joined forever. */
+const PULL_HARD_CAP_MS = 60 * 60 * 1000
+
+/**
+ * Pulls running right now, keyed by project and service set. A caller that stops waiting leaves its
+ * pull running; the next call for the same project joins it instead of starting a second download.
+ */
+const inflightPulls = new Map<string, Promise<void>>()
+
+/**
+ * Start `docker compose pull`, or join the one already running for these services.
+ *
+ * The pull is not bound to the caller's wait: killing compose on a timeout cancels the download, so
+ * "the download continues in the background" would be untrue and every retry would start from zero.
+ */
+function pullImages(projectDir: string, services: string[]): Promise<void> {
+  const key = `${projectDir}\0${[...services].sort().join(',')}`
+  const running = inflightPulls.get(key)
+  if (running) return running
+  const pull = compose(projectDir, ['pull', '--policy', 'missing', ...services], PULL_HARD_CAP_MS)
+    .then(() => undefined)
+    .finally(() => {
+      inflightPulls.delete(key)
+    })
+  // The pull may outlive every caller that waited for it; its failure must not become an unhandled
+  // rejection. Callers still see the rejection through the promise they await.
+  pull.catch(() => undefined)
+  inflightPulls.set(key, pull)
+  return pull
+}
+
+/** Wait for a pull for at most `waitMs`; on expiry throw a timeout error and leave the pull running. */
+async function waitForPull(pull: Promise<void>, waitMs: number, services: string[]): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<'expired'>((resolve) => {
+    timer = setTimeout(() => resolve('expired'), waitMs)
+  })
+  try {
+    const outcome = await Promise.race([pull.then(() => 'done' as const), expired])
+    if (outcome === 'expired') throw downloadTimeoutError(services, [])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function downloadTimeoutError(services: string[], detail: string[]): ServiceGroupError {
+  return new ServiceGroupError(
+    `timed out while downloading images for ${services.join(', ')}; ` +
+      'try again, the download continues in the background',
+    detail,
+    true
+  )
 }
 
 /** Compose service names declared in the project's compose file. */
@@ -300,14 +362,15 @@ async function compose(
 }
 
 /**
- * `child_process.exec` reports an expired `timeout` as `killed` + `SIGTERM` with a null exit code. A
- * process killed for exceeding `maxBuffer` is also `killed`, but carries a string error code, and is
- * a real failure the user must see.
+ * `child_process.exec` kills the child when its `timeout` expires and reports `killed: true`. The
+ * signal is not a reliable marker: compose traps SIGTERM and exits 255, and then (busybox sh in the
+ * panel image) the error carries `signal: null, code: 255`. A process killed for exceeding
+ * `maxBuffer` is also `killed`, but carries a string error code and is a real failure.
  */
 function isExecTimeout(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false
-  const e = error as { killed?: unknown; signal?: unknown; code?: unknown }
-  return e.killed === true && e.signal === 'SIGTERM' && typeof e.code !== 'string'
+  const e = error as { killed?: unknown; code?: unknown }
+  return e.killed === true && typeof e.code !== 'string'
 }
 
 /** Image-layer progress from the daemon: `<layer id> Downloading [====>   ] 1MB/9MB`. */
@@ -315,7 +378,7 @@ const LAYER_PROGRESS =
   /^[0-9a-f]{3,64}\s+(Pulling fs layer|Waiting|Downloading|Extracting|Verifying Checksum|Download complete|Pull complete|Already exists)\b/
 /** Compose status lines: ` ⠿ storage Pulling`, ` ✔ Container demo-db Healthy`. */
 const COMPOSE_STATUS =
-  /^(?:[\u2800-\u28ff✔✘]\s+)?(?:(?:Container|Image|Network|Volume)\s+\S+\s+(?:Pulling|Pulled|Creating|Created|Starting|Started|Running|Waiting|Healthy|Stopping|Stopped|Recreate|Recreated|Removing|Removed)|\S+\s+Pulling)$/
+  /^(?:[\u2800-\u28ff✔✘]\s+)?(?:(?:Container|Image|Network|Volume)\s+\S+\s+(?:Pulling|Pulled|Creating|Created|Starting|Started|Running|Waiting|Healthy|Stopping|Stopped|Recreate|Recreated|Removing|Removed|Interrupted)|\S+\s+(?:Pulling|Pulled|Interrupted|Skipped(?: - .*)?))$/
 /** Blank-default env warnings (`variable is not set`) are noise, not the cause of a failure. */
 const COMPOSE_WARNING = /^time="[^"]*"\s+level=(?:warning|info)\b/
 

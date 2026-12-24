@@ -37,7 +37,7 @@ vi.mock('node:child_process', async () => {
   return { exec }
 })
 
-import { ServiceGroupError, applyServiceGroups, sanitizeComposeOutput } from '@/lib/service-groups'
+import { ServiceGroupError, applyServiceGroups, pullTimeoutMs, sanitizeComposeOutput } from '@/lib/service-groups'
 
 const PROGRESS = [
   ' ⠿ storage Pulling',
@@ -108,34 +108,32 @@ describe('applyServiceGroups: pull before up', () => {
     expect(pull.args).toContain('--policy missing')
   })
 
-  it('gives the pull a long timeout (15 min) and up -d the existing short one (2 min)', async () => {
+  it('waits 15 min for the pull by default and gives up -d the existing short timeout (2 min)', async () => {
+    expect(pullTimeoutMs()).toBe(15 * 60 * 1000)
     await applyServiceGroups({ projectDir: '/p/demo', groups: ['core'] })
-    const pull = mocks.calls.find((c) => words(c)[0] === 'pull')!
     const up = mocks.calls.find((c) => words(c)[0] === 'up')!
-    expect(pull.timeout).toBe(15 * 60 * 1000)
     expect(up.timeout).toBe(120000)
   })
 
-  it('keeps timeoutMs as the up/stop/config timeout and does not shorten the pull with it', async () => {
+  it('does not bind the pull process to the wait: it gets a hard cap far above the wait', async () => {
     await applyServiceGroups({ projectDir: '/p/demo', groups: ['core'], timeoutMs: 5000 })
     const byVerb = Object.fromEntries(mocks.calls.map((c) => [words(c)[0], c.timeout]))
     expect(byVerb.up).toBe(5000)
-    expect(byVerb.pull).toBe(15 * 60 * 1000)
+    expect(byVerb.pull).toBeGreaterThan(15 * 60 * 1000)
   })
 
-  it('takes the pull timeout from SMT_PULL_TIMEOUT_MS', async () => {
+  it('takes the pull wait from SMT_PULL_TIMEOUT_MS', async () => {
     process.env.SMT_PULL_TIMEOUT_MS = '45000'
+    expect(pullTimeoutMs()).toBe(45000)
     await applyServiceGroups({ projectDir: '/p/demo', groups: ['core'] })
-    expect(mocks.calls.find((c) => words(c)[0] === 'pull')!.timeout).toBe(45000)
     expect(mocks.calls.find((c) => words(c)[0] === 'up')!.timeout).toBe(120000)
   })
 
   it.each(['', '   ', '0', '-5', 'abc', '1e999', 'NaN', '12.5', '0x10', '99999999999999999999'])(
     'ignores a bad SMT_PULL_TIMEOUT_MS (%j) and keeps the 15 minute default',
-    async (bad) => {
+    (bad) => {
       process.env.SMT_PULL_TIMEOUT_MS = bad
-      await applyServiceGroups({ projectDir: '/p/demo', groups: ['core'] })
-      expect(mocks.calls.find((c) => words(c)[0] === 'pull')!.timeout).toBe(15 * 60 * 1000)
+      expect(pullTimeoutMs()).toBe(15 * 60 * 1000)
     }
   )
 
