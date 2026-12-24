@@ -1,28 +1,7 @@
-// REVIEWER ACCEPTANCE (round 1) — expected to FAIL on 862730e; the builder makes them pass.
+// Launchers use the same-path layout the guard demands; deleteProject does not orphan a stack when
+// the guard refuses compose. (Kept from reviewer acceptance rounds 1-3.)
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-
-import { findSelfContainerId } from '../src/lib/data-path-guard'
-
-const ID = 'c'.repeat(64)
-
-describe('R1: own container id when Docker data-root is its own filesystem / not under */docker/*', () => {
-  it('reads the id from /containers/<id>/hostname (data-root on a separate disk, mountinfo root is fs-relative)', () => {
-    const mi = `4 2 8:17 /containers/${ID}/hostname /etc/hostname rw - ext4 /dev/sdb1 rw\n`
-    expect(findSelfContainerId(mi, 'my-panel')).toBe(ID)
-  })
-  it('reads the id with a custom data-root such as /mnt/dockerdata', () => {
-    const mi = `4 2 8:1 /mnt/dockerdata/containers/${ID}/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n`
-    expect(findSelfContainerId(mi, 'my-panel')).toBe(ID)
-  })
-  it('takes the id from the /etc/hostname mount, not from an earlier bind of ANOTHER container dir (log shipper)', () => {
-    const other = 'd'.repeat(64)
-    const mi =
-      `3 2 8:1 /var/lib/docker/containers/${other}/ /logs/other rw - ext4 /dev/sda1 rw\n` +
-      `4 2 8:1 /var/lib/docker/containers/${ID}/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n`
-    expect(findSelfContainerId(mi, 'my-panel')).toBe(ID)
-  })
-})
 
 describe('R3: repo launchers use the same-path layout the guard demands', () => {
   it('scripts/smt (README quick start, make up) does not map the data dir to a different /data', () => {

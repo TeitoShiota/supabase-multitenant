@@ -65,7 +65,7 @@ export function envWithoutKeys<T extends Record<string, string | undefined>>(
  * compose would bind-mount paths the host does not have (see data-path-guard.ts).
  */
 export async function composeEnv(dockerDir: string): Promise<NodeJS.ProcessEnv> {
-  await assertDataPath()
+  await assertDataPath(undefined, dockerDir)
   return envWithoutKeys(process.env, await projectEnvKeys(dockerDir))
 }
 
