@@ -18,6 +18,19 @@ SMT_AIL_MARKER=.smt-ail-preview
 # Compose project names the panel gives tenant stacks (slugs); anything else is never touched.
 SMT_AIL_TENANT_RE='^[a-z0-9][a-z0-9_-]{0,62}$'
 
+# --- git environment -----------------------------------------------------------------------------
+
+# Unset git's repository-local env vars (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...). Git exports
+# them to hooks, and they beat `git -C <dir>`: inherited, they turn every git call here (the repo
+# lookup, the dirty check, the build, the core seed) onto another repository.
+clear_git_env() {
+  # shellcheck disable=SC2046  # git prints one variable name per line
+  unset $(git rev-parse --local-env-vars 2>/dev/null) \
+    GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_COMMON_DIR GIT_PREFIX GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_SHALLOW_FILE \
+    GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+}
+
 # --- input validation ----------------------------------------------------------------------------
 
 # Canonical absolute form of a data dir (no //, /., .., symlinks), restricted to a charset that is
@@ -211,9 +224,11 @@ check_purge_target() {
 # complete, so an interrupted seed never leaves a half-made core. An existing core must be complete
 # and at the same commit; otherwise refuse with a pointer to `down --purge`.
 # Usage: seed_core <core-dir> <repo-url> <ref>
-seed_core() {
+# Runs in a subshell so the cleared git env and GIT_TERMINAL_PROMPT stay local to it.
+seed_core() (
   local core=${1%/} repo=$2 ref=$3 parent want have tmp
   parent=$(dirname -- "$core")
+  clear_git_env
   export GIT_TERMINAL_PROMPT=0
   want=$(git ls-remote -- "$repo" "refs/tags/$ref^{}" "refs/tags/$ref" "refs/heads/$ref" 2>/dev/null \
     | awk -v r="$ref" '$2=="refs/tags/"r"^{}" {p=$1} $2=="refs/tags/"r {t=$1} $2=="refs/heads/"r {h=$1}
@@ -260,7 +275,7 @@ seed_core() {
   rm -rf -- "$tmp"
   echo "seeding core from $repo at $ref ($want) failed (fetch, or no docker/docker-compose.yml and envoy lds.template.yaml)" >&2
   return 1
-}
+)
 
 # Image tag for a commit: ail/supabase-multitenant:<12-char sha>.
 panel_image_for() {

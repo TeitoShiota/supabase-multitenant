@@ -42,7 +42,11 @@ it inherits instead of deadlocking.
    it. The panel image `ail/supabase-multitenant:<12-char HEAD sha>` is built by
    `scripts/ail-build-image.sh` (git archive of HEAD), run inside the checkout that holds
    `preview.sh`. The caller's working directory does not matter: calling the script by absolute
-   path from `/` or from another checkout still previews this checkout. An existing tag is
+   path from `/` or from another checkout still previews this checkout. Git's repository env vars
+   (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, ...; git exports them to hooks) are cleared at
+   start, so they cannot point the build, the dirty check or the core seed at another repository.
+   If `git status` itself fails (e.g. a corrupt index), `up` refuses rather than assume a clean
+   tree. An existing tag is
    reused; `SMT_AIL_REBUILD=1` forces a rebuild. Every image an `up` started
    is appended to `<data>/images`, so `down --purge` can remove all of them.
 6. Compose project `smt-ail` (`compose.yml`): `db`, `panel` on `127.0.0.1:3100`, `proxy` on

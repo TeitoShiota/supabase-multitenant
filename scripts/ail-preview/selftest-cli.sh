@@ -394,5 +394,62 @@ gitc update-index --chmod=+x scripts/ail-build-image.sh
 chmod +x "$REPO/scripts/ail-build-image.sh"
 gitc commit -qm exec
 
+# === review round 4 ==============================================================================
+
+# --- R4#2: inherited git env (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE; exported to git hooks) ------
+own="ail/supabase-multitenant:$(gitc rev-parse --short=12 HEAD)"
+okrc() { if { [ "$rc" = 0 ] && [ "$(built "$own")" -ge 1 ]; } || [ "$rc" = 1 ]; then echo ok; else echo bad; fi; }
+# a committed victim repo without an origin remote, with its own build script
+V="$tmp/victim"
+mkdir -p "$V/src" "$V/scripts"
+cp "$REPO/scripts/ail-build-image.sh" "$V/scripts/"
+echo keep >"$V/src/app.ts"
+git -C "$V" init -q
+git -C "$V" add -A
+git -C "$V" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm v
+victim="ail/supabase-multitenant:$(git -C "$V" rev-parse --short=12 HEAD)"
+vsnap() { (cd "$V" && { git config --local --list; cat .git/info/sparse-checkout 2>/dev/null; find . -path ./.git -prune -o -type f -print | sort; } | sha256sum); }
+vbefore=$(vsnap)
+: >"$STUB_LOG"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/r4a/data" \
+  GIT_DIR="$V/.git" GIT_WORK_TREE="$V" run_in "$tmp/nogit" up
+eq "GIT_DIR+GIT_WORK_TREE of another repo: up still succeeds" 0 "$rc"; [ "$rc" = 0 ] || printf "%s\n" "$out" >&2
+eq "GIT_DIR+GIT_WORK_TREE of another repo: builds the script's own HEAD" ok "$(okrc)"
+eq "GIT_DIR+GIT_WORK_TREE of another repo: never builds that repo" 0 "$(built "$victim")"
+eq "the repo named by GIT_DIR is untouched by the core seed (config, sparse-checkout, files)" "$vbefore" "$(vsnap)"
+eq "the core is seeded at the pinned core commit, not the env's repo" 1 \
+  "$(grep -c "core=v1@$(git -C "$tmp/corerepo" rev-parse --short=12 'v1^{commit}')" <<<"$out" || true)"
+# an already seeded core: a second up with a foreign git env must still see the core's own commit
+: >"$STUB_LOG"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/r4a/data" \
+  GIT_DIR="$V/.git" GIT_WORK_TREE="$V" run_in "$tmp/nogit" up
+eq "seeded core + foreign git env: up succeeds (core commit read from the core)" 0 "$rc"; [ "$rc" = 0 ] || printf "%s\n" "$out" >&2
+eq "seeded core + foreign git env: never builds that repo" 0 "$(built "$victim")"
+eq "seeded core + foreign git env: that repo still untouched" "$vbefore" "$(vsnap)"
+# GIT_DIR alone
+: >"$STUB_LOG"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/r4b/data" GIT_DIR="$V/.git" run_in "$tmp/nogit" up
+eq "GIT_DIR alone: up succeeds on the script's own repo" 0 "$rc"
+eq "GIT_DIR alone: never builds that repo" 0 "$(built "$victim")"
+# a foreign GIT_INDEX_FILE must not blind the dirty check
+echo dirt >"$REPO/dirty-r4"
+: >"$STUB_LOG"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/r4c/data" GIT_INDEX_FILE="$V/.git/index" run_in "$tmp/nogit" up
+eq "foreign GIT_INDEX_FILE: a dirty tree is still refused" 1 "$rc"
+eq "foreign GIT_INDEX_FILE: the refusal names the uncommitted changes" 1 "$(grep -c 'uncommitted changes' <<<"$out" || true)"
+eq "foreign GIT_INDEX_FILE: nothing built" 0 "$(grep -c 'DOCKER build' "$STUB_LOG" || true)"
+rm -f "$REPO/dirty-r4"
+
+# --- R4#1: a failing git status refuses instead of counting as clean ----------------------------
+cp "$REPO/.git/index" "$tmp/index.bak"
+printf 'garbage' >"$REPO/.git/index"
+: >"$STUB_LOG"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$tmp/r4d/data" run_in "$tmp/nogit" up
+eq "corrupt index: up refuses" 1 "$rc"
+eq "corrupt index: says git status failed" 1 "$(grep -c 'git status failed' <<<"$out" || true)"
+eq "corrupt index: nothing created" no "$([ -e "$tmp/r4d/data" ] && echo yes || echo no)"
+eq "corrupt index: no docker build" 0 "$(grep -c 'DOCKER build' "$STUB_LOG" || true)"
+cp "$tmp/index.bak" "$REPO/.git/index"
+
 echo "selftest-cli: $pass passed, $fail failed"
 [ "$fail" = 0 ]

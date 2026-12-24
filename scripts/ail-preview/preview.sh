@@ -34,6 +34,9 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 log() { printf '[ail-preview] %s\n' "$*" >&2; }
 die() { printf '[ail-preview] ERROR: %s\n' "$*" >&2; exit 1; }
 
+# Before the first git call: an inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE (git exports them to
+# hooks) would otherwise point REPO, the dirty check and the build at another repository.
+clear_git_env
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 LOCK=${SMT_AIL_LOCK:-/home/lasse/.hermes/smt-preview.lock}
 LOCK_WAIT=${SMT_AIL_LOCK_WAIT:-1800}
@@ -214,7 +217,12 @@ cmd_up() {
   lock
   # The image is tagged with HEAD and reused when it exists, so uncommitted changes would silently
   # not be in the preview. Same rule as scripts/ail-build-image.sh, but checked before the cache.
-  if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]; then
+  # A failing `git status` (corrupt or foreign index, ...) must refuse, not count as clean: its
+  # empty output would otherwise let a stale HEAD image through.
+  local st
+  st=$(git -C "$REPO" status --porcelain --untracked-files=all) \
+    || die "git status failed in $REPO; cannot tell whether the working tree is clean"
+  if [ -n "$st" ]; then
     git -C "$REPO" status --short >&2
     die "the working tree has uncommitted changes; commit first (the preview runs the image of HEAD)"
   fi
