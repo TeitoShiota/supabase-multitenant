@@ -16,7 +16,7 @@ import { ensureCoreSeeded } from './core-seed'
 import { ensureTenantPostgresPassword } from './tenant-db-auth'
 import { ensurePublicSchemaGrants } from './tenant-schema-grants'
 import { slimProjectCompose, PER_PROJECT_OPTIONAL, type OptionalService } from './slim-compose'
-import { serializeEnabledGroups, ENABLED_SERVICES_KEY } from './service-groups'
+import { serializeEnabledGroups, ENABLED_SERVICES_KEY, runExclusiveChange } from './service-groups'
 import { slotFromEnv, tenantSlot } from './tenant-gateway'
 import {
   RETAINED_SHARED_SERVICES,
@@ -737,8 +737,11 @@ export async function pauseProject(projectId: string) {
 
     const projectDir = path.join(getProjectsBasePath(), project.slug, 'docker')
 
-    // Stop Docker containers
-    await execAsync('docker compose stop', { cwd: projectDir, env: await composeEnv(projectDir) })
+    // Stop Docker containers. Exclusive: an enable still waiting for its image download must not
+    // start the project again after this, and must not run `up -d` at the same time.
+    await runExclusiveChange(projectDir, async () =>
+      execAsync('docker compose stop', { cwd: projectDir, env: await composeEnv(projectDir) })
+    )
 
     // Update project status
     await prisma.project.update({
@@ -809,12 +812,15 @@ export async function deleteProject(projectId: string) {
     // Step 1: Stop and remove Docker containers
     try {
       console.log(`Stopping Docker containers for project ${project.slug}...`)
-      await execAsync('docker compose down --volumes --remove-orphans', {
-        cwd: dockerDir,
-        env: await composeEnv(dockerDir),
-        timeout: 120000, // 2 minutes timeout
-        maxBuffer: 1024 * 1024 * 5 // 5MB buffer
-      })
+      // Exclusive: a stale enable still waiting for its download must not bring the project back.
+      await runExclusiveChange(dockerDir, async () =>
+        execAsync('docker compose down --volumes --remove-orphans', {
+          cwd: dockerDir,
+          env: await composeEnv(dockerDir),
+          timeout: 120000, // 2 minutes timeout
+          maxBuffer: 1024 * 1024 * 5 // 5MB buffer
+        })
+      )
     } catch (dockerError) {
       console.warn('Failed to stop Docker containers (they may not be running):', dockerError)
       // Continue with deletion even if Docker cleanup fails

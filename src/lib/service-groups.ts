@@ -187,6 +187,14 @@ export interface ApplyGroupsOptions {
    * such as the Studio gateway, pass a short value; a later call joins the same download.
    */
   pullWaitMs?: number
+  /**
+   * Whether this call counts as a new user decision or only re-applies a state that the caller
+   * read from storage. Defaults to a decision, except for callers that pass `pullWaitMs`. The Studio
+   * gateway re-applies the stored set plus `dashboard` on every root load: that is no change at all
+   * and must not cancel an enable that is still downloading. A non-superseding call is itself
+   * refused when a real change overtakes it.
+   */
+  supersede?: boolean
 }
 
 /**
@@ -226,9 +234,14 @@ export interface ApplyGroupsResult {
  * no-ops for compose. That matters because the Studio route calls this on every page load.
  */
 export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<ApplyGroupsResult> {
-  const change = beginChange(options.projectDir, options.groups)
+  const change = beginChange(
+    options.projectDir,
+    options.groups,
+    // Callers with a bounded wait (the Studio gateway) re-apply stored state; they are not decisions.
+    options.supersede ?? options.pullWaitMs === undefined
+  )
   try {
-    return await applyServiceGroupsInner(options, change.generation)
+    return await applyServiceGroupsInner(options, change.generation, change.foreign)
   } finally {
     change.end()
   }
@@ -236,7 +249,8 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
 
 async function applyServiceGroupsInner(
   options: ApplyGroupsOptions,
-  generation: number
+  generation: number,
+  foreign: boolean
 ): Promise<ApplyGroupsResult> {
   const { projectDir, groups } = options
   const timeout = options.timeoutMs ?? 120000
@@ -281,7 +295,9 @@ async function applyServiceGroupsInner(
     })
     started = wanted
   }
-  if (unwanted.length > 0) {
+  // A call that only re-applies stored state (Studio) and joined another change's generation must
+  // not stop what that change started: the owner of the generation decides what runs.
+  if (unwanted.length > 0 && !foreign) {
     await withProjectLock(projectDir, async () => {
       assertCurrent(projectDir, generation)
       return compose(projectDir, ['stop', ...unwanted], timeout)
@@ -310,31 +326,65 @@ const inflightPulls = new Map<string, Promise<void>>()
  * `up -d` after the user's later change has finished. Identical requests (a retry, a Studio reload)
  * share one generation and do not cancel each other. The entry is dropped when the last call ends.
  */
-const projectGenerations = new Map<string, { generation: number; signature: string; active: number }>()
+const projectGenerations = new Map<
+  string,
+  { generation: number; signature: string; active: number }
+>()
 
 /** Number of projects with calls in flight (for tests: must be 0 when idle). */
 export function generationStateSize(): number {
   return projectGenerations.size
 }
 
-function beginChange(projectDir: string, groups: string[]): { generation: number; end: () => void } {
-  const signature = [...new Set(groups)].sort().join(',')
+let exclusiveCounter = 0
+
+/**
+ * `groups` null is an exclusive change (pause, delete): it always starts a new generation, so every
+ * pending enable/disable becomes stale. `supersede: false` (the Studio gateway re-applying the
+ * stored state) joins the generation already in flight instead of starting one; with nothing in
+ * flight it starts one, so a real change that arrives later still overtakes it.
+ */
+function beginChange(
+  projectDir: string,
+  groups: string[] | null,
+  supersede = true
+): { generation: number; foreign: boolean; end: () => void } {
+  const signature =
+    groups === null ? `exclusive:${++exclusiveCounter}` : [...new Set(groups)].sort().join(',')
   const state = projectGenerations.get(projectDir) ?? { generation: 0, signature: '', active: 0 }
-  if (state.active === 0 || state.signature !== signature) {
+  let foreign = false
+  if (state.active === 0 || (supersede && state.signature !== signature)) {
     state.generation += 1
     state.signature = signature
+  } else if (state.signature !== signature) {
+    foreign = true
   }
   state.active += 1
   projectGenerations.set(projectDir, state)
   const generation = state.generation
   return {
     generation,
+    foreign,
     end: () => {
       state.active -= 1
       if (state.active === 0 && projectGenerations.get(projectDir) === state) {
         projectGenerations.delete(projectDir)
       }
     },
+  }
+}
+
+/**
+ * Run a state-changing compose command (pause, delete) as the newest change on the project: calls
+ * still waiting for a download become stale and are refused, and `fn` is serialised with any
+ * `up -d` / `stop` already running, so a stale call can neither overlap it nor undo it.
+ */
+export async function runExclusiveChange<T>(projectDir: string, fn: () => Promise<T>): Promise<T> {
+  const change = beginChange(projectDir, null)
+  try {
+    return await withProjectLock(projectDir, fn)
+  } finally {
+    change.end()
   }
 }
 

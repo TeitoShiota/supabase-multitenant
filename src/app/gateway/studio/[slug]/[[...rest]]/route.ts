@@ -205,6 +205,7 @@ async function handle(request: NextRequest, ctx: RouteContext): Promise<Response
         projectDir: path.join(getProjectsBasePath(), project.slug, 'docker'),
         groups: [...enabled, 'dashboard'],
         pullWaitMs: STUDIO_PULL_WAIT_MS,
+        supersede: false,
       })
       // Wait for Studio to answer, otherwise the browser follows the redirect below into a 503 and
       // the user has to reload. Best-effort: a timeout still redirects.
@@ -318,6 +319,7 @@ async function handle(request: NextRequest, ctx: RouteContext): Promise<Response
           projectDir: path.join(getProjectsBasePath(), project.slug, 'docker'),
           groups: [...enabled, 'dashboard'],
           pullWaitMs: STUDIO_PULL_WAIT_MS,
+          supersede: false,
         })
         await waitForServicesRunning([
           tenantContainerName(slug, 'studio'),
