@@ -126,6 +126,24 @@ export function providerViews(env: Record<string, string>, apiExternalUrl: strin
  * without this the values would land in `.env` and never reach the container.
  */
 export function ensureAuthProviderEnv(composeContent: string): string {
+  const wanted: Array<[string, string]> = []
+  for (const p of AUTH_PROVIDERS) {
+    const keys = providerKeys(p.id)
+    wanted.push(
+      [keys.enabled, '${' + keys.enabled + ':-false}'],
+      [keys.clientId, '${' + keys.clientId + ':-}'],
+      [keys.secret, '${' + keys.secret + ':-}'],
+      [keys.redirect, '${' + keys.redirect + ':-}']
+    )
+  }
+  return addMissingAuthEnv(composeContent, wanted)
+}
+
+/**
+ * Add `KEY: value` lines to the `environment:` block of the `auth` service for keys that have no
+ * active line there (a commented-out line counts as missing). Only that block is touched.
+ */
+function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string]>): string {
   const serviceMatch = composeContent.match(/^([ \t]*)auth:[ \t]*$/m)
   if (!serviceMatch) return composeContent
 
@@ -140,17 +158,8 @@ export function ensureAuthProviderEnv(composeContent: string): string {
   if (!environmentMatch) return composeContent // not a GoTrue block we understand; leave it alone
 
   const additions: string[] = []
-  for (const p of AUTH_PROVIDERS) {
-    const keys = providerKeys(p.id)
-    const lines: Array<[string, string]> = [
-      [keys.enabled, '${' + keys.enabled + ':-false}'],
-      [keys.clientId, '${' + keys.clientId + ':-}'],
-      [keys.secret, '${' + keys.secret + ':-}'],
-      [keys.redirect, '${' + keys.redirect + ':-}'],
-    ]
-    for (const [key, value] of lines) {
-      if (!new RegExp(`^[ \\t]*${key}:`, 'm').test(block)) additions.push(`${key}: ${value}`)
-    }
+  for (const [key, value] of wanted) {
+    if (!new RegExp(`^[ \\t]*${key}:`, 'm').test(block)) additions.push(`${key}: ${value}`)
   }
   if (additions.length === 0) return composeContent
 
@@ -158,4 +167,136 @@ export function ensureAuthProviderEnv(composeContent: string): string {
   const inserted = additions.map((line) => `\n${keyIndent}${line}`).join('')
   const at = blockStart + (environmentMatch.index ?? 0) + environmentMatch[0].length
   return `${composeContent.slice(0, at)}${inserted}${composeContent.slice(at)}`
+}
+
+/**
+ * Multi-factor authentication for a project's Auth service (GoTrue).
+ *
+ * TOTP is what an app like TMS uses (enrol a factor, verify a code at login). Phone MFA needs an SMS
+ * provider the panel does not configure, so it is shown but never switched on from here: the compose
+ * keeps it `false` and nothing in this module writes it.
+ */
+
+export const MFA_MAX_FACTORS_LIMIT = 10
+
+/** GoTrue's own defaults, which is what a project that never saved anything runs with. */
+export const MFA_DEFAULTS = {
+  totpEnrollEnabled: true,
+  totpVerifyEnabled: true,
+  maxEnrolledFactors: MFA_MAX_FACTORS_LIMIT,
+} as const
+
+export const mfaKeys = {
+  totpEnroll: 'GOTRUE_MFA_TOTP_ENROLL_ENABLED',
+  totpVerify: 'GOTRUE_MFA_TOTP_VERIFY_ENABLED',
+  maxFactors: 'GOTRUE_MFA_MAX_ENROLLED_FACTORS',
+  phoneEnroll: 'GOTRUE_MFA_PHONE_ENROLL_ENABLED',
+  phoneVerify: 'GOTRUE_MFA_PHONE_VERIFY_ENABLED',
+} as const
+
+export interface MfaSettings {
+  totpEnrollEnabled: boolean
+  totpVerifyEnabled: boolean
+  maxEnrolledFactors: number
+}
+
+export interface MfaView extends MfaSettings {
+  /** Read-only: whether phone MFA is on in this project. The panel does not change it. */
+  phoneEnabled: boolean
+}
+
+function readBool(value: string | undefined, fallback: boolean): boolean {
+  if (value === 'true') return true
+  if (value === 'false') return false
+  return fallback
+}
+
+function readFactors(value: string | undefined): number {
+  if (value === undefined || !/^\d{1,2}$/.test(value)) return MFA_DEFAULTS.maxEnrolledFactors
+  const n = Number(value)
+  return n >= 1 && n <= MFA_MAX_FACTORS_LIMIT ? n : MFA_DEFAULTS.maxEnrolledFactors
+}
+
+/** The project's MFA settings from its environment; anything missing or malformed reads as the default. */
+export function mfaView(env: Record<string, string>): MfaView {
+  return {
+    totpEnrollEnabled: readBool(env[mfaKeys.totpEnroll], MFA_DEFAULTS.totpEnrollEnabled),
+    totpVerifyEnabled: readBool(env[mfaKeys.totpVerify], MFA_DEFAULTS.totpVerifyEnabled),
+    maxEnrolledFactors: readFactors(env[mfaKeys.maxFactors]),
+    phoneEnabled: env[mfaKeys.phoneEnroll] === 'true' || env[mfaKeys.phoneVerify] === 'true',
+  }
+}
+
+export type MfaValidation = { ok: true; value: MfaSettings } | { ok: false; error: string }
+
+const MFA_INPUT_KEYS = ['totpEnrollEnabled', 'totpVerifyEnabled', 'maxEnrolledFactors']
+
+/**
+ * Check a request body and merge it over the current settings. Unknown keys are refused rather than
+ * ignored, so a client that tries to switch phone MFA on (or any other variable) is told no.
+ */
+export function validateMfaInput(body: unknown, current: MfaSettings): MfaValidation {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { ok: false, error: 'Send a JSON object with the MFA settings to change' }
+  }
+  const input = body as Record<string, unknown>
+  const keys = Object.keys(input)
+  if (keys.length === 0) return { ok: false, error: 'Nothing to change' }
+  const unknown = keys.find((k) => !MFA_INPUT_KEYS.includes(k))
+  if (unknown !== undefined) return { ok: false, error: `Unknown setting "${unknown.slice(0, 40)}"` }
+
+  const next: MfaSettings = { ...current }
+  for (const key of ['totpEnrollEnabled', 'totpVerifyEnabled'] as const) {
+    if (!(key in input)) continue
+    if (typeof input[key] !== 'boolean') return { ok: false, error: `${key} must be true or false` }
+    next[key] = input[key]
+  }
+  if ('maxEnrolledFactors' in input) {
+    const n = input.maxEnrolledFactors
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > MFA_MAX_FACTORS_LIMIT) {
+      return { ok: false, error: `maxEnrolledFactors must be a whole number from 1 to ${MFA_MAX_FACTORS_LIMIT}` }
+    }
+    next.maxEnrolledFactors = n
+  }
+  if (next.totpEnrollEnabled && !next.totpVerifyEnabled) {
+    return {
+      ok: false,
+      error: 'TOTP verification cannot be off while enrolment is on: users could add a factor that never confirms',
+    }
+  }
+  return { ok: true, value: next }
+}
+
+/** The `.env` entries for the settings. Phone MFA is deliberately absent: the compose default is off. */
+export function mfaEnvEntries(settings: MfaSettings): Record<string, string> {
+  return {
+    [mfaKeys.totpEnroll]: String(settings.totpEnrollEnabled),
+    [mfaKeys.totpVerify]: String(settings.totpVerifyEnabled),
+    [mfaKeys.maxFactors]: String(settings.maxEnrolledFactors),
+  }
+}
+
+/**
+ * Make the `auth` service of a project's compose pass the MFA variables through under their own
+ * `GOTRUE_MFA_*` names, with GoTrue's defaults and phone MFA off. Idempotent; never overwrites a
+ * hand-edited line.
+ *
+ * The one line it does rewrite is the stock template's `GOTRUE_MFA_X: ${MFA_X}` when that has been
+ * uncommented: it reads a variable the panel never writes, so the panel's setting would be ignored.
+ */
+export function ensureAuthMfaEnv(composeContent: string): string {
+  const stock = composeContent.replace(
+    /^([ \t]+)(GOTRUE_MFA_[A-Z_]+):[ \t]*\$\{MFA_[A-Z_]+\}[ \t]*$/gm,
+    (_m, indent: string, key: string) => `${indent}${key}: \${${key}:-${mfaComposeDefault(key)}}`
+  )
+  return addMissingAuthEnv(
+    stock,
+    Object.values(mfaKeys).map((key): [string, string] => [key, '${' + key + ':-' + mfaComposeDefault(key) + '}'])
+  )
+}
+
+function mfaComposeDefault(key: string): string {
+  if (key === mfaKeys.maxFactors) return String(MFA_DEFAULTS.maxEnrolledFactors)
+  if (key === mfaKeys.phoneEnroll || key === mfaKeys.phoneVerify) return 'false'
+  return 'true'
 }
