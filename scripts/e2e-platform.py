@@ -98,6 +98,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def totp_code(secret: str, digits: int = 6, period: int = 30) -> str:
+    """RFC 6238 code (HMAC-SHA1) for a base32 secret, stdlib only."""
+    import base64
+    import hashlib
+    import hmac
+    import struct
+    key = base64.b32decode(secret.upper() + '=' * (-len(secret) % 8))
+    digest = hmac.new(key, struct.pack('>Q', int(time.time()) // period), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = (struct.unpack('>I', digest[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(value).zfill(digits)
+
+
 def sh(cmd, timeout=120):
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
     return (r.stdout + r.stderr).strip()
@@ -303,6 +316,60 @@ def main() -> int:
                and 'github.com' not in before, after.split('&')[0][:90])
         status, body = call(args.panel, 'GET', f'/api/platform/projects/{project_id}/auth/providers', token)
         record('the client secret is never returned', status == 200 and 'e2e-client-secret' not in json.dumps(body))
+
+        # 7c. MFA: the settings must change what Auth does on the wire. With enrolment off a TOTP
+        # factor is refused; with it on, a factor can be enrolled and a code from its secret verified.
+        hdr = {'apikey': anon, 'Authorization': f'Bearer {access_token}'}
+        mfa_path = f'/api/platform/projects/{project_id}/auth/mfa'
+
+        def wait_auth(check, seconds=60):
+            end = time.monotonic() + seconds
+            while True:
+                got = check()
+                if got[0] or time.monotonic() > end:
+                    return got
+                time.sleep(2)
+
+        def enrol_refused():
+            s, _ = public_call('POST', f'{api_url}/auth/v1/factors',
+                               {'factor_type': 'totp', 'friendly_name': 'e2e-off'}, hdr)
+            return (s in (400, 403, 422), s)
+
+        status, body = call(args.panel, 'POST', mfa_path, token,
+                            {'totpEnrollEnabled': False, 'totpVerifyEnabled': False}, timeout=180)
+        record('turns TOTP enrolment off for the project', status == 200, f'HTTP {status}')
+        refused = wait_auth(enrol_refused)
+        record('Auth refuses to enrol a factor while enrolment is off', refused[0], f'HTTP {refused[1]}')
+
+        status, body = call(args.panel, 'POST', mfa_path, token,
+                            {'totpEnrollEnabled': True, 'totpVerifyEnabled': True, 'maxEnrolledFactors': 2},
+                            timeout=180)
+        record('turns TOTP enrolment on for the project',
+               status == 200 and isinstance(body, dict) and body.get('mfa', {}).get('maxEnrolledFactors') == 2
+               and body['mfa'].get('phoneEnabled') is False, f'HTTP {status}')
+        factor = {}
+
+        def enrol():
+            s, b = public_call('POST', f'{api_url}/auth/v1/factors',
+                               {'factor_type': 'totp', 'friendly_name': 'e2e-totp'}, hdr)
+            if s == 200 and isinstance(b, dict):
+                factor.update(b)
+            return (s == 200, s)
+        enrolled = wait_auth(enrol)
+        secret = (factor.get('totp') or {}).get('secret', '')
+        record('Auth enrols a TOTP factor', enrolled[0] and bool(secret), f'HTTP {enrolled[1]}')
+        if secret:
+            status, chal = public_call('POST', f"{api_url}/auth/v1/factors/{factor['id']}/challenge", {}, hdr)
+            record('Auth issues a challenge for the factor',
+                   status == 200 and isinstance(chal, dict) and 'id' in chal, f'HTTP {status}')
+            if status == 200 and isinstance(chal, dict) and 'id' in chal:
+                status, ver = public_call('POST', f"{api_url}/auth/v1/factors/{factor['id']}/verify",
+                                          {'challenge_id': chal['id'], 'code': totp_code(secret)}, hdr)
+                record('Auth verifies a TOTP code and returns an aal2 session',
+                       status == 200 and isinstance(ver, dict) and bool(ver.get('access_token')),
+                       f'HTTP {status}')
+        status, body = call(args.panel, 'GET', mfa_path, token)
+        record('phone MFA is reported off', status == 200 and body.get('mfa', {}).get('phoneEnabled') is False)
 
         # 8. backup
         status, body = call(args.panel, 'POST', f'/api/platform/projects/{project_id}/backups',
