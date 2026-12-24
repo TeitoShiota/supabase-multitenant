@@ -5,10 +5,12 @@
 # AIL preview harness for supabase-multitenant: build the current checkout, run it behind HTTPS,
 # smoke-test it, tear it down. See README.md next to this file.
 #
-#   flock /home/lasse/.hermes/smt-preview.lock scripts/ail-preview/preview.sh up
-#   flock /home/lasse/.hermes/smt-preview.lock scripts/ail-preview/preview.sh smoke
-#   flock /home/lasse/.hermes/smt-preview.lock scripts/ail-preview/preview.sh down [--purge]
+#   scripts/ail-preview/preview.sh up        # takes the lock itself (waits up to SMT_AIL_LOCK_WAIT s)
+#   scripts/ail-preview/preview.sh smoke
+#   scripts/ail-preview/preview.sh down [--purge]
 #   scripts/ail-preview/preview.sh status
+# `flock /home/lasse/.hermes/smt-preview.lock scripts/ail-preview/preview.sh ...` also works: the
+# script re-locks the descriptor it inherits instead of deadlocking on it.
 #
 # Shell guard: bash script. Started by zsh/sh it re-runs itself under bash; sourced it refuses.
 if [ -n "${ZSH_VERSION:-}" ]; then
@@ -29,12 +31,24 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=SCRIPTDIR/lib.sh
 . "$HERE/lib.sh"
 
+log() { printf '[ail-preview] %s\n' "$*" >&2; }
+die() { printf '[ail-preview] ERROR: %s\n' "$*" >&2; exit 1; }
+
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 LOCK=${SMT_AIL_LOCK:-/home/lasse/.hermes/smt-preview.lock}
-DATA=${SMT_AIL_DATA:-$HOME/.local/share/smt-ail-preview}
+LOCK_WAIT=${SMT_AIL_LOCK_WAIT:-1800}
+# Every input is validated before first use: it ends up in state.env, compose interpolation, the
+# Caddyfile env, git command lines and `rm -rf` targets.
+DATA=$(resolve_data_dir "${SMT_AIL_DATA:-$HOME/.local/share/smt-ail-preview}") || die "bad SMT_AIL_DATA"
 BASE_DOMAIN=${SMT_AIL_BASE_DOMAIN:-127-0-0-1.sslip.io}
+valid_base_domain "$BASE_DOMAIN" || die "SMT_AIL_BASE_DOMAIN must be a lowercase DNS name: '$BASE_DOMAIN'"
 CORE_REF=${SUPABASE_CORE_REF:-$SMT_AIL_DEFAULT_CORE_REF}
+valid_core_ref "$CORE_REF" || die "SUPABASE_CORE_REF must be a git tag/branch name or a full sha: '$CORE_REF'"
 CORE_REPO=${SUPABASE_CORE_REPO_URL:-https://github.com/supabase/supabase}
+valid_repo_url "$CORE_REPO" || die "SUPABASE_CORE_REPO_URL must be an https URL or an absolute path"
+[[ $LOCK_WAIT =~ ^[0-9]{1,6}$ ]] || die "SMT_AIL_LOCK_WAIT must be a number of seconds"
+HEALTH_WAIT=${SMT_AIL_HEALTH_WAIT:-180}
+[[ $HEALTH_WAIT =~ ^[0-9]{1,5}$ ]] || die "SMT_AIL_HEALTH_WAIT must be a number of seconds"
 PANEL_HOST="panel.$BASE_DOMAIN"
 HTTPS_PORT=3543
 PANEL_PORT=3100
@@ -43,20 +57,46 @@ SMOKE_EMAIL=${SMT_AIL_SMOKE_EMAIL:-smoke@smt-ail.test}
 SECRETS="$DATA/.env"
 STATE="$DATA/state.env"
 
-log() { printf '[ail-preview] %s\n' "$*" >&2; }
-die() { printf '[ail-preview] ERROR: %s\n' "$*" >&2; exit 1; }
+lock() {
+  # One container-starting preview at a time on this host (disk is limited). The script holds the
+  # lock itself, so a bare call serialises too; under `flock LOCK preview.sh` it reuses that lock.
+  take_lock "$LOCK" "$LOCK_WAIT" || die "could not get the preview lock $LOCK"
+}
 
-require_lock() {
-  # The lock serialises every container-starting preview on this host (disk is limited). It must
-  # be held by the caller: if we can take it ourselves, nobody is holding it.
-  [ -e "$LOCK" ] || : >"$LOCK"
-  if flock -n "$LOCK" true 2>/dev/null; then
-    die "run under the preview lock: flock $LOCK $0 $*"
-  fi
+control_plane_owners() {
+  # "<name>\t<data dir label>" of every smt-ail container, volume and network on the host.
+  local f="label=com.docker.compose.project=$SMT_AIL_PROJECT" t='{{.Label "ail.smt-preview.data"}}'
+  docker ps -a --filter "$f" --format "{{.Names}}	$t"
+  docker volume ls --filter "$f" --format "{{.Name}}	$t"
+  docker network ls --filter "$f" --format "{{.Name}}	$t"
+}
+
+control_plane_is_ours_or_die() {
+  # The smt-ail control plane on this host must belong to this data dir (or not exist), so a run
+  # with another SMT_AIL_DATA never takes over or tears down a running instance.
+  local owners foreign
+  owners=$(control_plane_owners) || die "cannot list docker objects (is docker running?)"
+  foreign=$(foreign_owners "$DATA" <<<"$owners")
+  [ -z "$foreign" ] || die "the $SMT_AIL_PROJECT control plane on this host belongs to another data dir ($(tr '\n' ' ' <<<"$foreign")); use that SMT_AIL_DATA"
+}
+
+own_data_dir_or_die() {
+  local why
+  why=$(check_purge_target "$DATA") || die "not acting on $DATA: $why"
+  control_plane_is_ours_or_die
+}
+
+secrets_shape_ok() {
+  # The secrets file is sourced; only accept exactly what ensure_secrets writes.
+  [ -f "$SECRETS" ] && [ ! -L "$SECRETS" ] \
+    && [ "$(grep -c '' "$SECRETS")" = 3 ] \
+    && [ "$(grep -cE '^(POSTGRES_PASSWORD|NEXTAUTH_SECRET|SMOKE_PASSWORD)=[0-9a-f]{48}$' "$SECRETS")" = 3 ]
 }
 
 compose() {
-  docker compose -p "$SMT_AIL_PROJECT" -f "$HERE/compose.yml" \
+  # The validated values win over anything in the env files (shell env beats --env-file).
+  SMT_AIL_DATA=$DATA SMT_AIL_BASE_DOMAIN=$BASE_DOMAIN \
+    docker compose -p "$SMT_AIL_PROJECT" -f "$HERE/compose.yml" \
     --env-file "$STATE" --env-file "$SECRETS" "$@"
 }
 
@@ -98,34 +138,9 @@ ensure_secrets() {
   [ "$(grep -c '^[A-Z_]*=[0-9a-f]\{48\}$' "$SECRETS")" = 3 ] || die "secret file has an unexpected shape"
 }
 
-seed_core() {
-  # <data>/core at a pinned supabase/supabase ref, only the docker/ tree the panel reads.
-  local core="$DATA/core" want
-  want=$(git ls-remote "$CORE_REPO" "refs/tags/$CORE_REF^{}" "refs/tags/$CORE_REF" "refs/heads/$CORE_REF" \
-    | awk 'NR==1 || /\^\{\}$/ {c=$1} END {print c}')
-  if [ -z "$want" ]; then
-    case "$CORE_REF" in
-      [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) want=$CORE_REF ;;
-      *) die "SUPABASE_CORE_REF '$CORE_REF' not found in $CORE_REPO" ;;
-    esac
-  fi
-  if [ -d "$core/.git" ]; then
-    local have
-    have=$(git -C "$core" rev-parse HEAD)
-    case "$have" in
-      "$want"*) log "core already at $CORE_REF ($have)"; printf '%s\n' "$have"; return 0 ;;
-      *) die "core is at $have, SUPABASE_CORE_REF $CORE_REF is $want; run 'down --purge' first" ;;
-    esac
-  fi
-  log "seeding $core from $CORE_REPO at $CORE_REF ($want), docker/ only"
-  git init -q "$core"
-  git -C "$core" remote add origin "$CORE_REPO"
-  git -C "$core" sparse-checkout set docker
-  git -C "$core" fetch -q --depth 1 --filter=blob:none origin "$want"
-  git -C "$core" -c advice.detachedHead=false checkout -q FETCH_HEAD
-  [ -f "$core/docker/docker-compose.yml" ] || die "seeded core has no docker/docker-compose.yml"
-  [ -f "$core/docker/volumes/api/envoy/lds.template.yaml" ] || die "seeded core has no envoy lds.template.yaml"
-  git -C "$core" rev-parse HEAD
+seed_core_pinned() {
+  # <data>/core at the pinned supabase/supabase ref, only the docker/ tree the panel reads.
+  seed_core "$DATA/core" "$CORE_REPO" "$CORE_REF" || die "core seed failed (see above)"
 }
 
 prepull() {
@@ -166,7 +181,7 @@ https_status() { # https_status <host> <path> -> "<code> <redirect_url>"
 
 wait_healthy() {
   local i
-  for i in $(seq 1 90); do
+  for i in $(seq 1 $(((HEALTH_WAIT + 1) / 2))); do
     if curl -sf --max-time 5 "http://127.0.0.1:$PANEL_PORT/api/health" >/dev/null 2>&1 \
       && [ "$(https_status "$PANEL_HOST" /auth/login | cut -d' ' -f1)" = 200 ]; then
       return 0
@@ -177,17 +192,20 @@ wait_healthy() {
 }
 
 cmd_up() {
-  require_lock up
-  case "$DATA" in /*) ;; *) die "SMT_AIL_DATA must be absolute: $DATA" ;; esac
+  lock
   if docker inspect smbt-shared-gateway >/dev/null 2>&1; then
     # The panel rewrites and restarts this fixed-name container on every project change.
     die "a container named smbt-shared-gateway exists on this host; the preview panel would take it over"
   fi
-  mkdir -p "$DATA"
-  [ -e "$DATA/$SMT_AIL_MARKER" ] || printf 'created by scripts/ail-preview/preview.sh\n' >"$DATA/$SMT_AIL_MARKER"
+  control_plane_is_ours_or_die
+  # Creates the dir with the marker, or stamps an empty one; refuses a non-empty dir it did not
+  # make, so `down --purge` can never delete someone else's directory.
+  claim_data_dir "$DATA" || die "refusing SMT_AIL_DATA=$DATA"
+  secrets_shape_ok || [ ! -e "$SECRETS" ] || die "$SECRETS does not have the shape up writes; remove it or use a new SMT_AIL_DATA"
   ensure_secrets
   local core_commit image
-  core_commit=$(seed_core | tail -n1)
+  core_commit=$(seed_core_pinned)
+  [[ $core_commit =~ ^[0-9a-f]{40}$ ]] || die "core seed returned no commit"
   prepull
   image=$(build_image)
   write_state "$image" "$core_commit"
@@ -205,8 +223,10 @@ check() { # check <name> <ok:0|1> [detail]
 }
 
 cmd_smoke() {
-  require_lock smoke
-  [ -f "$SECRETS" ] && [ -f "$STATE" ] || die "no preview at $DATA; run 'up' first"
+  lock
+  own_data_dir_or_die
+  secrets_shape_ok || die "$SECRETS does not have the shape up writes; not sourcing it"
+  [ -f "$STATE" ] || die "no preview at $DATA; run 'up' first"
   local base="https://$PANEL_HOST:$HTTPS_PORT" work jar out code
   work=$(mktemp -d "$DATA/.smoke.XXXXXX")
   chmod 700 "$work"
@@ -306,28 +326,47 @@ cmd_smoke() {
 
 tenants() {
   # Compose projects of per-project stacks this preview created: containers whose working dir is
-  # under <data>/projects/, plus any project named after a folder there (volumes can outlive them).
-  {
-    docker ps -a --format '{{.Label "com.docker.compose.project"}}{{"\t"}}{{.Label "com.docker.compose.project.working_dir"}}' \
-      | tenant_projects "$DATA"
-    if [ -d "$DATA/projects" ]; then
-      find "$DATA/projects" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true
-    fi
-  } | grep -E '^[a-z0-9][a-z0-9_-]*$' | awk '!seen[$0]++'
+  # under <data>/projects/, plus folders there (volumes can outlive their containers). A project
+  # with any container working elsewhere belongs to another stack and is dropped (lib.sh).
+  local -a folders=()
+  if [ -d "$DATA/projects" ] && [ ! -L "$DATA/projects" ]; then
+    mapfile -d '' -t folders < <(find "$DATA/projects" -mindepth 1 -maxdepth 1 -type d -printf '%f\0' 2>/dev/null || true)
+  fi
+  docker ps -a --format '{{.Label "com.docker.compose.project"}}{{"\t"}}{{.Label "com.docker.compose.project.working_dir"}}' \
+    | tenant_projects "$DATA" "${folders[@]}"
 }
 
 cmd_down() {
-  require_lock down
   local purge=0
-  [ "${1:-}" = --purge ] && purge=1
+  case "${1:-}" in
+    "") ;;
+    --purge) purge=1 ;;
+    *) die "usage: $0 down [--purge]" ;;
+  esac
+  [ "$#" -le 1 ] || die "usage: $0 down [--purge]"
+  lock
+  # Every check runs before the first docker action, so a wrong SMT_AIL_DATA does nothing.
+  # 1. The control plane must be this data dir's (or absent): never tear down another instance.
+  control_plane_is_ours_or_die
+  # 2. Tenant stacks and the data dir are only acted on when the dir is the harness's own.
+  local have_data=0 why
+  if [ -e "$DATA" ] || [ -L "$DATA" ]; then
+    why=$(check_purge_target "$DATA") || die "not acting on $DATA: $why"
+    have_data=1
+  fi
+  local -a tenant_list=()
+  if [ "$have_data" = 1 ]; then
+    mapfile -t tenant_list < <(tenants)
+  fi
+
   local p
-  if [ -f "$STATE" ] && [ -f "$SECRETS" ]; then
+  if [ "$have_data" = 1 ] && [ -f "$STATE" ] && secrets_shape_ok; then
     if [ "$purge" = 1 ]; then compose down -v --remove-orphans; else compose down --remove-orphans; fi
   else
     log "no state at $DATA; control plane by label only"
     docker ps -aq --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" | xargs -r docker rm -f >/dev/null
   fi
-  for p in $(tenants); do
+  for p in "${tenant_list[@]}"; do
     if [ "$purge" = 1 ]; then
       log "removing tenant stack $p (containers, volumes, network)"
       docker ps -aq --filter "label=com.docker.compose.project=$p" | xargs -r docker rm -f >/dev/null
@@ -340,10 +379,11 @@ cmd_down() {
   done
   if [ "$purge" = 1 ]; then
     docker volume ls -q --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" | xargs -r docker volume rm >/dev/null
+    docker network ls -q --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" | xargs -r docker network rm >/dev/null
     local image
     image=$(state_get SMT_AIL_PANEL_IMAGE)
-    if [ -d "$DATA" ]; then
-      local why
+    if [ "$have_data" = 1 ]; then
+      # Re-check right before deleting (the dir could have changed while tenants were removed).
       why=$(check_purge_target "$DATA") || die "not purging $DATA: $why"
       # Tenant bind mounts are root-owned (created by the host docker), so delete as root in a
       # throwaway container that only sees the parent of the data dir.
@@ -352,7 +392,7 @@ cmd_down() {
         -rf -- "/purge/$(basename "$DATA")"
       [ ! -e "$DATA" ] || die "$DATA still exists"
     fi
-    if [ -n "$image" ] && [ "${SMT_AIL_KEEP_IMAGE:-0}" != 1 ]; then
+    if [[ $image =~ ^ail/supabase-multitenant:[0-9a-f]{12}$ ]] && [ "${SMT_AIL_KEEP_IMAGE:-0}" != 1 ]; then
       docker image rm "$image" >/dev/null 2>&1 && log "removed image $image" || true
     fi
   fi
@@ -361,14 +401,21 @@ cmd_down() {
 
 cmd_status() {
   printf 'data:   %s\n' "$DATA"
+  local why
+  if ! why=$(check_purge_target "$DATA"); then
+    printf 'state:  not a harness data dir (%s)\n' "$why"
+    docker ps -a --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" --format '{{.Names}}\t{{.Status}}\t{{.Label "ail.smt-preview.data"}}'
+    return 0
+  fi
   printf 'image:  %s\n' "$(state_get SMT_AIL_PANEL_IMAGE)"
   printf 'core:   %s @ %s\n' "$(state_get SMT_AIL_CORE_REF)" "$(state_get SMT_AIL_CORE_COMMIT)"
   printf 'panel:  https://%s:%s (http://127.0.0.1:%s)\n' "$PANEL_HOST" "$HTTPS_PORT" "$PANEL_PORT"
-  docker ps -a --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" --format '{{.Names}}\t{{.Status}}'
+  docker ps -a --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" --format '{{.Names}}\t{{.Status}}\t{{.Label "ail.smt-preview.data"}}'
   local p
-  for p in $(tenants); do
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
     docker ps -a --filter "label=com.docker.compose.project=$p" --format '{{.Names}}\t{{.Status}}'
-  done
+  done < <(tenants)
 }
 
 case "${1:-}" in

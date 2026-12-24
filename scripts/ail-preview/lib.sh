@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Pure helpers for preview.sh. Sourced by preview.sh and selftest.sh; nothing here talks to
-# Docker or the network, so it can be tested without a daemon.
+# Helpers for preview.sh. Sourced by preview.sh and selftest.sh. Nothing here talks to Docker;
+# only seed_core and take_lock touch git / the lock file, so all of it is testable without a daemon.
 
 # shellcheck disable=SC2034  # the constants below are used by preview.sh
 
@@ -12,8 +12,73 @@ SMT_AIL_PROJECT=smt-ail
 # Its docker/ tree (9cd121152a4f) is identical to the panel's own pin DEFAULT_CORE_REF
 # (src/lib/core-seed.ts, cb36bb53949a); bump both together.
 SMT_AIL_DEFAULT_CORE_REF=self-hosted/v0.8.7
-# The marker that proves a directory was created by this harness; purge refuses without it.
+# The marker that proves a directory was created (or found empty) by this harness. Purge and
+# every tenant action refuse a data dir without it.
 SMT_AIL_MARKER=.smt-ail-preview
+# Compose project names the panel gives tenant stacks (slugs); anything else is never touched.
+SMT_AIL_TENANT_RE='^[a-z0-9][a-z0-9_-]{0,62}$'
+
+# --- input validation ----------------------------------------------------------------------------
+
+# Canonical absolute form of a data dir (no //, /., .., symlinks), restricted to a charset that is
+# safe in a compose bind mount (no ':'), an env file (no newline) and a shell word. Prints it.
+resolve_data_dir() {
+  local in=$1 out
+  case "$in" in /*) ;; *) echo "SMT_AIL_DATA must be an absolute path: '$in'" >&2; return 1 ;; esac
+  case "$in" in *$'\n'*) echo "SMT_AIL_DATA contains a newline" >&2; return 1 ;; esac
+  out=$(realpath -m -- "$in") || return 1
+  if ! [[ $out =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    echo "SMT_AIL_DATA may only contain A-Z a-z 0-9 . _ - /: '$out'" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+# A DNS name for the preview's hosts: lowercase labels, no trailing dot, at most 253 chars.
+valid_base_domain() {
+  local d=$1 label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  [ "${#d}" -le 253 ] && [[ $d =~ ^$label(\.$label)*$ ]]
+}
+
+# A git ref name (tag/branch) or a full commit sha that is safe on a git command line and in an
+# env file: no leading '-', no whitespace/control chars, and accepted by git check-ref-format.
+valid_core_ref() {
+  local r=$1
+  [[ $r =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || return 1
+  git check-ref-format --allow-onelevel "$r" >/dev/null 2>&1
+}
+
+# The supabase/supabase clone source: an https URL or an absolute local path (mirrors, tests).
+valid_repo_url() {
+  local u=$1
+  [[ $u =~ ^https://[A-Za-z0-9][A-Za-z0-9._~:/@%+=-]*$ ]] || [[ $u =~ ^/[A-Za-z0-9._/-]+$ ]]
+}
+
+# --- the lock ------------------------------------------------------------------------------------
+
+# Hold <lockfile> for the rest of the process, waiting up to <seconds>. If the caller already holds
+# it through `flock <lockfile> preview.sh ...`, the inherited descriptor is re-locked (same open
+# file description, so no self-deadlock). Exports the fd in SMT_AIL_LOCK_FD. Returns 1 if busy.
+take_lock() {
+  local lock=$1 wait=${2:-0} f fd
+  for f in /proc/"$BASHPID"/fd/*; do
+    fd=${f##*/}
+    [ "$f" -ef "$lock" ] || continue
+    if flock -n "$fd" 2>/dev/null; then
+      SMT_AIL_LOCK_FD=$fd
+      return 0
+    fi
+  done
+  exec {SMT_AIL_LOCK_FD}>>"$lock" || return 1
+  flock -n "$SMT_AIL_LOCK_FD" 2>/dev/null && return 0
+  echo "[ail-preview] another preview holds $lock; waiting up to ${wait}s" >&2
+  flock -w "$wait" "$SMT_AIL_LOCK_FD" 2>/dev/null && return 0
+  echo "[ail-preview] ERROR: $lock is still held by another preview" >&2
+  exec {SMT_AIL_LOCK_FD}>&-
+  return 1
+}
+
+# --- compose / tenants ---------------------------------------------------------------------------
 
 # Print every image referenced by a compose file, one per line, de-duplicated, in file order.
 # Only literal `image:` values are returned; an interpolated one (`${...}`) is skipped because
@@ -26,45 +91,175 @@ compose_images() {
 }
 
 # Read "<compose-project>\t<working-dir>" lines on stdin (from `docker ps -a --format`) and print
-# the compose projects whose working dir lies under <data-dir>/projects/, i.e. the per-project
-# stacks the preview panel created. Anything else on the host (another preview, other stacks)
-# is never matched.
+# the compose projects of the per-project stacks the preview panel created under <data-dir>.
+# Candidates: projects with a container whose working dir lies under <data-dir>/projects/, plus the
+# folder names given as extra arguments (a stack whose containers are gone can still own volumes).
+# A candidate is dropped when ANY container of that project has its working dir elsewhere (or
+# none): then the project name belongs to another stack on the host and is never touched.
+# Usage: tenant_projects <data-dir> [folder-name...] <docker-ps-lines
 tenant_projects() {
   local data_dir=${1%/}
   [ -n "$data_dir" ] || return 1
-  local prefix="$data_dir/projects/"
-  local project workdir
+  shift
+  local prefix="$data_dir/projects/" project workdir name
+  local -A ours=() foreign=()
+  local -a order=()
   while IFS=$'\t' read -r project workdir; do
     [ -n "$project" ] || continue
     case "$workdir" in
-      "$prefix"?*) printf '%s\n' "$project" ;;
+      "$prefix"?*)
+        [ -n "${ours[$project]:-}" ] || order+=("$project")
+        ours[$project]=1
+        ;;
+      *) foreign[$project]=1 ;;
     esac
+  done
+  for name in "$@"; do
+    [ -n "$name" ] || continue
+    [ -n "${ours[$name]:-}" ] || order+=("$name")
+    ours[$name]=1
+  done
+  for name in "${order[@]}"; do
+    [[ $name =~ $SMT_AIL_TENANT_RE ]] || continue
+    [ "$name" != "$SMT_AIL_PROJECT" ] || continue
+    [ -z "${foreign[$name]:-}" ] || continue
+    printf '%s\n' "$name"
+  done
+}
+
+# Read "<object-name>\t<ail.smt-preview.data label>" lines on stdin (control-plane containers,
+# volumes, networks) and print, de-duplicated, every owner that is not <data-dir> ("<none>" for an
+# unlabelled object). Empty output = every control-plane object belongs to this data dir.
+foreign_owners() {
+  local data_dir=${1%/} name owner
+  while IFS=$'\t' read -r name owner || [ -n "$name" ]; do
+    [ -n "$name" ] || continue
+    [ "$owner" = "$data_dir" ] && continue
+    printf '%s\n' "${owner:-<none>}"
   done | awk '!seen[$0]++'
 }
 
-# Is <dir> safe to delete as a whole? Prints the reason and returns 1 if not.
-# Rules: absolute, not /, not $HOME itself, not a parent of $HOME, carries the harness marker,
-# and is not Lasse's hand-made live preview.
-check_purge_target() {
-  local dir=${1%/}
-  local home=${HOME%/}
+# Static path rules shared by claim_data_dir and check_purge_target: canonical absolute path, not /,
+# not $HOME or one of its parents, not inside the live preview's smt-run. Prints why on refusal.
+data_dir_path_ok() {
+  local dir=$1 canon home
   case "$dir" in
     /*) ;;
-    *) echo "not an absolute path: '$1'"; return 1 ;;
+    *) echo "not an absolute path: '$dir'"; return 1 ;;
   esac
-  if [ -z "$dir" ] || [ "$dir" = "/" ]; then echo "refusing to purge /"; return 1; fi
-  if [ "$dir" = "$home" ]; then echo "refusing to purge \$HOME"; return 1; fi
+  canon=$(realpath -m -- "$dir" 2>/dev/null) || { echo "cannot resolve '$dir'"; return 1; }
+  # A trailing slash is the only spelling difference tolerated; //, /., .. and symlinks are not.
+  if [ "$canon" != "$dir" ] && [ "$canon/" != "$dir" ]; then
+    echo "not a canonical path (resolves to $canon): '$dir'"
+    return 1
+  fi
+  if [ "$canon" = "/" ]; then echo "refusing /"; return 1; fi
+  home=$(realpath -m -- "${HOME:-/}" 2>/dev/null) || home=/
+  if [ "$canon" = "$home" ]; then echo "refusing \$HOME"; return 1; fi
   case "$home/" in
-    "$dir"/*) echo "refusing to purge a parent of \$HOME: $dir"; return 1 ;;
+    "$canon"/*) echo "refusing a parent of \$HOME: $canon"; return 1 ;;
   esac
-  case "$dir" in
-    */smt-run|*/smt-run/*) echo "refusing to purge a path inside smt-run (the live preview): $dir"; return 1 ;;
+  case "$canon/" in
+    */smt-run/*) echo "refusing a path inside smt-run (the live preview): $canon"; return 1 ;;
   esac
-  if [ ! -e "$dir/$SMT_AIL_MARKER" ]; then
+  return 0
+}
+
+# Make <dir> the harness's data dir: create it (marker inside) when missing, stamp it when it is an
+# empty dir, accept it when it already carries the marker, refuse anything else. A non-empty dir
+# without the marker is never adopted, so `down --purge` can only delete what `up` made.
+claim_data_dir() {
+  local dir=${1%/} why
+  why=$(data_dir_path_ok "$1") || { echo "$why" >&2; return 1; }
+  if [ -L "$dir/$SMT_AIL_MARKER" ] || { [ -e "$dir/$SMT_AIL_MARKER" ] && [ ! -f "$dir/$SMT_AIL_MARKER" ]; }; then
+    echo "$dir/$SMT_AIL_MARKER is not a regular file" >&2
+    return 1
+  fi
+  if [ -f "$dir/$SMT_AIL_MARKER" ] && [ -d "$dir" ] && [ ! -L "$dir" ]; then
+    return 0
+  fi
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
+    if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+      echo "$dir exists and is not a directory" >&2
+      return 1
+    fi
+    if [ -n "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+      echo "$dir is not empty and has no $SMT_AIL_MARKER marker; choose a new or empty SMT_AIL_DATA" >&2
+      return 1
+    fi
+  else
+    mkdir -p -- "$dir" || return 1
+  fi
+  printf 'created by scripts/ail-preview/preview.sh\n' >"$dir/$SMT_AIL_MARKER"
+}
+
+# Is <dir> safe to delete as a whole, and safe to act on its tenant stacks? Prints the reason and
+# returns 1 if not: the path rules above plus a regular-file harness marker.
+check_purge_target() {
+  local dir=${1%/}
+  data_dir_path_ok "$1" || return 1
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo "not a directory: $dir"; return 1; fi
+  if [ ! -f "$dir/$SMT_AIL_MARKER" ] || [ -L "$dir/$SMT_AIL_MARKER" ]; then
     echo "no $SMT_AIL_MARKER marker in $dir; not created by this harness"
     return 1
   fi
   return 0
+}
+
+# Seed <core-dir> with the docker/ tree of <repo> at <ref> (tag, branch or full sha); print the
+# commit. Atomic: it is fetched into a temp dir next to <core-dir> and renamed into place only when
+# complete, so an interrupted seed never leaves a half-made core. An existing core must be complete
+# and at the same commit; otherwise refuse with a pointer to `down --purge`.
+# Usage: seed_core <core-dir> <repo-url> <ref>
+seed_core() {
+  local core=${1%/} repo=$2 ref=$3 parent want have tmp
+  parent=$(dirname -- "$core")
+  export GIT_TERMINAL_PROMPT=0
+  want=$(git ls-remote -- "$repo" "refs/tags/$ref^{}" "refs/tags/$ref" "refs/heads/$ref" 2>/dev/null \
+    | awk -v r="$ref" '$2=="refs/tags/"r"^{}" {p=$1} $2=="refs/tags/"r {t=$1} $2=="refs/heads/"r {h=$1}
+        END {print (p!="" ? p : (t!="" ? t : h))}') || want=""
+  if [ -z "$want" ]; then
+    if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then
+      want=$ref
+    else
+      echo "SUPABASE_CORE_REF '$ref' not found in $repo (use a tag, a branch or a full 40-char sha)" >&2
+      return 1
+    fi
+  fi
+  if [ -e "$core" ] || [ -L "$core" ]; then
+    have=""
+    if [ -d "$core/.git" ] && [ ! -L "$core" ]; then
+      have=$(git -C "$core" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || have=""
+    fi
+    if [ -z "$have" ] || [ ! -f "$core/docker/docker-compose.yml" ]; then
+      echo "$core is incomplete (an earlier seed was interrupted); run 'down --purge' and 'up' again" >&2
+      return 1
+    fi
+    case "$have" in
+      "$want") echo "[ail-preview] core already at $ref ($have)" >&2; printf '%s\n' "$have"; return 0 ;;
+      *) echo "core is at $have, SUPABASE_CORE_REF $ref is $want; run 'down --purge' first" >&2; return 1 ;;
+    esac
+  fi
+  mkdir -p -- "$parent" || return 1
+  # leftovers of a seed that was killed before its rename
+  find "$parent" -mindepth 1 -maxdepth 1 -type d -name '.core.tmp.*' -exec rm -rf -- {} + 2>/dev/null || true
+  tmp=$(mktemp -d "$parent/.core.tmp.XXXXXX") || return 1
+  echo "[ail-preview] seeding $core from $repo at $ref ($want), docker/ only" >&2
+  if git init -q "$tmp" \
+    && git -C "$tmp" remote add origin "$repo" \
+    && git -C "$tmp" sparse-checkout set docker \
+    && git -C "$tmp" fetch -q --depth 1 --filter=blob:none origin "$want" 2>/dev/null \
+    && git -C "$tmp" -c advice.detachedHead=false checkout -q FETCH_HEAD 2>/dev/null \
+    && [ "$(git -C "$tmp" rev-parse HEAD)" = "$want" ] \
+    && [ -f "$tmp/docker/docker-compose.yml" ] \
+    && [ -f "$tmp/docker/volumes/api/envoy/lds.template.yaml" ] \
+    && mv -T -- "$tmp" "$core"; then
+    git -C "$core" rev-parse HEAD
+    return 0
+  fi
+  rm -rf -- "$tmp"
+  echo "seeding core from $repo at $ref ($want) failed (fetch, or no docker/docker-compose.yml and envoy lds.template.yaml)" >&2
+  return 1
 }
 
 # Image tag for a commit: ail/supabase-multitenant:<12-char sha>.

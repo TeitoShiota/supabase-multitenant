@@ -3,10 +3,16 @@
 # Ports stay on loopback and off the live preview's 3000/3443.
 name: smt-ail
 
+# Every object carries the data dir it belongs to, so `down` can tell its own control plane from
+# one started with a different SMT_AIL_DATA and refuse instead of tearing that one down.
+x-owner: &owner
+  ail.smt-preview.data: ${SMT_AIL_DATA:?missing in the harness state}
+
 services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    labels: *owner
     environment:
       POSTGRES_USER: supabase_multitenant
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing in the harness .env}
@@ -22,6 +28,7 @@ services:
   panel:
     image: ${SMT_AIL_PANEL_IMAGE:?missing in the harness .env}
     restart: unless-stopped
+    labels: *owner
     depends_on:
       db:
         condition: service_healthy
@@ -52,6 +59,7 @@ services:
   proxy:
     image: caddy:2-alpine
     restart: unless-stopped
+    labels: *owner
     depends_on: [panel]
     ports:
       - "127.0.0.1:3543:3543"
@@ -61,6 +69,12 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddydata:/data
 
+networks:
+  default:
+    labels: *owner
+
 volumes:
-  pgdata: {}
-  caddydata: {}
+  pgdata:
+    labels: *owner
+  caddydata:
+    labels: *owner
