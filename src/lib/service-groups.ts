@@ -226,6 +226,18 @@ export interface ApplyGroupsResult {
  * no-ops for compose. That matters because the Studio route calls this on every page load.
  */
 export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<ApplyGroupsResult> {
+  const change = beginChange(options.projectDir, options.groups)
+  try {
+    return await applyServiceGroupsInner(options, change.generation)
+  } finally {
+    change.end()
+  }
+}
+
+async function applyServiceGroupsInner(
+  options: ApplyGroupsOptions,
+  generation: number
+): Promise<ApplyGroupsResult> {
   const { projectDir, groups } = options
   const timeout = options.timeoutMs ?? 120000
 
@@ -253,6 +265,7 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
     // Callers that joined one pull are released together. `up -d` on one project must not overlap,
     // or compose answers the losers with "container name already in use".
     await withProjectLock(projectDir, async () => {
+      assertCurrent(projectDir, generation)
       try {
         await compose(projectDir, ['up', '-d', ...wanted], timeout)
       } catch (error) {
@@ -269,7 +282,10 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
     started = wanted
   }
   if (unwanted.length > 0) {
-    await withProjectLock(projectDir, () => compose(projectDir, ['stop', ...unwanted], timeout))
+    await withProjectLock(projectDir, async () => {
+      assertCurrent(projectDir, generation)
+      return compose(projectDir, ['stop', ...unwanted], timeout)
+    })
     stopped = unwanted
   }
 
@@ -287,6 +303,49 @@ const PULL_CAP_MARGIN_MS = 60 * 1000
  * pull running; the next call for the same project joins it instead of starting a second download.
  */
 const inflightPulls = new Map<string, Promise<void>>()
+
+/**
+ * Per project: the newest requested group set and how many calls are in flight. A call whose set was
+ * replaced by a different, newer one is stale: the download wait can last minutes, so it may reach
+ * `up -d` after the user's later change has finished. Identical requests (a retry, a Studio reload)
+ * share one generation and do not cancel each other. The entry is dropped when the last call ends.
+ */
+const projectGenerations = new Map<string, { generation: number; signature: string; active: number }>()
+
+/** Number of projects with calls in flight (for tests: must be 0 when idle). */
+export function generationStateSize(): number {
+  return projectGenerations.size
+}
+
+function beginChange(projectDir: string, groups: string[]): { generation: number; end: () => void } {
+  const signature = [...new Set(groups)].sort().join(',')
+  const state = projectGenerations.get(projectDir) ?? { generation: 0, signature: '', active: 0 }
+  if (state.active === 0 || state.signature !== signature) {
+    state.generation += 1
+    state.signature = signature
+  }
+  state.active += 1
+  projectGenerations.set(projectDir, state)
+  const generation = state.generation
+  return {
+    generation,
+    end: () => {
+      state.active -= 1
+      if (state.active === 0 && projectGenerations.get(projectDir) === state) {
+        projectGenerations.delete(projectDir)
+      }
+    },
+  }
+}
+
+function assertCurrent(projectDir: string, generation: number): void {
+  if (projectGenerations.get(projectDir)?.generation !== generation) {
+    throw new ServiceGroupError(
+      'this change was replaced by a newer change to the same project and was not applied; ' +
+        "check the project's current services"
+    )
+  }
+}
 
 /** Tail of the `up -d` / `stop` queue per project directory. */
 const projectLocks = new Map<string, Promise<unknown>>()
@@ -317,7 +376,12 @@ function pullImages(projectDir: string, services: string[], waitMs: number): Pro
   const running = inflightPulls.get(key)
   if (running) return running
   // Clamped: a timer above 2^31-1 ms fires at once.
-  const capMs = Math.min(MAX_TIMER_MS, Math.max(PULL_HARD_CAP_MS, waitMs + PULL_CAP_MARGIN_MS))
+  // The cap follows the configured timeout as well as the starter's wait: a short-wait caller (the
+  // Studio gateway) may start a pull that a later caller joins with the full SMT_PULL_TIMEOUT_MS.
+  const capMs = Math.min(
+    MAX_TIMER_MS,
+    Math.max(PULL_HARD_CAP_MS, waitMs + PULL_CAP_MARGIN_MS, pullTimeoutMs() + PULL_CAP_MARGIN_MS)
+  )
   const pull = compose(projectDir, ['pull', '--policy', 'missing', ...services], capMs)
     .then(() => undefined)
     .catch((error: unknown) => {

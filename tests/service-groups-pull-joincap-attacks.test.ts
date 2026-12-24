@@ -104,3 +104,21 @@ describe('attack: a long configured wait joins a pull started by a short-wait ca
     expect(pulls()[0].timeout).toBe(HOUR)
   })
 })
+
+describe('round 3: the cap follows the configured timeout, not the starting caller', () => {
+  it('a caller with a wait longer than the configured timeout still ends before the process cap', async () => {
+    process.env.SMT_PULL_TIMEOUT_MS = String(HOUR / 2)
+    const api = applyServiceGroups({ projectDir: '/p/join-cap-d', groups: ['core', 'dashboard'], pullWaitMs: 5 * HOUR })
+    api.catch(() => undefined)
+    await vi.advanceTimersByTimeAsync(5)
+    expect(pulls()[0].timeout).toBeGreaterThan(5 * HOUR)
+  })
+
+  it('the cap is clamped so a huge configured timeout cannot make an instant timer', async () => {
+    process.env.SMT_PULL_TIMEOUT_MS = String(2 ** 31 - 1)
+    const studio = applyServiceGroups({ projectDir: '/p/join-cap-e', groups: ['core', 'dashboard'], pullWaitMs: STUDIO_PULL_WAIT_MS })
+    studio.catch(() => undefined)
+    await vi.advanceTimersByTimeAsync(5)
+    expect(pulls()[0].timeout).toBe(2 ** 31 - 1)
+  })
+})
