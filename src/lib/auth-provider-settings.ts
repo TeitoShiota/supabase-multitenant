@@ -6,6 +6,7 @@ import {
   type ProviderView,
   ensureAuthMfaEnv,
   mfaComposeBlockers,
+  mfaComposeStructureProblem,
   ensureAuthProviderEnv,
   mfaEnvEntries,
   mfaView,
@@ -159,6 +160,14 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     }
     let ensured = compose
     if (compose !== null) {
+      const problem = mfaComposeStructureProblem(compose)
+      if (problem) {
+        return {
+          ok: false,
+          status: 409,
+          error: `This project's docker-compose.yml ${problem}, so MFA settings saved here would not reach auth. Fix the file, then save again.`,
+        } as const
+      }
       const blockers = mfaComposeBlockers(compose)
       if (blockers.length > 0) {
         return {

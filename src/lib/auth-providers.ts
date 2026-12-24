@@ -140,22 +140,24 @@ export function ensureAuthProviderEnv(composeContent: string): string {
 }
 
 /** The `auth:` service block of a compose file: where it starts, ends and its text. */
-function authServiceBlock(composeContent: string): { start: number; end: number; block: string } | null {
+function authServiceBlock(
+  composeContent: string
+): { start: number; end: number; block: string; serviceIndent: string } | null {
   // Only a key directly under `services:` is a service: `depends_on: { auth: ... }` is not.
-  const services = composeContent.match(/^services:[ \t]*$/m)
+  const services = composeContent.match(/^services:[ \t]*(?:#.*)?$/m)
   if (!services) return null
   const afterServices = (services.index ?? 0) + services[0].length
   const child = composeContent.slice(afterServices).match(/\n([ \t]+)[^\s#]/)
   if (!child) return null
   const serviceIndent = child[1]
 
-  const serviceMatch = new RegExp(`^${serviceIndent}auth:[ \\t]*$`, 'm').exec(composeContent.slice(afterServices))
+  const serviceMatch = new RegExp(`^${serviceIndent}["']?auth["']?:[ \\t]*(?:#.*)?$`, 'm').exec(composeContent.slice(afterServices))
   if (!serviceMatch) return null
   const start = afterServices + serviceMatch.index + serviceMatch[0].length
   const rest = composeContent.slice(start)
   const endMatch = rest.match(new RegExp(`\\n${serviceIndent}\\S|\\n\\S`))
   const end = endMatch?.index !== undefined ? start + endMatch.index : composeContent.length
-  return { start, end, block: composeContent.slice(start, end) }
+  return { start, end, block: composeContent.slice(start, end), serviceIndent }
 }
 
 /** An active (not commented-out) line that sets `key`, in map (`KEY: v`) or list (`- KEY=v`) form. */
@@ -173,16 +175,19 @@ function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string
   if (!found) return composeContent
   const { start: blockStart, block } = found
 
-  const environmentMatch = block.match(/^([ \t]*)environment:[ \t]*$/m)
+  const environmentMatch = block.match(/^([ \t]*)["']?environment["']?:[ \t]*(?:#.*)?$/m)
   if (!environmentMatch) return composeContent // not a GoTrue block we understand; leave it alone
 
   const missing = wanted.filter(([key]) => !hasActiveKey(block, key))
   if (missing.length === 0) return composeContent
 
   const at = blockStart + (environmentMatch.index ?? 0) + environmentMatch[0].length
+  // New lines go in like the existing children of `environment:`. An empty block indents one step
+  // (the file's own service indent) deeper than the key: a guessed 2 spaces breaks 4-space files.
   const firstChild = composeContent.slice(at).match(/\n([ \t]*)([^\s#][^\n]*)/)
-  const isList = firstChild !== null && firstChild[2].startsWith('-') && /^-[ \t]/.test(firstChild[2])
-  const keyIndent = isList ? firstChild[1] : `${environmentMatch[1]}  `
+  const hasChildren = firstChild !== null && firstChild[1].length > environmentMatch[1].length
+  const isList = hasChildren && /^-[ \t]/.test(firstChild[2])
+  const keyIndent = hasChildren ? firstChild[1] : `${environmentMatch[1]}${found.serviceIndent}`
   const inserted = missing
     .map(([key, value]) => (isList ? `\n${keyIndent}- ${key}=${value}` : `\n${keyIndent}${key}: ${value}`))
     .join('')
@@ -335,6 +340,21 @@ export function ensureAuthMfaEnv(composeContent: string): string {
   )
 }
 
+/**
+ * A reason the auth service cannot take the MFA variables at all (so a save would be reported and then
+ * ignored), or null. Without an `environment:` map or list that the panel can extend (`env_file`
+ * only, a flow map, an anchored block) it adds nothing to the container; without an `auth` service
+ * it found nothing to configure.
+ */
+export function mfaComposeStructureProblem(composeContent: string): string | null {
+  const found = authServiceBlock(composeContent)
+  if (!found) return "has no auth service the panel can find (it must be a plain `auth:` key under `services:`)"
+  if (!/^[ \t]*["']?environment["']?:[ \t]*(?:#.*)?$/m.test(found.block)) {
+    return 'has an auth service without a plain `environment:` block (env_file, a flow map or an anchor are not supported)'
+  }
+  return null
+}
+
 /** Managed MFA keys whose line in the auth service the panel cannot safely re-point; saving would be ignored. */
 export function mfaComposeBlockers(composeContent: string): string[] {
   const found = authServiceBlock(composeContent)
@@ -349,6 +369,21 @@ function unquote(value: string): string | null {
   return /^["']/.test(value) ? null : value
 }
 
+/**
+ * Whether a value's outermost expression is the panel's variable: `${KEY}` or `${KEY:-fallback}`.
+ * `${KEY_OVERRIDE:-5}` and `${OTHER:-${KEY:-true}}` only mention it, and something else wins there.
+ */
+function readsPanelVariable(value: string, key: string): boolean {
+  return new RegExp('^\\$\\{' + key + '(?::-.*)?\\}$').test(value)
+}
+
+function lineReadsPanelVariable(line: string, key: string): boolean {
+  const m = MFA_LINE.exec(line)
+  if (!m) return false
+  const value = unquote(m[5].replace(/^(["'])(.*)\1(?:[ \t]+#.*)?$/, '$1$2$1'))
+  return value !== null && readsPanelVariable(value, key)
+}
+
 function repointMfa(block: string): { block: string; blocked: string[] } {
   const managed = new Set<string>(Object.values(mfaKeys))
   const blocked: string[] = []
@@ -356,7 +391,7 @@ function repointMfa(block: string): { block: string; blocked: string[] } {
     const m = MFA_LINE.exec(line)
     if (!m || line.trimStart().startsWith('#') || !managed.has(m[4])) return line
     const [, indent, dash = '', , key, rawValue] = m
-    if (rawValue.includes('${' + key)) return line // already reads the panel's variable
+    if (lineReadsPanelVariable(line, key)) return line // already reads the panel's variable
     const old = unquote(rawValue.replace(/^(["'])(.*)\1(?:[ \t]+#.*)?$/, '$1$2$1'))
     // A comment, a YAML tag/anchor/block scalar or flow value can't be wrapped without changing meaning.
     if (old === null || /\s#|^[|>&*!\[{]/.test(old) || /^[|>&*!\[{]/.test(rawValue) || /[\s"'`]/.test(old)) {
@@ -375,7 +410,7 @@ function repointMfa(block: string): { block: string; blocked: string[] } {
   for (const key of managed) {
     if (blocked.includes(key)) continue
     const active = lines.filter((l) => !l.trimStart().startsWith('#') && hasActiveKey(l, key))
-    if (active.length > 0 && !active.some((l) => l.includes('${' + key))) blocked.push(key)
+    if (active.length > 0 && !active.some((l) => lineReadsPanelVariable(l, key))) blocked.push(key)
   }
   return { block: lines.join('\n'), blocked }
 }
