@@ -71,11 +71,15 @@ docker run --rm -p 3000:3000 \
   -e DATABASE_URL="$DATABASE_URL" \
   -e NEXTAUTH_SECRET="$NEXTAUTH_SECRET" \
   -e NEXTAUTH_URL="$NEXTAUTH_URL" \
+  -e DATA_PATH=/etc/supabase-multitenant \
+  -v /etc/supabase-multitenant:/etc/supabase-multitenant \
   -v /var/run/docker.sock:/var/run/docker.sock \
   webboxes/supabase-multitenant:latest
 ```
 
 > The panel mounts the Docker socket so it can create each project's isolated Supabase stack from its UI. For production, use the [one-line install](#quick-start) to also get Traefik + automatic HTTPS.
+>
+> **The data directory must be mounted at the same path inside and outside the container** (`-v /etc/supabase-multitenant:/etc/supabase-multitenant` with `DATA_PATH=/etc/supabase-multitenant`, never `-v /srv/data:/data`). The panel writes each project's files under `DATA_PATH`, but runs `docker compose` on the host through the Docker socket, so the host resolves the same paths. With a different path Docker silently creates empty root-owned directories instead of the config files, and projects fail with errors such as `98-webhooks.sql: Is a directory` or `password authentication failed for user "supabase_auth_admin"`. The panel checks this at startup and before every compose run (it inspects its own container through the socket) and refuses to run on a mismatch, naming both paths. Set `DATA_PATH_GUARD_DISABLED=1` only if the daemon maps paths for you.
 
 ---
 
@@ -355,7 +359,8 @@ supabase-multitenant/
 | `NEXTAUTH_SECRET` | Session encryption secret | Auto-generated |
 | `NEXTAUTH_URL` | Panel base URL | `http://localhost:3000` |
 | `TRAEFIK_ACME_EMAIL` | Let's Encrypt notification email | `admin@example.com` |
-| `DATA_PATH` | Data storage directory | `/etc/supabase-multitenant` |
+| `DATA_PATH` | Data storage directory. Absolute, and bind-mounted at the **same path** into the panel container (see above) | `/etc/supabase-multitenant` |
+| `DATA_PATH_GUARD_DISABLED` | `1` skips the same-path check | unset |
 | `SUPABASE_MULTITENANT_MODE` | `production` (Docker) or `development` | `development` |
 | `APP_NAME` | Application display name | `Supabase Multitenant` |
 
