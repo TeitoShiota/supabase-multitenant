@@ -85,7 +85,7 @@ export interface DeployedShared {
 /** The folder next to the function folders that `import ... from '../_shared/x.ts'` resolves into. */
 export const SHARED_DIR = '_shared'
 
-/** Hard ceiling for the configurable upload limit; matches `middlewareClientMaxBodySize` in next.config.js. */
+/** Hard ceiling for the configurable upload limit; keeps the in-memory body (and the gunzip cap) bounded. */
 export const MAX_UPLOAD_CEILING = 64 * 1024 * 1024
 const DEFAULT_UPLOAD_BYTES = 20 * 1024 * 1024
 const MIN_UPLOAD_BYTES = 1024
@@ -378,6 +378,28 @@ export async function deployFunctionArchive(slug: string, name: string, archive:
   )
 }
 
+/**
+ * The edge runtime serves any folder under `functions/` that has one of these at its root, and
+ * `_shared` is such a folder: a root `index.ts` there would answer at `/functions/v1/_shared`,
+ * public, with the project's service-role env, and the panel never lists it. Deeper files are fine.
+ */
+const SHARED_ENTRYPOINT = /^index\.(?:ts|js|mjs|tsx|jsx)$/i
+
+function assertNoSharedEntrypoint(paths: string[], status: number): void {
+  const bad = paths.find((p) => SHARED_ENTRYPOINT.test(p))
+  if (bad) {
+    throw new EdgeFunctionError(
+      `_shared/${bad} is a function entrypoint: the runtime would serve it as a public function at /functions/v1/_shared. Put it in a subfolder or deploy it as a function`,
+      status
+    )
+  }
+}
+
+/** Same rule as the archive reader's `claim`: case- and Unicode-form-insensitive. */
+function collisionKey(rel: string): string {
+  return rel.normalize('NFC').toLowerCase()
+}
+
 type ExistingKind = 'dir' | 'file' | 'link-dir' | 'link-other'
 
 /** Everything in the existing `_shared`, classified without following links. */
@@ -421,6 +443,7 @@ export async function deploySharedArchive(
   const limits = uploadLimits()
   const files = await readArchive(archive, limits)
   if (files.length === 0) throw new EdgeFunctionError('The archive has no files; refusing to touch _shared')
+  assertNoSharedEntrypoint(files.map((f) => f.path), 400)
   const mode = options.replace ? 'replace' : 'merge'
   const target = path.join(functionsDir(slug), SHARED_DIR)
 
@@ -442,6 +465,34 @@ export async function deploySharedArchive(
 
       if (mode === 'merge' && tree?.isDirectory()) {
         const kinds = await classifyTree(target)
+        // The archive reader refuses two names that differ only by case or Unicode form inside one
+        // archive; the same rule must hold across the stored tree and the upload (every path
+        // segment, so `lib/A.ts` next to `LIB/a.ts` counts), or the folder breaks on a
+        // case-insensitive checkout and the next upload of it is refused.
+        const stored = new Map<string, string>()
+        for (const rel of kinds.keys()) stored.set(collisionKey(rel), rel)
+        for (const file of files) {
+          const parts = file.path.split('/')
+          for (let i = 1; i <= parts.length; i++) {
+            const prefix = parts.slice(0, i).join('/')
+            const twin = stored.get(collisionKey(prefix))
+            if (twin !== undefined && twin !== prefix) {
+              throw new EdgeFunctionError(
+                `_shared/${prefix} differs only by case or Unicode form from the stored _shared/${twin}`,
+                409
+              )
+            }
+          }
+        }
+        // A root entrypoint stored by an older upload would keep serving; make the caller replace.
+        for (const rel of kinds.keys()) {
+          if (SHARED_ENTRYPOINT.test(rel)) {
+            throw new EdgeFunctionError(
+              `_shared/${rel} is a function entrypoint (the runtime would serve /functions/v1/_shared); upload with replace to clear it`,
+              409
+            )
+          }
+        }
         for (const file of files) {
           const parts = file.path.split('/')
           for (let i = 1; i < parts.length; i++) {
