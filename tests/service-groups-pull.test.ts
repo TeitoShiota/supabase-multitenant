@@ -153,15 +153,17 @@ describe('applyServiceGroups: the pull times out', () => {
     }
   })
 
-  it('says the download is still going, names the services, and shows no pull log', async () => {
+  it('says the download was stopped (not that it continues), names the services, and shows no pull log', async () => {
     const err = await applyServiceGroups({ projectDir: '/p/demo', groups: ['core', 'storage'] }).catch(
       (e) => e
     )
 
     expect(err).toBeInstanceOf(ServiceGroupError)
+    // Compose itself was killed by its cap here, so nothing continues; the caller's own wait running
+    // out (which does say "continues") is covered in service-groups-pull-background.test.ts.
     expect(err.message).toBe(
-      'timed out while downloading images for db, auth, rest, storage, imgproxy; ' +
-        'try again, the download continues in the background'
+      'stopped downloading images for db, auth, rest, storage, imgproxy after 60 min without finishing; ' +
+        'try again, the download restarts and keeps the layers it already has'
     )
     expect(err.message).not.toMatch(/Downloading|Pulling|Command failed|Extracting|level=warning/)
     expect(JSON.stringify(err.detail)).not.toMatch(/Downloading|Pulling|Extracting|level=warning/)

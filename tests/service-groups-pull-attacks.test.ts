@@ -62,8 +62,10 @@ describe('attack: compose exits 255 when the timeout fires (busybox sh in the pa
     }
     const err = await applyServiceGroups({ projectDir: '/p/demo', groups: ['core'] }).catch((e) => e)
     expect(err.timedOut).toBe(true)
+    // The pull process itself was killed (its cap), so nothing continues in the background.
     expect(err.message).toBe(
-      'timed out while downloading images for db, auth, rest; try again, the download continues in the background'
+      'stopped downloading images for db, auth, rest after 60 min without finishing; ' +
+        'try again, the download restarts and keeps the layers it already has'
     )
   })
 

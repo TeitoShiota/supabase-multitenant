@@ -123,7 +123,9 @@ export async function stopServices(
 ): Promise<string[]> {
   const present = await composeServicesPresent(projectDir, timeoutMs)
   const target = services.filter((s) => present.has(s))
-  if (target.length > 0) await compose(projectDir, ['stop', ...target], timeoutMs)
+  if (target.length > 0) {
+    await withProjectLock(projectDir, () => compose(projectDir, ['stop', ...target], timeoutMs))
+  }
   return target
 }
 
@@ -142,7 +144,11 @@ export async function recreateServices(
 ): Promise<string[]> {
   const present = await composeServicesPresent(projectDir, timeoutMs)
   const target = services.filter((s) => present.has(s))
-  if (target.length > 0) await compose(projectDir, ['up', '-d', '--no-deps', ...target], timeoutMs)
+  if (target.length > 0) {
+    await withProjectLock(projectDir, () =>
+      compose(projectDir, ['up', '-d', '--no-deps', ...target], timeoutMs)
+    )
+  }
   return target
 }
 
@@ -240,30 +246,30 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
     // saw a truncated pull log. `--policy missing` keeps this a no-op when the images are present,
     // which is the case on every Studio page load. The wait gives up, the download does not: see
     // `pullImages`.
-    try {
-      await waitForPull(pullImages(projectDir, wanted), options.pullWaitMs ?? pullTimeoutMs(), wanted)
-    } catch (error) {
-      if (error instanceof ServiceGroupError && error.timedOut) {
-        throw downloadTimeoutError(wanted, error.detail)
+    // Only the caller's own wait running out says "the download continues": a pull whose process
+    // was killed by its cap throws its own, different error from `pullImages`.
+    const waitMs = options.pullWaitMs ?? pullTimeoutMs()
+    await waitForPull(pullImages(projectDir, wanted, waitMs), waitMs, wanted)
+    // Callers that joined one pull are released together. `up -d` on one project must not overlap,
+    // or compose answers the losers with "container name already in use".
+    await withProjectLock(projectDir, async () => {
+      try {
+        await compose(projectDir, ['up', '-d', ...wanted], timeout)
+      } catch (error) {
+        if (error instanceof ServiceGroupError && error.timedOut) {
+          throw new ServiceGroupError(
+            `timed out while starting ${wanted.join(', ')} after ${Math.round(timeout / 1000)}s; try again`,
+            error.detail,
+            true
+          )
+        }
+        throw error
       }
-      throw error
-    }
-    try {
-      await compose(projectDir, ['up', '-d', ...wanted], timeout)
-    } catch (error) {
-      if (error instanceof ServiceGroupError && error.timedOut) {
-        throw new ServiceGroupError(
-          `timed out while starting ${wanted.join(', ')} after ${Math.round(timeout / 1000)}s; try again`,
-          error.detail,
-          true
-        )
-      }
-      throw error
-    }
+    })
     started = wanted
   }
   if (unwanted.length > 0) {
-    await compose(projectDir, ['stop', ...unwanted], timeout)
+    await withProjectLock(projectDir, () => compose(projectDir, ['stop', ...unwanted], timeout))
     stopped = unwanted
   }
 
@@ -273,24 +279,58 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
 /** Upper bound for one `docker compose pull` process, so a wedged registry connection is not joined forever. */
 const PULL_HARD_CAP_MS = 60 * 60 * 1000
 
+/** The pull process outlives the wait that started it by at least this much, so the wait ends first. */
+const PULL_CAP_MARGIN_MS = 60 * 1000
+
 /**
  * Pulls running right now, keyed by project and service set. A caller that stops waiting leaves its
  * pull running; the next call for the same project joins it instead of starting a second download.
  */
 const inflightPulls = new Map<string, Promise<void>>()
 
+/** Tail of the `up -d` / `stop` queue per project directory. */
+const projectLocks = new Map<string, Promise<unknown>>()
+
+/** Run `fn` after every earlier call for the same project has finished (success or not). */
+async function withProjectLock<T>(projectDir: string, fn: () => Promise<T>): Promise<T> {
+  const previous = projectLocks.get(projectDir) ?? Promise.resolve()
+  const run = previous.then(fn, fn)
+  const tail = run.catch(() => undefined)
+  projectLocks.set(projectDir, tail)
+  try {
+    return await run
+  } finally {
+    if (projectLocks.get(projectDir) === tail) projectLocks.delete(projectDir)
+  }
+}
+
 /**
  * Start `docker compose pull`, or join the one already running for these services.
  *
  * The pull is not bound to the caller's wait: killing compose on a timeout cancels the download, so
  * "the download continues in the background" would be untrue and every retry would start from zero.
+ * The process has its own cap, never shorter than the wait that started it. When that cap kills it,
+ * nothing continues, and the error says so.
  */
-function pullImages(projectDir: string, services: string[]): Promise<void> {
+function pullImages(projectDir: string, services: string[], waitMs: number): Promise<void> {
   const key = `${projectDir}\0${[...services].sort().join(',')}`
   const running = inflightPulls.get(key)
   if (running) return running
-  const pull = compose(projectDir, ['pull', '--policy', 'missing', ...services], PULL_HARD_CAP_MS)
+  // Clamped: a timer above 2^31-1 ms fires at once.
+  const capMs = Math.min(MAX_TIMER_MS, Math.max(PULL_HARD_CAP_MS, waitMs + PULL_CAP_MARGIN_MS))
+  const pull = compose(projectDir, ['pull', '--policy', 'missing', ...services], capMs)
     .then(() => undefined)
+    .catch((error: unknown) => {
+      if (error instanceof ServiceGroupError && error.timedOut) {
+        throw new ServiceGroupError(
+          `stopped downloading images for ${services.join(', ')} after ${Math.round(capMs / 60000)} min ` +
+            'without finishing; try again, the download restarts and keeps the layers it already has',
+          error.detail,
+          true
+        )
+      }
+      throw error
+    })
     .finally(() => {
       inflightPulls.delete(key)
     })
