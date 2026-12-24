@@ -48,6 +48,11 @@ function post(body: Uint8Array | string | null, query = '', headers: Record<stri
   )
 }
 
+/** The error text of a response. A bare status is not enough: base answers 400 "Invalid JSON" to every gzip body. */
+async function reason(res: Response): Promise<string> {
+  return String(((await res.json()) as { error?: unknown }).error)
+}
+
 const CORS = 'export const cors = {}\n'
 const HELLO = "import { cors } from '../_shared/cors.ts'\nDeno.serve(() => new Response('x', { headers: cors }))\n"
 
@@ -127,22 +132,23 @@ describe('POST /functions with a tar.gz', () => {
 
   it('refuses malformed, repeated, conflicting and unknown query parameters', async () => {
     const tgz = buildTgz([{ path: 'index.ts', data: 'x' }])
-    for (const query of [
-      '',
-      '?name=a&name=b',
-      '?name=a&shared=1',
-      '?shared=1&shared=1',
-      '?shared=yes',
-      '?name=a&replace=1',
-      '?name=a&x=1',
-      '?shared=1&replace=maybe',
-      '?name=',
-      '?name=_shared',
-      '?name=..%2F_shared',
-      '?name=Hello',
-    ]) {
+    for (const [query, why] of [
+      ['', /Send \?name=<function> for a function folder or \?shared=1/],
+      ['?name=a&name=b', /"name" was given more than once/],
+      ['?name=a&shared=1', /either \?name=<function> or \?shared=1, not both/],
+      ['?shared=1&shared=1', /"shared" was given more than once/],
+      ['?shared=yes', /"shared" must be 1 or 0/],
+      ['?name=a&replace=1', /`replace` only applies to \?shared=1/],
+      ['?name=a&x=1', /Unknown query parameter "x"/],
+      ['?shared=1&replace=maybe', /"replace" must be 1 or 0/],
+      ['?name=', /Function names use lowercase letters/],
+      ['?name=_shared', /Function names use lowercase letters/],
+      ['?name=..%2F_shared', /Function names use lowercase letters/],
+      ['?name=Hello', /Function names use lowercase letters/],
+    ] as Array<[string, RegExp]>) {
       const res = await post(tgz, query)
       expect(res.status, query).toBe(400)
+      expect(await reason(res), query).toMatch(why)
     }
     expect(readdirSync(dataDir)).toEqual([])
   })
@@ -153,23 +159,36 @@ describe('POST /functions with a tar.gz', () => {
     // An honest (small) archive of incompressible data, over the *uncompressed* limit:
     const noisy = Buffer.alloc(3000)
     for (let i = 0; i < noisy.length; i++) noisy[i] = (i * 7919 + (i >> 3)) & 0xff
-    expect((await post(buildTgz([{ path: 'index.ts', data: noisy }]), '?name=a')).status).toBe(413)
-    expect((await post(big, '?name=a')).status).toBe(413)
+    const tooBig = await post(buildTgz([{ path: 'index.ts', data: noisy }]), '?name=a')
+    expect(tooBig.status).toBe(413)
+    expect(await reason(tooBig)).toMatch(/larger than|over the .*limit|exceed/i)
+    const bigRes = await post(big, '?name=a')
+    expect(bigRes.status).toBe(413)
+    expect(await reason(bigRes)).toMatch(/larger than|over the .*limit|exceed/i)
     // Body far above the cap with a lying small Content-Length: the stream count catches it.
     const huge = gzipSync(Buffer.alloc(300 * 1024 * 1024))
     expect(huge.length).toBeLessThan(1024 * 1024)
-    expect((await post(huge, '?name=a', { 'content-length': String(huge.length) })).status).toBe(413)
+    const bomb = await post(huge, '?name=a', { 'content-length': String(huge.length) })
+    expect(bomb.status).toBe(413)
+    expect(await reason(bomb)).toMatch(/larger than|over the .*limit|exceed/i)
     // A declared length over the cap is refused before the body is read.
     const res = await post(new Uint8Array(10), '?name=a', { 'content-length': String(500 * 1024 * 1024) })
     expect(res.status).toBe(413)
+    expect(await reason(res)).toMatch(/Upload is larger than \d+ KiB/)
     expect(readdirSync(dataDir)).toEqual([])
   })
 
   it('refuses an empty body, a non-gzip body and a truncated archive', async () => {
-    expect((await post(new Uint8Array(0), '?name=a')).status).toBe(400)
-    expect((await post(Buffer.from('plain text'), '?name=a')).status).toBe(400)
+    const empty = await post(new Uint8Array(0), '?name=a')
+    expect(empty.status).toBe(400)
+    expect(await reason(empty)).toMatch(/no body|upload is empty/i)
+    const plain = await post(Buffer.from('plain text'), '?name=a')
+    expect(plain.status).toBe(400)
+    expect(await reason(plain)).toMatch(/not a valid \.tar\.gz/)
     const tgz = buildTgz([{ path: 'index.ts', data: 'x'.repeat(4000) }])
-    expect((await post(tgz.subarray(0, tgz.length - 15), '?name=a')).status).toBe(400)
+    const cut = await post(tgz.subarray(0, tgz.length - 15), '?name=a')
+    expect(cut.status).toBe(400)
+    expect(await reason(cut)).toMatch(/not a valid \.tar\.gz/)
     expect(readdirSync(dataDir)).toEqual([])
   })
 
@@ -177,6 +196,7 @@ describe('POST /functions with a tar.gz', () => {
     const tgz = buildTgz([{ path: 'index.ts', data: 'x' }])
     const res = await post(tgz, '?name=a', { 'content-length': String(tgz.length + 100) })
     expect(res.status).toBe(400)
+    expect(await reason(res)).toMatch(/cut off: \d+ of \d+ bytes arrived/)
     expect(readdirSync(dataDir)).toEqual([])
   })
 
@@ -185,7 +205,9 @@ describe('POST /functions with a tar.gz', () => {
     await post(buildTgz([{ path: 'index.ts', data: 'v1' }]), '?name=hello')
     const res = await post(buildTgz([{ path: 'index.ts', data: 'v2' }]), '?name=hello')
     expect(res.status).toBe(500)
-    expect(JSON.stringify(await res.json())).not.toContain(dataDir)
+    const body = JSON.stringify(await res.json())
+    expect(body).not.toContain(dataDir)
+    expect(body).not.toMatch(/boom|secret\/path/)
   })
 })
 
