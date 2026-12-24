@@ -202,7 +202,17 @@ describe("a save that goes through", () => {
       slug: "acme",
       envVars: [{ key: "GOTRUE_MFA_MAX_ENROLLED_FACTORS", value: "9" }],
     }));
-    await setup({ "docker-compose.yml": MAIN }, "GOTRUE_MFA_MAX_ENROLLED_FACTORS=4\n");
+    await setup(
+      { "docker-compose.yml": compose("      GOTRUE_MFA_MAX_ENROLLED_FACTORS: ${GOTRUE_MFA_MAX_ENROLLED_FACTORS:-10}\n") },
+      "GOTRUE_MFA_MAX_ENROLLED_FACTORS=4\n",
+    );
     expect((await readMfa("p1"))?.maxEnrolledFactors).toBe(4);
+  });
+
+  it.skipIf(process.env.SMT_VERIFY_COMPOSE_CONFIG === "0")("a .env value no compose line reads does not show as running (auth runs the default)", async () => {
+    await setup({ "docker-compose.yml": MAIN }, "GOTRUE_MFA_MAX_ENROLLED_FACTORS=4\nMFA_PHONE_ENROLL_ENABLED=true\n");
+    const v = await readMfa("p1");
+    expect(v?.maxEnrolledFactors).toBe(10);
+    expect(v?.phoneEnabled).toBe(false);
   });
 });

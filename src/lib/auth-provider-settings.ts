@@ -180,23 +180,20 @@ export async function readMfa(projectId: string): Promise<MfaView | null> {
   // Compose is the source of truth for what auth runs; the panel's own reading is the fallback.
   const fallback = mfaViewFromCompose(compose, await projectVars(dockerDir)).view
   const effective = await effectiveServiceEnv(dockerDir, 'auth')
-  return effective ? viewFromRendered(effective, fallback) : fallback
+  return effective ? viewFromRendered(effective) : fallback
 }
 
 /**
- * What auth runs, with compose as the source of truth for every variable it renders. A managed key
- * compose does not render has no line yet: the save adds one reading the project variables, so the
- * panel's own reading (`fallback`) stands for it.
+ * What auth runs, taken only from what compose renders for it. A managed key with no rendered value
+ * is not set for auth, so it runs GoTrue's default: a dormant `.env` value that no line reads does
+ * not count (it used to, which showed phone MFA on while auth ran it off).
  */
-function viewFromRendered(rendered: Record<string, string>, fallback: MfaView): MfaView {
-  const has = (k: string) => rendered[k] !== undefined && rendered[k] !== ''
-  const got = mfaView(Object.fromEntries(Object.values(mfaKeys).flatMap((k) => (rendered[k] === undefined ? [] : [[k, rendered[k]]]))))
-  return {
-    totpEnrollEnabled: has(mfaKeys.totpEnroll) ? got.totpEnrollEnabled : fallback.totpEnrollEnabled,
-    totpVerifyEnabled: has(mfaKeys.totpVerify) ? got.totpVerifyEnabled : fallback.totpVerifyEnabled,
-    maxEnrolledFactors: has(mfaKeys.maxFactors) ? got.maxEnrolledFactors : fallback.maxEnrolledFactors,
-    phoneEnabled: has(mfaKeys.phoneEnroll) || has(mfaKeys.phoneVerify) ? got.phoneEnabled : fallback.phoneEnabled,
-  }
+function viewFromRendered(rendered: Record<string, string>): MfaView {
+  return mfaView(
+    Object.fromEntries(
+      Object.values(mfaKeys).flatMap((k) => (rendered[k] === undefined || rendered[k] === '' ? [] : [[k, rendered[k]]]))
+    )
+  )
 }
 
 /** The settings of `want` that `got` (what compose renders for auth) does not match. */
@@ -255,7 +252,7 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     const current = mfaViewFromCompose(compose, vars)
     // Compose itself, when it can be asked, decides what auth runs now (every file, `.env` quirk, tag).
     const running = await effectiveServiceEnv(dockerDir, 'auth')
-    const currentView = running ? viewFromRendered(running, current.view) : current.view
+    const currentView = running ? viewFromRendered(running) : current.view
     const checked = validateMfaInput(body, currentView)
     if (!checked.ok) return { ok: false, error: checked.error, status: 400 } as const
 
@@ -339,22 +336,33 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     // was asked for. Any file, `.env` quirk or tag the panel's own reading missed shows up here, and
     // the save is undone before auth is touched.
     const rendered = await effectiveServiceEnv(dockerDir, 'auth')
-    {
+    // Every managed setting, not only the ones sent: what was not sent must run as it ran before the
+    // write (a dormant `.env` value that the new line reads must not change it), what was sent as asked.
+    const want: MfaView = { ...currentView, ...Object.fromEntries(sent.map((k) => [k, checked.value[k]])) }
+    let got: MfaView
+    if (rendered) {
+      got = viewFromRendered(rendered)
+    } else if (running) {
+      // Compose answered before the write and not after it: the file no longer renders. Undo.
+      await restore()
+      return {
+        ok: false,
+        status: 409,
+        error: "Compose cannot render this project's auth service after the change, so nothing was changed. Check the project's compose files.",
+      } as const
+    } else {
       // Compose cannot be asked (docker missing, timeout): fail closed on the panel's own reading of the
       // files it just wrote, so a save is never reported on the strength of nothing.
-      const got = rendered
-        ? viewFromRendered(rendered, checked.value as MfaView)
-        : mfaViewFromCompose(ensured, await projectVars(dockerDir)).view
-      const want = Object.fromEntries(sent.map((k) => [k, checked.value[k]]))
-      const bad = mfaMismatch(got, want)
-      if (bad.length > 0 || got.totpEnrollEnabled !== checked.value.totpEnrollEnabled && got.totpEnrollEnabled && !got.totpVerifyEnabled) {
-        await restore()
-        return {
-          ok: false,
-          status: 409,
-          error: `Compose would run auth with a different ${bad.join(', ') || 'TOTP verification'} than saved, so nothing was changed. Check this project's compose files and .env for another definition.`,
-        } as const
-      }
+      got = mfaViewFromCompose(ensured, await projectVars(dockerDir)).view
+    }
+    const bad = mfaMismatch(got, want)
+    if (bad.length > 0 || (got.totpEnrollEnabled && !got.totpVerifyEnabled)) {
+      await restore()
+      return {
+        ok: false,
+        status: 409,
+        error: `Compose would run auth with a different ${bad.join(', ') || 'TOTP verification'} than intended, so nothing was changed. Check this project's compose files and .env for a leftover GOTRUE_MFA_* or MFA_* value.`,
+      } as const
     }
 
     // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
@@ -367,8 +375,6 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     }
 
     const recreated = await recreateServices(dockerDir, ['auth'])
-    // Report what auth will run: the saved compose and variables, read back the way compose reads them.
-    const after = mfaViewFromCompose(ensured, { ...vars, ...entries }).view
-    return { ok: true, mfa: after, recreated } as const
+    return { ok: true, mfa: got, recreated } as const
   })
 }
