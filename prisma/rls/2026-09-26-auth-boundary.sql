@@ -75,7 +75,7 @@ create policy users_visible_to_org_peers on users
 -- needs them, and a route that could read them could forge a session. Revoking is the point of this
 -- file: the tenant role must fail closed here regardless of any policy.
 -- ---------------------------------------------------------------------------
-revoke all on accounts, sessions, verification_tokens, password_reset_tokens from smbt_app;
+revoke all on accounts, sessions, verification_tokens, password_reset_tokens, login_throttles from smbt_app;
 
 -- ---------------------------------------------------------------------------
 -- The sign-in role.
@@ -90,13 +90,15 @@ end $$;
 grant usage on schema public to smbt_auth;
 
 -- Exactly what sign-in touches: locate the account, read/rotate credentials, open and close a
--- session, consume a verification or reset token, read panel settings.
+-- session, consume a verification or reset token, read panel settings, count failed sign-ins
+-- (`login_throttles`: a request-path bug must not be able to read or reset anyone's lock).
 grant select, insert, update, delete on
   users,
   accounts,
   sessions,
   verification_tokens,
   password_reset_tokens,
+  login_throttles,
   panel_settings
 to smbt_auth;
 
