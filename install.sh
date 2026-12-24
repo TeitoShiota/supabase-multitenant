@@ -10,6 +10,24 @@ SUPABASE_MULTITENANT_DATA_DIR="/etc/supabase-multitenant"
 SUPABASE_CORE_REF="${SUPABASE_CORE_REF:-cb36bb53949a489adfae64cf62b7a1675555d5a3}"
 SUPABASE_CORE_REPO_URL="${SUPABASE_CORE_REPO_URL:-https://github.com/supabase/supabase}"
 
+# Both values end up as git arguments/config and as lines in the generated .env: refuse anything
+# git could read as an option, any space or control character (a newline would add .env lines)
+# and `$` (docker compose would interpolate it). Same ref rule as resolveCoreRef() in the panel.
+case "${SUPABASE_CORE_REF}" in
+  "" | [!A-Za-z0-9]* | *..* | *[!A-Za-z0-9._/-]*)
+    echo "❌ Error: invalid SUPABASE_CORE_REF (use a tag, a branch or a full 40-character SHA)" >&2
+    exit 1 ;;
+esac
+case "${SUPABASE_CORE_REPO_URL}" in
+  *[[:space:][:cntrl:]\$]* | *::*)
+    echo "❌ Error: invalid SUPABASE_CORE_REPO_URL" >&2
+    exit 1 ;;
+  https://?* | http://?* | ssh://?* | git://?* | file://?* | [A-Za-z0-9_]*@[A-Za-z0-9_]*:?*) ;;
+  *)
+    echo "❌ Error: SUPABASE_CORE_REPO_URL must be an https://, http://, ssh://, git:// or file:// URL, or user@host:path" >&2
+    exit 1 ;;
+esac
+
 cat <<'SUPABASE_MT_BANNER'
 ╔══════════════════════════════════════════════════════════╗
 ║                                                          ║
@@ -131,16 +149,43 @@ mkdir -p "${SUPABASE_MULTITENANT_DATA_DIR}/traefik/acme"
 mkdir -p "${SUPABASE_MULTITENANT_DATA_DIR}/postgres"
 echo "✓ Data directories created at ${SUPABASE_MULTITENANT_DATA_DIR}"
 
-# Seed the Supabase core template at the pinned ref (keep in sync with DEFAULT_CORE_REF in
-# src/lib/core-seed.ts; tests/core-seed-install.test.ts checks it). The panel seeds it
-# itself when docker/ is missing, so a failure here is not fatal.
-if [ ! -d "${SUPABASE_MULTITENANT_DATA_DIR}/core/docker" ]; then
+# Seed the Supabase core template at the pinned ref, the same way the panel does
+# (src/lib/core-seed.ts; tests/core-seed-install.test.ts runs this block): depth 1, only the
+# docker/ blobs, in a staging dir, with docker/ moved into place last so an interrupted seed
+# never leaves a half template behind. The panel seeds it itself when it is missing, so a
+# failure here is not fatal.
+seed_core() (
+  core="${SUPABASE_MULTITENANT_DATA_DIR}/core"
+  command -v git > /dev/null 2>&1 || exit 1
+  staging=$(mktemp -d "${core}/.seed-XXXXXX") || exit 1
+  trap 'rm -rf "$staging"' EXIT
+  export GIT_TERMINAL_PROMPT=0
+  # The URL is config passed through the environment: never a positional argument git could read
+  # as an option, and never in argv where `ps` would show a token in it. (Subshell: no leak.)
+  export GIT_CONFIG_COUNT=6 \
+    GIT_CONFIG_KEY_0=remote.origin.url GIT_CONFIG_VALUE_0="${SUPABASE_CORE_REPO_URL}" \
+    GIT_CONFIG_KEY_1=remote.origin.promisor GIT_CONFIG_VALUE_1=true \
+    GIT_CONFIG_KEY_2=remote.origin.partialclonefilter GIT_CONFIG_VALUE_2=blob:none \
+    GIT_CONFIG_KEY_3=core.sparseCheckout GIT_CONFIG_VALUE_3=true \
+    GIT_CONFIG_KEY_4=protocol.ext.allow GIT_CONFIG_VALUE_4=never \
+    GIT_CONFIG_KEY_5=advice.detachedHead GIT_CONFIG_VALUE_5=false
+  g() { git -C "$staging" "$@"; }
+  g init --quiet \
+    && printf '/docker/\n' > "$staging/.git/info/sparse-checkout" \
+    && g fetch --quiet --depth 1 --filter=blob:none --no-tags origin "${SUPABASE_CORE_REF}" \
+    && g checkout --quiet --force --detach FETCH_HEAD \
+    && [ -f "$staging/docker/docker-compose.yml" ] || exit 1
+  commit=$(g rev-parse HEAD) || exit 1
+  rmdir "${core}/docker" 2> /dev/null || true
+  [ ! -e "${core}/docker" ] || exit 1 # a non-empty docker/ without a compose file: leave it alone
+  mv "$staging/docker" "${core}/docker" || exit 1
+  printf '%s %s\n' "${SUPABASE_CORE_REF}" "$commit" > "${core}/.seeded-ref"
+)
+
+if [ ! -f "${SUPABASE_MULTITENANT_DATA_DIR}/core/docker/docker-compose.yml" ]; then
   echo ""
   echo "📦 Seeding Supabase core template (${SUPABASE_CORE_REF})..."
-  if command -v git > /dev/null 2>&1 \
-    && git -C "${SUPABASE_MULTITENANT_DATA_DIR}/core" init --quiet \
-    && git -C "${SUPABASE_MULTITENANT_DATA_DIR}/core" fetch --quiet --depth 1 --no-tags "${SUPABASE_CORE_REPO_URL}" "${SUPABASE_CORE_REF}" \
-    && git -C "${SUPABASE_MULTITENANT_DATA_DIR}/core" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD; then
+  if seed_core; then
     echo "✓ Core template seeded"
   else
     echo "⚠ Could not seed the core template now; the panel will seed it on first project creation."

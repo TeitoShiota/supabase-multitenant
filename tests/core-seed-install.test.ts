@@ -12,7 +12,7 @@ describe('install.sh core pin', () => {
   })
 
   it('seeds core/ at that ref and hands the ref to the panel', () => {
-    expect(install).toMatch(/fetch --quiet --depth 1 --no-tags "\$\{SUPABASE_CORE_REPO_URL\}" "\$\{SUPABASE_CORE_REF\}"/)
+    expect(install).toMatch(/fetch --quiet --depth 1 --filter=blob:none --no-tags origin "\$\{SUPABASE_CORE_REF\}"/)
     expect(install).toContain('- SUPABASE_CORE_REF=${SUPABASE_CORE_REF}')
     expect(install).toContain('SUPABASE_CORE_REF=${SUPABASE_CORE_REF}\n')
   })

@@ -70,11 +70,12 @@ describe('core seeding', () => {
   /** Fake git: the checkout step "produces" docker/docker-compose.yml like the real repo. */
   function fakeGit(): { run: GitRunner; calls: string[][] } {
     const calls: string[][] = []
-    const run: GitRunner = vi.fn(async (args: string[]) => {
+    const run: GitRunner = vi.fn(async (args: string[], cwd: string) => {
       calls.push(args)
+      if (args.includes('init')) await mkdir(path.join(cwd, '.git'), { recursive: true })
       if (args.includes('checkout')) {
-        await mkdir(path.join(coreDir, 'docker'), { recursive: true })
-        await writeFile(path.join(coreDir, 'docker', 'docker-compose.yml'), 'name: supabase\n')
+        await mkdir(path.join(cwd, 'docker'), { recursive: true })
+        await writeFile(path.join(cwd, 'docker', 'docker-compose.yml'), 'name: supabase\n')
       }
     })
     return { run, calls }
@@ -85,9 +86,9 @@ describe('core seeding', () => {
     await seedCore(coreDir, { env: { SUPABASE_CORE_REF: 'v1.26.08' }, run })
 
     const fetch = calls.find((c) => c.includes('fetch'))!
-    expect(fetch).toEqual(
-      expect.arrayContaining(['--depth', '1', DEFAULT_CORE_REPO_URL, 'v1.26.08']),
-    )
+    expect(fetch).toEqual(expect.arrayContaining(['--depth', '1', 'origin', 'v1.26.08']))
+    // the URL is config, never a positional argument git could read as an option
+    expect(fetch).not.toContain(DEFAULT_CORE_REPO_URL)
     const checkout = calls.find((c) => c.includes('checkout'))!
     expect(checkout).toEqual(expect.arrayContaining(['--detach', 'FETCH_HEAD']))
     // never an unpinned clone of the default branch
@@ -125,6 +126,7 @@ describe('core seeding', () => {
 
   it('does nothing when docker/ is already there', async () => {
     await mkdir(path.join(coreDir, 'docker'), { recursive: true })
+    await writeFile(path.join(coreDir, 'docker', 'docker-compose.yml'), 'name: supabase\n')
     const { run, calls } = fakeGit()
     await ensureCoreSeeded(coreDir, { env: {}, run })
     expect(calls).toEqual([])
