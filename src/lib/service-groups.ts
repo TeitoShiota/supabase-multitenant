@@ -241,7 +241,24 @@ export async function applyServiceGroups(options: ApplyGroupsOptions): Promise<A
     options.supersede ?? options.pullWaitMs === undefined
   )
   try {
-    return await applyServiceGroupsInner(options, change.generation, change.foreign)
+    let applied = options
+    if (change.foreign) {
+      // Joined another change's generation: its owner decides what runs on the project.
+      if (change.ownerGroups === null) {
+        // A pause or delete is in flight: starting anything now would undo it.
+        throw new ServiceGroupError(
+          'the project is being paused or deleted; the services were not started'
+        )
+      }
+      // Never start a group the owner does not want (a disable that is stopping storage while
+      // the stored set still lists it); the dashboard is the one thing this caller adds.
+      const owner = new Set(change.ownerGroups)
+      applied = {
+        ...options,
+        groups: options.groups.filter((g) => owner.has(g) || g === 'dashboard'),
+      }
+    }
+    return await applyServiceGroupsInner(applied, change.generation, change.foreign)
   } finally {
     change.end()
   }
@@ -328,7 +345,13 @@ const inflightPulls = new Map<string, Promise<void>>()
  */
 const projectGenerations = new Map<
   string,
-  { generation: number; signature: string; active: number }
+  {
+    generation: number
+    signature: string
+    active: number
+    groups: string[] | null
+    ownerEndedAt: number
+  }
 >()
 
 /** Number of projects with calls in flight (for tests: must be 0 when idle). */
@@ -336,26 +359,62 @@ export function generationStateSize(): number {
   return projectGenerations.size
 }
 
+/**
+ * How long after a change finished a non-superseding caller (the Studio gateway) still treats that
+ * change as the owner of the project's state. The routes store the new `ENABLED_SERVICES` only after
+ * `applyServiceGroups` returns, so for a moment the stored set is the old one; a Studio load that
+ * re-applies it in that window would start what the change just stopped.
+ */
+const SETTLE_GRACE_MS = 10 * 1000
+
+/** The last finished change per project, kept for `SETTLE_GRACE_MS` (pruned on every new change). */
+const settledChanges = new Map<
+  string,
+  { generation: number; signature: string; groups: string[] | null; until: number }
+>()
+
 let exclusiveCounter = 0
 
 /**
  * `groups` null is an exclusive change (pause, delete): it always starts a new generation, so every
  * pending enable/disable becomes stale. `supersede: false` (the Studio gateway re-applying the
  * stored state) joins the generation already in flight instead of starting one; with nothing in
- * flight it starts one, so a real change that arrives later still overtakes it.
+ * flight it starts one, so a real change that arrives later still overtakes it. A joining (foreign)
+ * call never acts against its owner: see `ownerGroups` in `applyServiceGroups`.
  */
 function beginChange(
   projectDir: string,
   groups: string[] | null,
   supersede = true
-): { generation: number; foreign: boolean; end: () => void } {
+): { generation: number; foreign: boolean; ownerGroups: string[] | null; end: () => void } {
   const signature =
     groups === null ? `exclusive:${++exclusiveCounter}` : [...new Set(groups)].sort().join(',')
-  const state = projectGenerations.get(projectDir) ?? { generation: 0, signature: '', active: 0 }
+  const now = Date.now()
+  for (const [dir, settled] of settledChanges) {
+    if (settled.until <= now) settledChanges.delete(dir)
+  }
+  const existing = projectGenerations.get(projectDir)
+  const state = existing ?? {
+    generation: 0,
+    signature: '',
+    active: 0,
+    groups: null as string[] | null,
+    ownerEndedAt: 0,
+  }
+  const settled = settledChanges.get(projectDir)
   let foreign = false
-  if (state.active === 0 || (supersede && state.signature !== signature)) {
+  if (state.active === 0 && !supersede && settled && settled.signature !== signature) {
+    // Idle, but a change finished moments ago: this caller only re-applies stored state that
+    // change has not stored yet. Act as its guest.
+    state.generation = settled.generation
+    state.signature = settled.signature
+    state.groups = settled.groups
+    foreign = true
+  } else if (state.active === 0 || (supersede && state.signature !== signature)) {
     state.generation += 1
     state.signature = signature
+    state.groups = groups
+    state.ownerEndedAt = 0
   } else if (state.signature !== signature) {
     foreign = true
   }
@@ -365,10 +424,21 @@ function beginChange(
   return {
     generation,
     foreign,
+    ownerGroups: state.groups,
     end: () => {
       state.active -= 1
+      if (!foreign) state.ownerEndedAt = Date.now()
       if (state.active === 0 && projectGenerations.get(projectDir) === state) {
         projectGenerations.delete(projectDir)
+        // Only an owner's own end starts the grace; guests ending later must not extend it.
+        if (state.ownerEndedAt > 0) {
+          settledChanges.set(projectDir, {
+            generation: state.generation,
+            signature: state.signature,
+            groups: state.groups,
+            until: state.ownerEndedAt + SETTLE_GRACE_MS,
+          })
+        }
       }
     },
   }
