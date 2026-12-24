@@ -123,6 +123,7 @@ describe('Studio call that re-applies stored state', () => {
   it('pauseProject and deleteProject both go through runExclusiveChange', () => {
     const src = readFileSync('src/lib/project.ts', 'utf8')
     expect(src).toMatch(/runExclusiveChange\(projectDir, async \(\) =>\s+execAsync\('docker compose stop'/)
-    expect(src).toMatch(/runExclusiveChange\(dockerDir, async \(\) =>\s+execAsync\('docker compose down/)
+    // delete wraps the whole teardown (compose down, folder, row) and holds the project
+    expect(src).toMatch(/runExclusiveChange\(\s*dockerDir,[\s\S]*docker compose down[\s\S]*\{ hold: true \}/)
   })
 })

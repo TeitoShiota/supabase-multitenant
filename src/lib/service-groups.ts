@@ -353,6 +353,8 @@ const projectGenerations = new Map<
     ownerEndedAt: number
     /** An exclusive change (pause, delete) has returned: it no longer owns the project. */
     released: boolean
+    /** Running deletes: a delete owns the project until its last step, whatever else is asked. */
+    held: number
   }
 >()
 
@@ -387,7 +389,8 @@ let exclusiveCounter = 0
 function beginChange(
   projectDir: string,
   groups: string[] | null,
-  supersede = true
+  supersede = true,
+  hold = false
 ): { generation: number; foreign: boolean; ownerGroups: string[] | null; end: () => void } {
   const signature =
     groups === null ? `exclusive:${++exclusiveCounter}` : [...new Set(groups)].sort().join(',')
@@ -403,10 +406,16 @@ function beginChange(
     groups: null as string[] | null,
     ownerEndedAt: 0,
     released: false,
+    held: 0,
   }
   const settled = settledChanges.get(projectDir)
   let foreign = false
-  if (state.active === 0 && !supersede && settled && settled.signature !== signature) {
+  const heldByOther = state.held > 0
+  if (heldByOther) {
+    // A delete is running. Nothing may start on the project, not even a newer change: its `up -d`
+    // would run while the folder and the row are removed and leave containers that belong to nothing.
+    foreign = true
+  } else if (state.active === 0 && !supersede && settled && settled.signature !== signature) {
     // Idle, but a change finished moments ago: this caller only re-applies stored state that
     // change has not stored yet. Act as its guest.
     state.generation = settled.generation
@@ -428,16 +437,24 @@ function beginChange(
   } else if (state.signature !== signature) {
     foreign = true
   }
+  const holds = hold && !heldByOther
+  if (holds) {
+    state.held += 1
+    deleteEpochs.set(projectDir, (deleteEpochs.get(projectDir) ?? 0) + 1)
+    if (deleteEpochs.size > 1000) deleteEpochs.delete(deleteEpochs.keys().next().value as string)
+  }
   state.active += 1
   projectGenerations.set(projectDir, state)
   const generation = state.generation
   return {
     generation,
     foreign,
-    ownerGroups: state.groups,
+    // null makes a joining caller refuse: only a pause/delete owner has no group set.
+    ownerGroups: heldByOther ? null : state.groups,
     end: () => {
       state.active -= 1
-      if (groups === null && state.generation === generation) {
+      if (holds) state.held -= 1
+      if (groups === null && !heldByOther && state.generation === generation) {
         // Pause/delete finished: stale enables may still be waiting, but they do not own the project.
         state.released = true
       }
@@ -463,14 +480,45 @@ function beginChange(
  * Run a state-changing compose command (pause, delete) as the newest change on the project: calls
  * still waiting for a download become stale and are refused, and `fn` is serialised with any
  * `up -d` / `stop` already running, so a stale call can neither overlap it nor undo it.
+ *
+ * `hold` (delete): the change owns the project until `fn` returns, not only until its compose
+ * command has. Every other call on the project is refused meanwhile, newer ones included.
  */
-export async function runExclusiveChange<T>(projectDir: string, fn: () => Promise<T>): Promise<T> {
-  const change = beginChange(projectDir, null)
+export async function runExclusiveChange<T>(
+  projectDir: string,
+  fn: () => Promise<T>,
+  options: { hold?: boolean } = {}
+): Promise<T> {
+  const change = beginChange(projectDir, null, true, options.hold ?? false)
+  if (change.foreign) {
+    // Only a running delete makes an exclusive change foreign.
+    change.end()
+    throw new ServiceGroupError('the project is being deleted; nothing was changed')
+  }
   try {
     return await withProjectLock(projectDir, fn)
   } finally {
     change.end()
   }
+}
+
+/** Deletes started per project directory (one number per deleted project, kept for this process). */
+const deleteEpochs = new Map<string, number>()
+
+/**
+ * Run a command that starts containers (resume, redeploy) unless a delete owns the project. It is
+ * refused at once while a delete runs, and also when a delete started or finished while it queued
+ * behind the delete's lock: the project is gone, so starting it would only recreate containers.
+ */
+export async function runUnlessDeleting<T>(projectDir: string, fn: () => Promise<T>): Promise<T> {
+  const refuse = () => new ServiceGroupError('the project is being deleted; nothing was started')
+  if ((projectGenerations.get(projectDir)?.held ?? 0) > 0) throw refuse()
+  const epoch = deleteEpochs.get(projectDir) ?? 0
+  return withProjectLock(projectDir, async () => {
+    if ((projectGenerations.get(projectDir)?.held ?? 0) > 0) throw refuse()
+    if ((deleteEpochs.get(projectDir) ?? 0) !== epoch) throw refuse()
+    return fn()
+  })
 }
 
 function assertCurrent(projectDir: string, generation: number): void {
