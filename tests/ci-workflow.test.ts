@@ -79,6 +79,7 @@ describe.skipIf(process.platform === 'win32')('CI validate job', () => {
     ['tests', '^(npm test|npm run test|npx vitest|vitest)( |$)'],
     ['the Prisma client generation', '^(npm run db:generate|npx prisma|prisma)( |$)'],
     ['the build', '^(npm run build|npx next|next)( |$)'],
+    ['the tenant isolation suite', '^(npm run test:isolation|npx vitest run -c vitest.isolation.config.ts)( |$)'],
   ])('fails the job when %s fail', (_what, failRe) => {
     const r = runJob(failRe)
     expect(r.failed, r.log).toBe(true)
