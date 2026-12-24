@@ -35,7 +35,8 @@ function inContainer(
       throw new Error(`ENOENT ${p}`)
     },
     hostname: () => ID.slice(0, 12),
-    listContainers: async () => [],
+    listContainers: async () => [{ Id: ID, Names: ['/panel'], HostConfig: { NetworkMode: 'bridge' } }],
+    visibleToDaemon: async () => true,
     inspect: async (id) => {
       inspected.push(id)
       if (container instanceof Error) throw container

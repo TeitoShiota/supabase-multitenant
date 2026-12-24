@@ -31,6 +31,7 @@ function deps(list: () => Promise<unknown>): GuardDeps {
     hostname: () => SIDECAR.slice(0, 12),
     inspect: async () => answer,
     listContainers: list,
+    visibleToDaemon: async () => true,
   } as unknown as GuardDeps
 }
 
@@ -73,7 +74,10 @@ describe('shared network namespace detection', () => {
   })
 
   it('a sharer found only through a hostile name list still needs a real container: prefix tricks fail', async () => {
-    const list = async () => [{ Id: 'e'.repeat(64), Names: ['/x'], HostConfig: { NetworkMode: 'container:vpn2' } }]
+    const list = async () => [
+      { Id: SIDECAR, Names: ['/vpn'], HostConfig: { NetworkMode: 'bridge' } },
+      { Id: 'e'.repeat(64), Names: ['/x'], HostConfig: { NetworkMode: 'container:vpn2' } },
+    ]
     expect((await checkDataPath(deps(list))).status).toBe('ok')
   })
 
@@ -138,7 +142,7 @@ describe('dockerList against a real unix-socket docker API', () => {
   })
 
   it('rejects an oversized list instead of buffering it', async () => {
-    handler = (_req, res) => res.end('x'.repeat(5 * 1024 * 1024))
+    handler = (_req, res) => res.end('x'.repeat(65 * 1024 * 1024))
     await expect(dockerList({ socketPath: sock })()).rejects.toThrow(/too large/)
   })
 

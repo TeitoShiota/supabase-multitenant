@@ -31,6 +31,7 @@ function deps(mountinfo: string, list: unknown, hostname = SELF.slice(0, 12)): G
     hostname: () => hostname,
     inspect: async () => answer,
     listContainers: async () => list as never,
+    visibleToDaemon: async () => true,
   } as unknown as GuardDeps
 }
 
@@ -52,8 +53,10 @@ describe('identity proven: the source comparison does not decide', () => {
     expect((await checkDataPath(deps([root, etc(SELF), data].join('\n'), other))).status).toBe('unverified')
   })
 
-  it('id from the hostname fallback (own /etc binds): a symlinked DATA_PATH stays unverified', async () => {
-    expect((await checkDataPath(deps([root, ownEtc, data].join('\n'), alone))).status).toBe('unverified')
+  it('id from the hostname fallback and no nonce proof: a symlinked DATA_PATH stays unverified', async () => {
+    const d = deps([root, ownEtc, data].join('\n'), alone)
+    d.visibleToDaemon = async () => false
+    expect((await checkDataPath(d)).status).toBe('unverified')
   })
 
   it('a sharer still wins over everything', async () => {

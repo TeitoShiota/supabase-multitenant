@@ -17,7 +17,8 @@
  * (its paths are host paths already). `DATA_PATH_GUARD_DISABLED=1` switches the guard off for
  * setups that know better (e.g. a remote daemon with its own path mapping).
  */
-import { existsSync, readFileSync } from 'fs'
+import * as crypto from 'crypto'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import * as http from 'http'
 import * as os from 'os'
 import * as path from 'path'
@@ -55,6 +56,13 @@ export interface GuardDeps {
   inspect: (containerId: string) => Promise<InspectedContainer>
   /** `GET /containers/json`: running containers, to spot ones that share another's network namespace. */
   listContainers: () => Promise<ListedContainer[]>
+  /**
+   * Proof that the daemon sees the directory this process writes: put a random file into `dataPath`
+   * and ask the daemon whether container `containerId` has it at the same path. Unlike the files
+   * under /etc (which a bind can fake), this is true only when the inspected container's `dataPath`
+   * is the directory we write to. Absent or false: not proven, and the bind source comparison decides.
+   */
+  visibleToDaemon?: (containerId: string, dataPath: string) => Promise<boolean>
 }
 
 /** One entry of `GET /containers/json`. Only the fields the guard reads. */
@@ -79,6 +87,12 @@ export class DataPathError extends Error {
 
 const HEX_ID = /^[0-9a-f]{12,64}$/
 const MAX_BODY_BYTES = 4 * 1024 * 1024
+/**
+ * `GET /containers/json` is ~2.5 KB per Compose container (labels, networks, ports) and cannot be
+ * trimmed, so the container list gets a far larger cap: 64 MiB is ~25 000 containers, i.e. ~2800
+ * Supabase projects. A cap that is hit must not block every compose call of a correct panel.
+ */
+const MAX_LIST_BYTES = 64 * 1024 * 1024
 const DEFAULT_SOCKET = '/var/run/docker.sock'
 
 /**
@@ -170,8 +184,10 @@ function rootUpperDir(mountinfo: string): string | null {
 function sameDirectory(root: string, source: string): boolean {
   const a = norm(root)
   const b = norm(source)
-  const endsWith = (long: string, short: string) => short === '/' || long === short || long.endsWith(short)
-  return endsWith(a, b) || endsWith(b, a)
+  // Never accept `/` as a suffix: a bind from the root of ANOTHER disk looks the same as a dedicated
+  // disk mounted at DATA_PATH. That case is settled by the nonce file (visibleToDaemon), not here.
+  const endsWith = (long: string, short: string) => short !== '/' && (long === short || long.endsWith(short))
+  return endsWith(a, b) || endsWith(b, a) || (a === b)
 }
 
 /** Absolute, normalised, no trailing slash. */
@@ -225,6 +241,14 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
     dataPath,
     message: `could not verify that DATA_PATH ${dataPath} is mounted at the same path on the host: ${why}`,
   })
+
+  const visible = async (containerId: string, dir: string): Promise<boolean> => {
+    try {
+      return (await deps.visibleToDaemon?.(containerId, dir)) === true
+    } catch {
+      return false
+    }
+  }
 
   const self = findSelfContainer(mountinfo, deps.hostname())
   const id = self?.id
@@ -342,12 +366,13 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
           `Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
       )
     }
-    // Own 64-hex id from Docker's containers/<id>/ files, the container really is in the daemon's
-    // list (a truthful list always has the running panel) and nothing joins its namespace: the
-    // answer is about this container, so the source comparison below must not decide (it cannot tell
-    // a symlinked or host-bind-mounted data directory from a different one). The hostname fallback
-    // proves nothing by itself, so it keeps the fail-closed source check.
-    identityProven = self.fromDockerFiles && listed.some((c) => c?.Id === fullId)
+    // The container really is in the daemon's list (a truthful list always has the running panel) and
+    // nothing joins its namespace. The ids in /etc/hostname, /etc/hosts and /etc/resolv.conf still
+    // prove nothing by themselves: an operator can bind another container's file there. What cannot
+    // be faked is a file we write into DATA_PATH that the daemon then finds in that container at the
+    // same path. With that proof the source comparison below must not decide (it cannot tell a
+    // symlinked or host-bind-mounted data directory from a different one); without it, it does.
+    identityProven = listed.some((c) => c?.Id === fullId) && (await visible(fullId, dataPath))
   }
   // Source check: only when identity is not proven. mountinfo field 4 is the directory after the
   // kernel resolved symlinks and host binds; `Source` is the path as the operator wrote it.
@@ -410,7 +435,16 @@ export interface DockerInspectOptions {
 }
 
 /** `GET <apiPath>` over the docker unix socket, with a size cap and a timeout; resolves the JSON body. */
-function dockerGet<T>(options: DockerInspectOptions, apiPath: string, what: string): Promise<T> {
+function dockerGet<T>(options: DockerInspectOptions, apiPath: string, what: string, maxBytes = MAX_BODY_BYTES): Promise<T> {
+  return dockerRequest<T>(options, 'GET', apiPath, what, maxBytes)
+}
+
+/** `HEAD <apiPath>`: resolves the HTTP status. */
+function dockerHead(options: DockerInspectOptions, apiPath: string): Promise<number> {
+  return dockerRequest<number>(options, 'HEAD', apiPath, '', MAX_BODY_BYTES)
+}
+
+function dockerRequest<T>(options: DockerInspectOptions, method: 'GET' | 'HEAD', apiPath: string, what: string, maxBytes: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
       let socketPath = options.socketPath
       if (!socketPath) {
@@ -421,12 +455,16 @@ function dockerGet<T>(options: DockerInspectOptions, apiPath: string, what: stri
         socketPath = host ? host.slice('unix://'.length) : DEFAULT_SOCKET
       }
       const timeoutMs = options.timeoutMs ?? 5000
-      const req = http.request({ socketPath, path: apiPath, method: 'GET', timeout: timeoutMs }, (res) => {
+      const req = http.request({ socketPath, path: apiPath, method, timeout: timeoutMs }, (res) => {
+        if (method === 'HEAD') {
+          res.resume()
+          return resolve(res.statusCode as unknown as T)
+        }
         const chunks: Buffer[] = []
         let size = 0
         res.on('data', (c: Buffer) => {
           size += c.length
-          if (size > MAX_BODY_BYTES) {
+          if (size > maxBytes) {
             reject(new Error('Docker API answer too large'))
             req.destroy()
             return
@@ -462,7 +500,36 @@ export function dockerInspect(options: DockerInspectOptions = {}): (id: string) 
 
 /** `GET /containers/json` (running containers). */
 export function dockerList(options: DockerInspectOptions = {}): () => Promise<ListedContainer[]> {
-  return () => dockerGet<ListedContainer[]>(options, '/containers/json', 'the container list')
+  return () => dockerGet<ListedContainer[]>(options, '/containers/json', 'the container list', MAX_LIST_BYTES)
+}
+
+/**
+ * Proof that container `containerId` sees `dataPath` as the very directory this process writes to:
+ * writes a random file there and asks the daemon (`HEAD /containers/<id>/archive?path=...`, 200 when
+ * the path exists in the container, 404 otherwise). A bound file under /etc cannot fake this.
+ * The file is removed again, also on failure. Never throws: any problem means "not proven".
+ */
+export function dockerVisibleToDaemon(options: DockerInspectOptions = {}): (containerId: string, dataPath: string) => Promise<boolean> {
+  return async (containerId, dataPath) => {
+    if (!HEX_ID.test(containerId)) return false
+    const file = path.posix.join(dataPath, `.smt-guard-${crypto.randomBytes(16).toString('hex')}`)
+    try {
+      writeFileSync(file, '', { mode: 0o600, flag: 'wx' })
+    } catch {
+      return false
+    }
+    try {
+      return (await dockerHead(options, `/containers/${containerId}/archive?path=${encodeURIComponent(file)}`)) === 200
+    } catch {
+      return false
+    } finally {
+      try {
+        unlinkSync(file)
+      } catch {
+        // best effort: an empty dotfile
+      }
+    }
+  }
 }
 
 function realDeps(): GuardDeps {
@@ -473,6 +540,7 @@ function realDeps(): GuardDeps {
     hostname: () => os.hostname(),
     inspect: dockerInspect({ dockerHost: process.env.DOCKER_HOST }),
     listContainers: dockerList({ dockerHost: process.env.DOCKER_HOST }),
+    visibleToDaemon: dockerVisibleToDaemon({ dockerHost: process.env.DOCKER_HOST }),
   }
 }
 

@@ -51,6 +51,7 @@ function deps(mountinfo: string, answer: InspectedContainer, list: Listed[] = al
     hostname: () => hostname,
     inspect: async () => answer,
     listContainers: async () => list,
+    visibleToDaemon: async () => true,
   } as unknown as GuardDeps
 }
 
@@ -102,9 +103,11 @@ describe('R6 controls: what must stay refused', () => {
     expect(r.message).toContain(DATA)
   })
 
-  it('with the id from the hostname fallback (own /etc binds), a source disagreement is never ok', async () => {
+  it('with the id from the hostname fallback (own /etc binds) and no nonce proof, a source disagreement is never ok', async () => {
     // The hostname is the only identity there; a custom hex hostname can name another container.
     const mi = [rootNoUpper, ownEtc, dataLine('/srv/other')].join('\n')
-    expect((await checkDataPath(deps(mi, answerFor(DATA)))).status).not.toBe('ok')
+    const d = deps(mi, answerFor(DATA))
+    d.visibleToDaemon = async () => false
+    expect((await checkDataPath(d)).status).not.toBe('ok')
   })
 })

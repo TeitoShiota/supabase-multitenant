@@ -15,7 +15,8 @@ function deps(answer: InspectedContainer, mountinfo: string): GuardDeps {
       throw new Error('ENOENT')
     },
     hostname: () => ID.slice(0, 12),
-    listContainers: async () => [],
+    listContainers: async () => [{ Id: ID, Names: ['/panel'], HostConfig: { NetworkMode: 'bridge' } }],
+    visibleToDaemon: async () => true,
     inspect: async () => answer,
   }
 }
