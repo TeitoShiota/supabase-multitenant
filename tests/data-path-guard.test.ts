@@ -16,6 +16,8 @@ import {
   type InspectedContainer,
 } from '../src/lib/data-path-guard'
 
+import { mountinfoFor } from './helpers/mountinfo'
+
 const ID = 'a'.repeat(64)
 
 /** Deps for a panel running in a container whose docker API answers `container`. */
@@ -29,9 +31,7 @@ function inContainer(
     env: { SUPABASE_MULTITENANT_MODE: 'production', DATA_PATH: '/srv/smt', ...env },
     exists: (p) => p === '/.dockerenv',
     readFile: (p) => {
-      if (p === '/proc/self/mountinfo') {
-        return `1 2 0:3 / / rw - overlay overlay rw\n4 2 8:1 /var/lib/docker/containers/${ID}/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n`
-      }
+      if (p === '/proc/self/mountinfo') return mountinfoFor(ID, container)
       throw new Error(`ENOENT ${p}`)
     },
     hostname: () => ID.slice(0, 12),
@@ -285,8 +285,9 @@ describe('dockerInspect against a real unix-socket docker API', () => {
   })
 
   it('works end to end through checkDataPath', async () => {
-    handler = (_req, res) => res.end(JSON.stringify({ Mounts: [bind('/etc/x', '/srv/smt')] }))
-    const deps = inContainer({ Mounts: [] })
+    const answer = { Mounts: [bind('/etc/x', '/srv/smt')] }
+    handler = (_req, res) => res.end(JSON.stringify(answer))
+    const deps = inContainer(answer)
     deps.inspect = dockerInspect({ socketPath: sock })
     expect((await checkDataPath(deps)).status).toBe('mismatch')
   })

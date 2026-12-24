@@ -35,6 +35,8 @@ export interface InspectedMount {
 
 export interface InspectedContainer {
   Mounts?: InspectedMount[]
+  /** `--tmpfs` / compose `tmpfs:` are listed here, NOT in `Mounts`. */
+  HostConfig?: { Tmpfs?: Record<string, string> | null }
 }
 
 type Env = Record<string, string | undefined>
@@ -96,6 +98,23 @@ function hasContainerFiles(mountinfo: string): boolean {
     const fields = line.split(' ')
     return OWN_CONTAINER_FILES.has(fields[4] ?? '') && CONTAINER_DIR.test(fields[3] ?? '')
   })
+}
+
+/** Mounts every container has that `Mounts` does not list: /proc, /sys, /dev and Docker's /etc files. */
+function isRuntimeMount(p: string): boolean {
+  return OWN_CONTAINER_FILES.has(p) || ['/proc', '/sys', '/dev'].some((d) => isUnder(p, d))
+}
+
+/** Mount points in /proc/self/mountinfo (field 5, octal-escaped), without the root mount. */
+function mountPointsOf(mountinfo: string): string[] {
+  const points: string[] = []
+  for (const line of mountinfo.split('\n')) {
+    const field = line.split(' ')[4]
+    if (!field || !field.startsWith('/')) continue
+    const point = norm(field.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8))))
+    if (point !== '/') points.push(point)
+  }
+  return points
 }
 
 /** Absolute, normalised, no trailing slash. */
@@ -160,6 +179,13 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
     return unverified(error instanceof Error ? error.message : String(error))
   }
 
+  // tmpfs mounts are not in `Mounts`; at or below DATA_PATH they put project files in RAM, which the
+  // host daemon never sees.
+  const tmpfsRaw = container?.HostConfig?.Tmpfs
+  const tmpfsPaths =
+    tmpfsRaw && typeof tmpfsRaw === 'object' && !Array.isArray(tmpfsRaw) ? Object.keys(tmpfsRaw).map(norm) : []
+  const tmpfsHit = tmpfsPaths.find((t) => isUnder(t, dataPath) || isUnder(dataPath, t))
+
   const raw = container?.Mounts
   if (!Array.isArray(raw)) return unverified('the Docker API answer has no Mounts list')
   const mounts: (InspectedMount & { Destination: string })[] = []
@@ -168,6 +194,30 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
       return unverified('the Docker API answer has a malformed mount entry')
     }
     mounts.push({ ...m, Destination: norm(m.Destination) })
+  }
+
+  // 0. Is this the container we are running in? The id comes from /etc/hostname etc., which a
+  //    container in another container's network namespace (`network_mode: container:<x>`) shares with
+  //    that container. Judging someone else's mounts would refuse a correct panel or pass a wrong
+  //    one, so the daemon's answer must agree with our own mount table around DATA_PATH.
+  const own = mountPointsOf(mountinfo)
+  if (own.length === 0) {
+    return unverified("/proc/self/mountinfo is not readable, so the daemon's answer cannot be checked against this process")
+  }
+  const near = (p: string) => isUnder(p, dataPath) || isUnder(dataPath, p)
+  const claimed = new Set([...mounts.map((m) => m.Destination), ...tmpfsPaths])
+  const unexplained = own.filter((p) => near(p) && !isRuntimeMount(p)).find((p) => !claimed.has(p))
+  const unseen = mounts.map((m) => m.Destination).find((d) => near(d) && !own.includes(d))
+  if (unexplained || unseen) {
+    return unverified(
+      `the Docker API answer for container ${id.slice(0, 12)} does not match this process's own mounts ` +
+        `(${unexplained ? `${unexplained} is mounted here but not listed there` : `${unseen} is listed there but not mounted here`}); ` +
+        `this happens when the panel shares another container's network namespace (\`network_mode: container:<x>\`), ` +
+        `which also shares /etc/hostname. Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
+    )
+  }
+  if (tmpfsHit) {
+    return mismatch(`${tmpfsHit} is a tmpfs mount, so its files live in memory inside the container and the host cannot see them`)
   }
 
   // 1. The mount that holds DATA_PATH: the most specific one whose destination covers it.

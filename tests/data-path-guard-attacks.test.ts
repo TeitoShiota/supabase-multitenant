@@ -14,6 +14,8 @@ import {
   type InspectedContainer,
 } from '../src/lib/data-path-guard'
 
+import { mountinfoFor } from './helpers/mountinfo'
+
 const ID = 'b'.repeat(64)
 const bind = (source: string, destination: string) => ({ Type: 'bind', Source: source, Destination: destination, RW: true })
 
@@ -22,7 +24,7 @@ function deps(container: InspectedContainer, env: Record<string, string | undefi
     calls: 0,
     env: { SUPABASE_MULTITENANT_MODE: 'production', DATA_PATH: '/srv/smt', ...env },
     exists: (p: string) => p === '/.dockerenv',
-    readFile: () => `4 2 8:1 /var/lib/docker/containers/${ID}/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n`,
+    readFile: () => mountinfoFor(ID, container),
     hostname: () => 'panel',
     inspect: async () => {
       d.calls++
