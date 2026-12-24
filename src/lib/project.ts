@@ -31,6 +31,7 @@ import {
   writeTenantRouterFile,
 } from './tenant-provisioning'
 import { applySecuritySettings } from './new-project-apply'
+import { registerTenantOnPooler, unregisterTenantFromPooler } from './external-db-apply'
 import {
   SECURITY_PENDING_KEY,
   databasePasswordError,
@@ -816,6 +817,19 @@ export async function deployProject(projectId: string) {
       console.warn('Shared-gateway registration failed (stack is up; re-deploy to retry):', gatewayError)
     }
 
+    // Optional external database endpoint (#164, ADR-0004). Own try/catch and never throws: the
+    // stack is up either way, and a failure here is reported and retried by a re-deploy or by
+    // POST /api/external-db/sync.
+    try {
+      const poolerEnv = await projectEnvMap(project.slug)
+      const pooled = await registerTenantOnPooler({ slug: project.slug, env: poolerEnv })
+      if (pooled.status === 'error') {
+        console.warn(`External database endpoint for ${project.slug} not ready: ${pooled.detail}`)
+      }
+    } catch (poolerError) {
+      console.warn('External database registration failed (stack is up; re-deploy to retry):', poolerError)
+    }
+
     return { success: true }
   } catch (error) {
     console.error('Failed to deploy project:', error)
@@ -919,6 +933,18 @@ export async function deleteProject(
     return await runExclusiveChange(
       dockerDir,
       async () => {
+        // Step 0: take the tenant off the shared pooler first. The pooler is attached to the
+        // project's network, and `compose down` cannot remove a network that still has an
+        // endpoint on it.
+        try {
+          const pooled = await unregisterTenantFromPooler(project.slug)
+          if (pooled.status === 'error') {
+            console.warn(`Could not remove ${project.slug} from the shared pooler: ${pooled.detail}`)
+          }
+        } catch (poolerError) {
+          console.warn('Could not remove the project from the shared pooler:', poolerError)
+        }
+
         // Step 1: Stop and remove Docker containers
         try {
           console.log(`Stopping Docker containers for project ${project.slug}...`)

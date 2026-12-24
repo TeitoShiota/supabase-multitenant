@@ -7,6 +7,7 @@ import { readProjectRequestActivity, type RequestActivity } from '@/lib/project-
 import { loadOrgAccess, type OrgAccess } from '@/lib/access'
 import { prisma } from '@/lib/db'
 import { listBackups } from '@/lib/backup'
+import { connectionStringsForProject } from '@/lib/external-db'
 import { ProjectClient } from './project-client'
 import { displayStatus } from '@/lib/runtime-state'
 import { liveRuntimeStates } from '@/lib/runtime-state-live'
@@ -168,6 +169,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
         requestActivity={requestActivity}
         studioBaseUrl={panelHost ? `https://${panelHost}` : null}
         publicUrl={publicUrl}
+        database={can('env:read') ? connectionStringsForProject(process.env, project.slug) : null}
         internalUrl={internalUrl}
         keys={keys}
         backups={backups.map((b) => ({

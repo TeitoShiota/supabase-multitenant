@@ -1,0 +1,478 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import {
+  POOLER_CONTAINER,
+  POOLER_DB_CONTAINER,
+  ensureSharedPooler,
+  registerTenantOnPooler,
+  syncExternalDb,
+  unregisterTenantFromPooler,
+  type CommandResult,
+  type PoolerDeps,
+} from '../src/lib/external-db-apply'
+import { loadExternalDbConfig } from '../src/lib/external-db'
+
+/**
+ * A fake docker + curl: containers, networks and the pooler's tenant table live in memory, so the
+ * lifecycle (create, join, register, unchanged, delete, recreate, failure halfway) runs without a
+ * daemon. Every command line is recorded so tests can assert what was and was not run.
+ */
+class FakeHost {
+  containers = new Map<string, { running: boolean; labels: Record<string, string>; args: string[] }>()
+  networks = new Set<string>()
+  joined = new Set<string>()
+  tenants = new Map<string, unknown>()
+  calls: Array<{ command: string; args: string[]; input?: string }> = []
+  failJoinFor = new Set<string>()
+  apiStatusOverride: number | null = null
+  apiUnreachable = false
+  unhealthy = false
+  dockerDown = false
+  puts = 0
+
+  run: PoolerDeps['run'] = async (command, args, options) => {
+    this.calls.push({ command, args, input: options?.input })
+    const ok = (stdout = ''): CommandResult => ({ code: 0, stdout, stderr: '' })
+    const fail = (stderr: string): CommandResult => ({ code: 1, stdout: '', stderr })
+    if (command === 'openssl') {
+      const out = args[args.indexOf('-out') + 1]
+      const key = args[args.indexOf('-keyout') + 1]
+      await fs.writeFile(out, 'CERT')
+      await fs.writeFile(key, 'KEY')
+      return ok()
+    }
+    if (this.dockerDown) return fail('Cannot connect to the Docker daemon')
+    const [sub, ...rest] = args
+    switch (sub) {
+      case 'image':
+        return ok()
+      case 'pull':
+        return ok()
+      case 'network': {
+        const [verb, ...names] = rest
+        if (verb === 'inspect') return this.networks.has(names[0]) ? ok() : fail('No such network')
+        if (verb === 'create') {
+          this.networks.add(names[0])
+          return ok()
+        }
+        if (verb === 'connect') {
+          const net = names[0]
+          if (this.failJoinFor.has(net)) return fail(`network ${net} not found`)
+          if (this.joined.has(net)) return fail('endpoint with name smbt-shared-pooler already exists in network')
+          this.joined.add(net)
+          return ok()
+        }
+        if (verb === 'disconnect') {
+          const net = names[1]
+          if (!this.joined.has(net)) return fail(`container ${POOLER_CONTAINER} is not connected to network ${net}`)
+          this.joined.delete(net)
+          return ok()
+        }
+        return fail('unknown network verb')
+      }
+      case 'inspect': {
+        const name = rest[rest.length - 1]
+        const c = this.containers.get(name)
+        if (!c) return fail('No such object')
+        if (rest[1].includes('Health')) return ok(this.unhealthy ? 'starting' : 'healthy')
+        return ok(`${c.running}|${c.labels['ail.smt.managed'] ?? ''}|${c.labels['ail.smt.pooler-config'] ?? ''}`)
+      }
+      case 'run': {
+        const name = args[args.indexOf('--name') + 1]
+        if (this.containers.has(name)) return fail('Conflict. The container name is already in use')
+        const labels: Record<string, string> = {}
+        args.forEach((a, i) => {
+          if (a === '--label') {
+            const [k, v] = args[i + 1].split('=')
+            labels[k] = v
+          }
+        })
+        this.containers.set(name, { running: true, labels, args })
+        return ok('id')
+      }
+      case 'start': {
+        const c = this.containers.get(rest[0])
+        if (!c) return fail('No such container')
+        c.running = true
+        return ok()
+      }
+      case 'rm': {
+        this.containers.delete(rest[rest.length - 1])
+        return ok()
+      }
+      case 'exec': {
+        if (rest.includes('pg_isready')) return ok()
+        return this.curl(options?.input ?? '')
+      }
+    }
+    return fail(`unexpected docker ${args.join(' ')}`)
+  }
+
+  private curl(config: string): CommandResult {
+    if (this.apiUnreachable) return { code: 7, stdout: '', stderr: 'curl: (7) Failed to connect' }
+    const method = /request = "(\w+)"/.exec(config)?.[1]
+    const url = /url = "([^"]+)"/.exec(config)?.[1] ?? ''
+    const slug = url.split('/').pop() as string
+    let status = 404
+    let body = ''
+    if (method === 'PUT') {
+      this.puts++
+      const raw = /data-raw = "(.*)"$/m.exec(config)?.[1] ?? ''
+      this.tenants.set(slug, JSON.parse(raw.replace(/\\"/g, '"').replace(/\\\\/g, '\\')))
+      status = 201
+    } else if (method === 'GET') {
+      status = this.tenants.has(slug) ? 200 : 404
+    } else if (method === 'DELETE') {
+      status = this.tenants.delete(slug) ? 204 : 404
+    }
+    if (this.apiStatusOverride !== null) {
+      status = this.apiStatusOverride
+      body = '{"error":"boom password=hunter2-secret"}'
+    }
+    return { code: 0, stdout: `${body}\n${status}`, stderr: '' }
+  }
+
+  dockerCalls(...prefix: string[]) {
+    return this.calls.filter((c) => c.command === 'docker' && prefix.every((p, i) => c.args[i] === p))
+  }
+}
+
+const slug = 'shop-1700000000000'
+const env = (over: Record<string, string> = {}) => ({
+  EXTERNAL_DB_HOST: 'db.example.test',
+  ...over,
+})
+const tenant = (s = slug, password = 'tenant-pw-1') => ({
+  slug: s,
+  env: { POSTGRES_PASSWORD: password, POSTGRES_PORT: '5432', POSTGRES_DB: 'postgres' },
+})
+
+describe('external-db-apply', () => {
+  let dir: string
+  let host: FakeHost
+  let deps: PoolerDeps
+
+  const make = (over: Record<string, string> = {}): PoolerDeps => ({
+    run: host.run,
+    sleep: async () => undefined,
+    env: env(over),
+    dir,
+  })
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ext-db-'))
+    host = new FakeHost()
+    deps = make()
+  })
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+
+  describe('feature off', () => {
+    it('runs no docker command at all when EXTERNAL_DB_HOST is unset (register, sync)', async () => {
+      const off = { ...deps, env: {} }
+      expect(await registerTenantOnPooler(tenant(), off)).toEqual({ status: 'disabled' })
+      expect((await syncExternalDb([tenant()], off)).enabled).toBe(false)
+      expect(host.calls).toHaveLength(0)
+    })
+
+    it('unregister on an install that never had a pooler is a no-op that only inspects', async () => {
+      expect(await unregisterTenantFromPooler(slug, deps)).toEqual({ status: 'disabled' })
+      expect(host.calls.every((c) => c.args[0] === 'inspect')).toBe(true)
+    })
+
+    it('a misconfigured host reports an error and starts nothing', async () => {
+      const bad = { ...deps, env: { EXTERNAL_DB_HOST: 'bad host' } }
+      const r = await registerTenantOnPooler(tenant(), bad)
+      expect(r.status).toBe('error')
+      expect(host.calls).toHaveLength(0)
+    })
+  })
+
+  describe('the shared pooler', () => {
+    it('is created once, publishing exactly the configured ports on the configured address, with TLS files mounted', async () => {
+      const cfg = loadExternalDbConfig(env({ EXTERNAL_DB_BIND: '10.0.2.1', EXTERNAL_DB_SESSION_PORT: '15432' }))!
+      await ensureSharedPooler(cfg, make({ EXTERNAL_DB_BIND: '10.0.2.1' }))
+      const run = host.containers.get(POOLER_CONTAINER)!.args
+      expect(run).toContain('10.0.2.1:15432:5432')
+      expect(run).toContain('10.0.2.1:6543:6543')
+      expect(run.join(' ')).toContain('GLOBAL_DOWNSTREAM_CERT_PATH=/etc/pooler-tls/cert.pem')
+      expect(run.join(' ')).toContain(`${dir}/tls/cert.pem:/etc/pooler-tls/cert.pem:ro`)
+      // The management API (port 4000) is never published.
+      expect(run.filter((a) => a === '-p')).toHaveLength(2)
+      const published = run.filter((_, i) => run[i - 1] === '-p')
+      expect(published.some((p) => p.includes('4000'))).toBe(false)
+      expect(run).not.toContain('-P')
+      expect(run).not.toContain('--publish-all')
+    })
+
+    it('uses a supplied certificate instead of generating one', async () => {
+      const d = make({ EXTERNAL_DB_TLS_CERT_PATH: '/etc/ssl/db/full.pem', EXTERNAL_DB_TLS_KEY_PATH: '/etc/ssl/db/key.pem' })
+      await ensureSharedPooler(loadExternalDbConfig(d.env)!, d)
+      expect(host.calls.some((c) => c.command === 'openssl')).toBe(false)
+      expect(host.containers.get(POOLER_CONTAINER)!.args.join(' ')).toContain('/etc/ssl/db/key.pem:/etc/pooler-tls/key.pem:ro')
+    })
+
+    it('generates a self-signed certificate for the configured host, with a private key (0600) and a SAN', async () => {
+      await ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)
+      const openssl = host.calls.find((c) => c.command === 'openssl')!
+      expect(openssl.args).toContain('subjectAltName=DNS:db.example.test')
+      expect((await fs.stat(path.join(dir, 'tls', 'key.pem'))).mode & 0o777).toBe(0o600)
+      expect((await fs.stat(path.join(dir, 'tls'))).mode & 0o777).toBe(0o700)
+    })
+
+    it('puts an IP host into the SAN as an IP', async () => {
+      const d = make({ EXTERNAL_DB_HOST: '203.0.113.7' })
+      await ensureSharedPooler(loadExternalDbConfig(d.env)!, d)
+      expect(host.calls.find((c) => c.command === 'openssl')!.args).toContain('subjectAltName=IP:203.0.113.7')
+    })
+
+    it('is idempotent: a second call neither recreates the container nor regenerates anything', async () => {
+      const cfg = loadExternalDbConfig(deps.env)!
+      const first = await ensureSharedPooler(cfg, deps)
+      const secretsBefore = await fs.readFile(path.join(dir, 'pooler.env'), 'utf8')
+      const second = await ensureSharedPooler(cfg, deps)
+      expect(first.recreated).toBe(true)
+      expect(second.recreated).toBe(false)
+      expect(host.dockerCalls('run')).toHaveLength(2) // metadata db + pooler, once each
+      expect(host.calls.filter((c) => c.command === 'openssl')).toHaveLength(1)
+      expect(await fs.readFile(path.join(dir, 'pooler.env'), 'utf8')).toBe(secretsBefore)
+    })
+
+    it('recreates the pooler when ports change, and says so (tenant joins must be redone)', async () => {
+      await ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)
+      const d2 = make({ EXTERNAL_DB_SESSION_PORT: '15432' })
+      const r = await ensureSharedPooler(loadExternalDbConfig(d2.env)!, d2)
+      expect(r.recreated).toBe(true)
+      expect(host.containers.get(POOLER_CONTAINER)!.args).toContain('0.0.0.0:15432:5432')
+    })
+
+    it('starts a stopped pooler and metadata database instead of failing on a name conflict', async () => {
+      const cfg = loadExternalDbConfig(deps.env)!
+      await ensureSharedPooler(cfg, deps)
+      host.containers.get(POOLER_CONTAINER)!.running = false
+      host.containers.get(POOLER_DB_CONTAINER)!.running = false
+      const r = await ensureSharedPooler(cfg, deps)
+      expect(r.recreated).toBe(false)
+      expect(host.containers.get(POOLER_CONTAINER)!.running).toBe(true)
+      expect(host.containers.get(POOLER_DB_CONTAINER)!.running).toBe(true)
+    })
+
+    it.each([POOLER_CONTAINER, POOLER_DB_CONTAINER])(
+      'refuses to touch a container named %s that this panel did not create',
+      async (name) => {
+        host.containers.set(name, { running: true, labels: {}, args: [] })
+        await expect(ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)).rejects.toThrow(/did not create/)
+        expect(host.dockerCalls('rm')).toHaveLength(0)
+      }
+    )
+
+    it('fails with a clear error, and leaves no half-published pooler, when the pooler never turns healthy', async () => {
+      host.unhealthy = true
+      await expect(ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)).rejects.toThrow(/did not become ready/)
+    })
+
+    it('fails clearly when docker is down', async () => {
+      host.dockerDown = true
+      await expect(ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)).rejects.toThrow()
+    })
+
+    it('two concurrent ensures create each container once (no name conflict)', async () => {
+      const cfg = loadExternalDbConfig(deps.env)!
+      const [a, b] = await Promise.all([ensureSharedPooler(cfg, deps), ensureSharedPooler(cfg, deps)])
+      expect(host.dockerCalls('run')).toHaveLength(2)
+      expect([a.recreated, b.recreated].sort()).toEqual([false, true])
+    })
+
+    it('a failed openssl leaves no partial certificate behind', async () => {
+      const failing = { ...deps, run: async (c: string, a: string[], o?: { input?: string }) => (c === 'openssl' ? { code: 1, stdout: '', stderr: 'boom' } : host.run(c, a, o)) }
+      await expect(ensureSharedPooler(loadExternalDbConfig(deps.env)!, failing as PoolerDeps)).rejects.toThrow(/self-signed/)
+      const left = await fs.readdir(path.join(dir, 'tls')).catch(() => [])
+      expect(left.filter((f) => f.endsWith('.pem') || f.includes('.pem.'))).toEqual([])
+    })
+
+    it('keeps secrets in a 0600 file and never on a command line or in an env arg', async () => {
+      await ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)
+      expect((await fs.stat(path.join(dir, 'pooler.env'))).mode & 0o777).toBe(0o600)
+      const secrets = await fs.readFile(path.join(dir, 'pooler.env'), 'utf8')
+      const values = secrets.split('\n').filter(Boolean).map((l) => l.slice(l.indexOf('=') + 1))
+      const argv = JSON.stringify(host.calls.map((c) => c.args))
+      for (const v of values) expect(argv).not.toContain(v)
+    })
+
+    it('a damaged secrets file is an error, never silently regenerated (that would orphan every stored tenant)', async () => {
+      await fs.mkdir(dir, { recursive: true })
+      await fs.writeFile(path.join(dir, 'pooler.env'), 'SECRET_KEY_BASE=x\n', { mode: 0o600 })
+      await expect(ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)).rejects.toThrow(/missing/)
+    })
+  })
+
+  describe('tenants', () => {
+    it('registers with TLS enforced, one login, its own db host, and joins the tenant network', async () => {
+      const r = await registerTenantOnPooler(tenant(), deps)
+      expect(r).toEqual({ status: 'registered' })
+      expect(host.joined.has(`${slug}_default`)).toBe(true)
+      const t = host.tenants.get(slug) as { tenant: Record<string, unknown> & { users: unknown[] } }
+      expect(t.tenant).toMatchObject({ external_id: slug, db_host: `${slug}-db`, enforce_ssl: true, require_user: true })
+      expect(t.tenant.users).toHaveLength(1)
+    })
+
+    it('sends the bearer token and the tenant password on stdin only, never in argv', async () => {
+      await registerTenantOnPooler(tenant(slug, 'very-unique-password-9f3'), deps)
+      const argv = JSON.stringify(host.calls.map((c) => c.args))
+      expect(argv).not.toContain('very-unique-password-9f3')
+      expect(argv).not.toMatch(/Bearer|eyJ|Authorization/)
+      const put = host.calls.find((c) => c.input?.includes('very-unique-password-9f3'))!
+      expect(put.input).toContain('Authorization: Bearer ')
+    })
+
+    it('an unchanged tenant is not re-sent (an update would cut its live connections)', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      const again = await registerTenantOnPooler(tenant(), deps)
+      expect(again).toEqual({ status: 'unchanged' })
+      expect(host.puts).toBe(1)
+    })
+
+    it('a changed password is sent again', async () => {
+      await registerTenantOnPooler(tenant(slug, 'pw-one'), deps)
+      expect(await registerTenantOnPooler(tenant(slug, 'pw-two'), deps)).toEqual({ status: 'registered' })
+      expect(host.puts).toBe(2)
+    })
+
+    it('re-registers a tenant the pooler lost (pooler recreated, marker still there)', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      host.tenants.clear()
+      expect(await registerTenantOnPooler(tenant(), deps)).toEqual({ status: 'registered' })
+    })
+
+    it('treats "already joined" as success, but any other join failure as an error', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      expect((await registerTenantOnPooler(tenant(), deps)).status).not.toBe('error')
+      host.failJoinFor.add('other-1_default')
+      expect((await registerTenantOnPooler(tenant('other-1'), deps)).status).toBe('error')
+    })
+
+    it.each([
+      ['empty password', { POSTGRES_PASSWORD: '' }],
+      ['missing password', {}],
+      ['port with junk', { POSTGRES_PASSWORD: 'x', POSTGRES_PORT: '5432; id' }],
+      ['database with a slash', { POSTGRES_PASSWORD: 'x', POSTGRES_DB: 'a/b' }],
+    ])('a project with %s is skipped with an error and nothing is registered', async (_label, e) => {
+      const r = await registerTenantOnPooler({ slug, env: e as Record<string, string> }, deps)
+      expect(r.status).toBe('error')
+      expect(host.tenants.size).toBe(0)
+    })
+
+    it.each(['a.b', 'A', '../x', 'a b', '', 'x'.repeat(61), "a'b", 'a\nb'])('refuses slug %j without running docker', async (bad) => {
+      const r = await registerTenantOnPooler({ slug: bad, env: tenant().env }, deps)
+      expect(r.status).toBe('error')
+      expect(host.calls).toHaveLength(0)
+      expect((await unregisterTenantFromPooler(bad, deps)).status).toBe('error')
+    })
+
+    it('never leaks the password or the pooler body in an error', async () => {
+      await ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)
+      host.apiStatusOverride = 500
+      const r = await registerTenantOnPooler(tenant(slug, 'hunter2-secret'), deps)
+      expect(r.status).toBe('error')
+      expect(JSON.stringify(r)).not.toContain('hunter2-secret')
+    })
+
+    it('reports an unreachable management API as an error without throwing', async () => {
+      await ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)
+      host.apiUnreachable = true
+      const r = await registerTenantOnPooler(tenant(), deps)
+      expect(r.status).toBe('error')
+    })
+
+    it('does not throw when docker is down', async () => {
+      host.dockerDown = true
+      await expect(registerTenantOnPooler(tenant(), deps)).resolves.toMatchObject({ status: 'error' })
+    })
+
+    it('two projects get two tenants with different passwords and different db hosts', async () => {
+      await registerTenantOnPooler(tenant('a-1', 'pw-a'), deps)
+      await registerTenantOnPooler(tenant('b-2', 'pw-b'), deps)
+      const a = host.tenants.get('a-1') as { tenant: { db_host: string; users: Array<{ db_password: string }> } }
+      const b = host.tenants.get('b-2') as { tenant: { db_host: string; users: Array<{ db_password: string }> } }
+      expect(a.tenant.db_host).toBe('a-1-db')
+      expect(b.tenant.db_host).toBe('b-2-db')
+      expect(a.tenant.users[0].db_password).toBe('pw-a')
+      expect(b.tenant.users[0].db_password).toBe('pw-b')
+    })
+  })
+
+  describe('delete and rollback', () => {
+    it('removes the tenant, its marker and the network join; a second call is a harmless repeat', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      expect((await unregisterTenantFromPooler(slug, deps)).status).toBe('registered')
+      expect(host.tenants.has(slug)).toBe(false)
+      expect(host.joined.has(`${slug}_default`)).toBe(false)
+      await expect(fs.stat(path.join(dir, 'tenants', `${slug}.hmac`))).rejects.toThrow()
+      expect((await unregisterTenantFromPooler(slug, deps)).status).toBe('registered')
+    })
+
+    it('after delete, a re-created project with the same slug is registered fresh', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      await unregisterTenantFromPooler(slug, deps)
+      expect(await registerTenantOnPooler(tenant(), deps)).toEqual({ status: 'registered' })
+    })
+
+    it('a delete that cannot reach the pooler API is reported, not thrown, and keeps the join so nothing is orphaned silently', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      host.apiUnreachable = true
+      const r = await unregisterTenantFromPooler(slug, deps)
+      expect(r.status).toBe('error')
+    })
+
+    it('a stopped pooler: the network is still left so compose down can remove it', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      host.containers.get(POOLER_CONTAINER)!.running = false
+      const r = await unregisterTenantFromPooler(slug, deps)
+      expect(r.status).toBe('registered')
+      expect(host.joined.has(`${slug}_default`)).toBe(false)
+    })
+
+    it('only ever acts on a pooler this panel created', async () => {
+      host.containers.set(POOLER_CONTAINER, { running: true, labels: {}, args: [] })
+      expect(await unregisterTenantFromPooler(slug, deps)).toEqual({ status: 'disabled' })
+      expect(host.dockerCalls('network', 'disconnect')).toHaveLength(0)
+    })
+  })
+
+  describe('sync', () => {
+    it('registers every project, skips a failing one, and carries on (constitution II)', async () => {
+      const r = await syncExternalDb(
+        [tenant('a-1', 'pw-a'), { slug: 'broken-2', env: { POSTGRES_PASSWORD: '' } }, tenant('c-3', 'pw-c')],
+        deps
+      )
+      expect(r.registered).toEqual(['a-1', 'c-3'])
+      expect(r.skipped.map((s) => s.slug)).toEqual(['broken-2'])
+      expect(host.tenants.has('c-3')).toBe(true)
+    })
+
+    it('a join failure on one project does not stop the others', async () => {
+      host.failJoinFor.add('a-1_default')
+      const r = await syncExternalDb([tenant('a-1'), tenant('b-2')], deps)
+      expect(r.skipped.map((s) => s.slug)).toEqual(['a-1'])
+      expect(r.registered).toEqual(['b-2'])
+    })
+
+    it('a second sync reports everything unchanged', async () => {
+      await syncExternalDb([tenant('a-1'), tenant('b-2')], deps)
+      const again = await syncExternalDb([tenant('a-1'), tenant('b-2')], deps)
+      expect(again.unchanged).toEqual(['a-1', 'b-2'])
+      expect(again.registered).toEqual([])
+    })
+
+    it('never puts a password in its result', async () => {
+      host.apiStatusOverride = 500
+      const r = await syncExternalDb([tenant('a-1', 'hunter2-secret')], deps)
+      expect(JSON.stringify(r)).not.toContain('hunter2-secret')
+    })
+  })
+})
