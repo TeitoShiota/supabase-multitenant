@@ -44,6 +44,9 @@ const ARCHIVE_TYPES = new Set(['application/gzip', 'application/x-gzip', 'applic
 
 type Upload = { kind: 'function'; name: string } | { kind: 'shared'; replace: boolean }
 
+/** Largest JSON body: a 512 KiB `index.ts` of control characters escapes to ~3 MiB, plus the name. */
+const JSON_BODY_CAP = 4 * 1024 * 1024
+
 /**
  * `?name=<fn>` deploys a function folder, `?shared=1` the project's `_shared` folder (`&replace=1`
  * to empty it first). Anything else is refused: a repeated or unknown parameter is a typo that
@@ -127,14 +130,23 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     }
   }
 
+  // Every body this route reads is capped while it streams, whatever its content type: the route is
+  // outside the middleware (and so its 10 MiB body clone), so nothing else bounds it. The largest
+  // valid body is one 512 KiB file that JSON escapes as \u0001 (6 bytes per character, ~3 MiB).
   let body: { name?: unknown; source?: unknown }
   try {
-    body = await request.json()
-  } catch {
-    return NextResponse.json(
-      { error: 'Invalid JSON body. For a multi-file upload send a .tar.gz with Content-Type: application/gzip' },
-      { status: 400 }
-    )
+    const raw = await readLimitedBody(request, JSON_BODY_CAP)
+    try {
+      // TextDecoder drops a leading BOM, as `request.json()` did.
+      body = JSON.parse(new TextDecoder().decode(raw))
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid JSON body. For a multi-file upload send a .tar.gz with Content-Type: application/gzip' },
+        { status: 400 }
+      )
+    }
+  } catch (error) {
+    return failure(error)
   }
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
