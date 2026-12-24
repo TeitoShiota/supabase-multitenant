@@ -88,7 +88,12 @@ export default function LoginPage() {
     try {
       const result = await signIn('credentials', { email, password, redirect: false })
       if (result?.error) {
-        setError('Invalid email or password')
+        // Auth.js hands back the error code the server threw; a lockout is not a wrong password.
+        setError(
+          result.code === 'too_many_attempts'
+            ? 'Too many sign-in attempts. Wait 15 minutes and try again.'
+            : 'Invalid email or password',
+        )
       } else {
         const params = new URLSearchParams(window.location.search)
         const next = params.get('next')
@@ -185,6 +190,7 @@ export default function LoginPage() {
               <input
                 id="email"
                 type="email"
+                autoComplete="username"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -208,6 +214,7 @@ export default function LoginPage() {
                 <input
                   id="password"
                   type={show ? 'text' : 'password'}
+                  autoComplete="current-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
