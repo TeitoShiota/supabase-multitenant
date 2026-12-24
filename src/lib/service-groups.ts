@@ -351,6 +351,8 @@ const projectGenerations = new Map<
     active: number
     groups: string[] | null
     ownerEndedAt: number
+    /** An exclusive change (pause, delete) has returned: it no longer owns the project. */
+    released: boolean
   }
 >()
 
@@ -400,6 +402,7 @@ function beginChange(
     active: 0,
     groups: null as string[] | null,
     ownerEndedAt: 0,
+    released: false,
   }
   const settled = settledChanges.get(projectDir)
   let foreign = false
@@ -410,11 +413,18 @@ function beginChange(
     state.signature = settled.signature
     state.groups = settled.groups
     foreign = true
-  } else if (state.active === 0 || (supersede && state.signature !== signature)) {
+  } else if (
+    state.active === 0 ||
+    state.released ||
+    (supersede && state.signature !== signature)
+  ) {
+    // A released exclusive change (its command has returned) leaves only stale calls behind, still
+    // waiting in a download. They stay refused (older generation); a new caller starts its own.
     state.generation += 1
     state.signature = signature
     state.groups = groups
     state.ownerEndedAt = 0
+    state.released = false
   } else if (state.signature !== signature) {
     foreign = true
   }
@@ -427,11 +437,16 @@ function beginChange(
     ownerGroups: state.groups,
     end: () => {
       state.active -= 1
+      if (groups === null && state.generation === generation) {
+        // Pause/delete finished: stale enables may still be waiting, but they do not own the project.
+        state.released = true
+      }
       if (!foreign) state.ownerEndedAt = Date.now()
       if (state.active === 0 && projectGenerations.get(projectDir) === state) {
         projectGenerations.delete(projectDir)
         // Only an owner's own end starts the grace; guests ending later must not extend it.
-        if (state.ownerEndedAt > 0) {
+        // A finished pause/delete leaves nothing to settle: Studio may act normally right away.
+        if (state.ownerEndedAt > 0 && state.groups !== null) {
           settledChanges.set(projectDir, {
             generation: state.generation,
             signature: state.signature,

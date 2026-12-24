@@ -32,7 +32,6 @@ vi.mock('node:child_process', async () => {
 })
 
 import {
-  ServiceGroupError,
   applyServiceGroups,
   generationStateSize,
   runExclusiveChange,
@@ -77,14 +76,16 @@ describe('a Studio call after a change finished, before its state is stored', ()
     expect(upsAfter(stoppedAt + 1).some((c) => c.split(' ').includes('studio'))).toBe(true)
   })
 
-  it('does not start anything right after a pause or delete returned', async () => {
+  it('acts normally once a pause or delete has returned (the pause no longer owns the project)', async () => {
     const dir = '/p/settle-pause'
     await runExclusiveChange(dir, async () => {
       mocks.calls.push('stop')
     })
     const at = mocks.calls.indexOf('stop')
-    await expect(studio(dir, ['core'])).rejects.toBeInstanceOf(ServiceGroupError)
-    expect(upsAfter(at + 1)).toEqual([])
+    // A finished pause owns nothing: Studio behaves as it did before this card (the service layer
+    // must not keep refusing after the command is over, e.g. resume then Studio within seconds).
+    await expect(studio(dir, ['core'])).resolves.toBeDefined()
+    expect(upsAfter(at + 1).length).toBeGreaterThan(0)
   })
 
   it('refuses a Studio call that joins a pause in flight with a clean error', async () => {
