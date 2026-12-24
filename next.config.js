@@ -90,13 +90,6 @@ const nextConfig = {
   typescript: {
     ignoreBuildErrors: false,
   },
-  experimental: {
-    // middleware.ts matches every route, so Next clones each request body for it and silently
-    // cuts the clone at 10 MiB, which truncates a function archive (ADR-0004). Raise it above the
-    // largest archive the functions route accepts (FUNCTIONS_MAX_UPLOAD_BYTES is capped at 64 MiB,
-    // plus tar overhead); the route also refuses a body shorter than its Content-Length.
-    middlewareClientMaxBodySize: '100mb',
-  },
   webpack: (config) => {
     // Exclude supabase directories from build
     config.module.rules.push({
