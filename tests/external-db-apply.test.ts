@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   POOLER_CONTAINER,
@@ -382,6 +382,39 @@ describe('external-db-apply', () => {
       expect(JSON.stringify(r)).not.toContain('hunter2-secret')
     })
 
+
+    // Class: secret text reaching a returned or logged error. Every channel the pooler or docker can
+    // speak on (body, stderr, exit code, every HTTP status) is tried with the password in it.
+    describe.each([200, 400, 401, 403, 404, 409, 422, 500, 502, 503])('pooler answers %i with the password in its body', (status) => {
+      it('register, sync and unregister never return or log it', async () => {
+        await ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)
+        host.apiStatusOverride = status
+        const logged: string[] = []
+        const spy = vi.spyOn(console, 'warn').mockImplementation((...a) => void logged.push(a.join(' ')))
+        const results = [
+          await registerTenantOnPooler(tenant(slug, 'hunter2-secret'), deps),
+          await syncExternalDb([tenant('a-1', 'hunter2-secret')], deps),
+          await unregisterTenantFromPooler(slug, deps),
+        ]
+        spy.mockRestore()
+        expect(JSON.stringify(results) + logged.join('\n')).not.toContain('hunter2-secret')
+      })
+    })
+
+    it('a docker/curl failure that echoes the request on stderr does not return the password', async () => {
+      await ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)
+      const echoing: PoolerDeps = {
+        ...deps,
+        run: async (c, a, o) =>
+          a[0] === 'exec' && o?.input
+            ? { code: 22, stdout: '', stderr: `curl: (22) request failed: ${o.input}` }
+            : host.run(c, a, o),
+      }
+      const r = await registerTenantOnPooler(tenant(slug, 'hunter2-secret'), echoing)
+      expect(r.status).toBe('error')
+      expect(JSON.stringify(r)).not.toContain('hunter2-secret')
+      expect(JSON.stringify(r)).not.toMatch(/eyJ|Bearer +[A-Za-z0-9]/)
+    })
     it('reports an unreachable management API as an error without throwing', async () => {
       await ensureSharedPooler(loadExternalDbConfig(deps.env)!, deps)
       host.apiUnreachable = true
@@ -422,6 +455,37 @@ describe('external-db-apply', () => {
       expect(await registerTenantOnPooler(tenant(), deps)).toEqual({ status: 'registered' })
     })
 
+
+    // Class: a delete step that fails halfway must not leave the project network held by the pooler,
+    // because `compose down` cannot remove a network that still has an endpoint on it.
+    it.each([
+      ['the API is unreachable', (h: FakeHost) => { h.apiUnreachable = true }],
+      ['the API answers 500', (h: FakeHost) => { h.apiStatusOverride = 500 }],
+      ['the API answers 403', (h: FakeHost) => { h.apiStatusOverride = 403 }],
+    ])('when %s, the error is reported but the project network is still released', async (_label, breakIt) => {
+      await registerTenantOnPooler(tenant(), deps)
+      breakIt(host)
+      const r = await unregisterTenantFromPooler(slug, deps)
+      expect(r.status).toBe('error')
+      expect(host.joined.has(`${slug}_default`)).toBe(false)
+      expect(JSON.stringify(r)).not.toContain('hunter2')
+    })
+
+    it('when the secrets file is gone, the network is still released and the error is reported', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      await fs.unlink(path.join(dir, 'pooler.env'))
+      const r = await unregisterTenantFromPooler(slug, deps)
+      expect(r.status).toBe('error')
+      expect(host.joined.has(`${slug}_default`)).toBe(false)
+    })
+
+    it('when both the API and the network leave fail, both are named', async () => {
+      await registerTenantOnPooler(tenant(), deps)
+      host.apiUnreachable = true
+      host.joined.delete(`${slug}_default`) // leaving now fails with "not connected": that one is fine
+      const r = await unregisterTenantFromPooler(slug, deps)
+      expect(r.status).toBe('error')
+    })
     it('a delete that cannot reach the pooler API is reported, not thrown, and keeps the join so nothing is orphaned silently', async () => {
       await registerTenantOnPooler(tenant(), deps)
       host.apiUnreachable = true

@@ -346,10 +346,16 @@ export function ensureSharedPooler(config: ExternalDbConfig, deps: PoolerDeps = 
 /* Management API                                                                             */
 /* ------------------------------------------------------------------------------------------ */
 
+/**
+ * Strip secrets from text that is about to be returned or logged: the values the caller knows, plus
+ * anything shaped like a bearer token or JWT, whoever echoed it (curl, docker, the pooler).
+ */
 function redact(text: string, secrets: string[]): string {
   let out = text
   for (const secret of secrets) if (secret.length >= 4) out = out.split(secret).join('***')
   return out
+    .replace(/Bearer\s+\S+/gi, 'Bearer ***')
+    .replace(/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '***')
 }
 
 /** One call to the pooler's management API from inside its container; secrets travel on stdin. */
@@ -360,7 +366,7 @@ async function poolerApi(
   apiPath: string,
   body?: unknown,
   redactions: string[] = []
-): Promise<{ status: number; body: string }> {
+): Promise<{ status: number }> {
   const config = curlConfig({
     method,
     url: `http://127.0.0.1:4000${apiPath}`,
@@ -377,7 +383,9 @@ async function poolerApi(
   }
   const cut = r.stdout.lastIndexOf('\n')
   const status = Number(r.stdout.slice(cut + 1).trim())
-  return { status, body: redact(r.stdout.slice(0, Math.max(cut, 0)), redactions).slice(0, 300) }
+  // The response body is deliberately dropped: it is the one place a password could come back (an
+  // echoed request, a validation message), and every caller's error text would then carry it.
+  return { status }
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -436,7 +444,7 @@ async function registerOne(
 
     const put = await poolerApi(deps, ctx.jwtSecret, 'PUT', `/api/tenants/${slug}`, registration, [password])
     if (put.status !== 200 && put.status !== 201) {
-      return { status: 'error', detail: `pooler answered ${put.status}: ${put.body}` }
+      return { status: 'error', detail: `pooler answered ${put.status}` }
     }
     await fs.mkdir(path.dirname(marker), { recursive: true, mode: 0o700 })
     await fs.writeFile(marker, fingerprint, { mode: 0o600 })
@@ -486,19 +494,26 @@ export async function unregisterTenantFromPooler(slug: string, deps: PoolerDeps 
     const pooler = await inspect(POOLER_CONTAINER, deps)
     if (!pooler || !pooler.managed) return { status: 'disabled' }
     const dir = sharedPoolerDir(deps)
+    // Each step runs whatever the others did: the pooler must always let go of the project's network,
+    // or `compose down` cannot remove it and the delete is stuck.
+    const problems: string[] = []
     if (pooler.running) {
-      const secrets = parseEnvFile(await fs.readFile(path.join(dir, 'pooler.env'), 'utf8'))
-      const del = await poolerApi(deps, secrets.API_JWT_SECRET ?? '', 'DELETE', `/api/tenants/${slug}`)
-      if (del.status !== 204 && del.status !== 404) {
-        return { status: 'error', detail: `pooler answered ${del.status} to the delete: ${del.body}` }
+      try {
+        const secrets = parseEnvFile(await fs.readFile(path.join(dir, 'pooler.env'), 'utf8'))
+        const del = await poolerApi(deps, secrets.API_JWT_SECRET ?? '', 'DELETE', `/api/tenants/${slug}`)
+        if (del.status !== 204 && del.status !== 404) {
+          problems.push(`pooler answered ${del.status} to the delete`)
+        }
+      } catch (error) {
+        problems.push(error instanceof Error ? error.message : String(error))
       }
     }
     await fs.unlink(tenantMarker(dir, slug)).catch(() => undefined)
     const leave = await deps.run('docker', ['network', 'disconnect', '-f', `${slug}_default`, POOLER_CONTAINER])
     if (leave.code !== 0 && !/not connected|no such network|not found/i.test(leave.stderr)) {
-      return { status: 'error', detail: `could not leave ${slug}_default: ${leave.stderr.trim().slice(0, 160)}` }
+      problems.push(`could not leave ${slug}_default: ${leave.stderr.trim().slice(0, 160)}`)
     }
-    return { status: 'registered' }
+    return problems.length > 0 ? { status: 'error', detail: problems.join('; ') } : { status: 'registered' }
   } catch (error) {
     return describeConfigError(error)
   }
