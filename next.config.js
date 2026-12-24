@@ -13,7 +13,9 @@
  * /gateway/studio/ subtree is excluded, and so are Studio responses on a project's Studio host: a
  * request there carries x-studio-gateway AND the session cookie (middleware.ts rewrites only those
  * into Studio). A signed-out visitor on the Studio host is served the panel's own sign-in pages,
- * which get the panel CSP like on the panel host. SESSION_COOKIE_NAME is duplicated here because
+ * which get the panel CSP like on the panel host. The sign-in routes (/auth/*, /api/auth/*) get it on
+ * a Studio host whatever the cookie looks like, because Next and middleware.ts parse malformed
+ * session cookies differently. SESSION_COOKIE_NAME is duplicated here because
  * this file cannot import the TS module; a test pins the two together.
  *
  * script-src keeps 'unsafe-inline' because Next injects inline bootstrap scripts and the root layout
@@ -57,6 +59,17 @@ function securityHeaders() {
       source: '/((?!gateway/studio(?:/|$)).*)',
       has: [{ type: 'header', key: 'x-studio-gateway' }],
       missing: [{ type: 'cookie', key: SESSION_COOKIE_NAME, value: '.+' }],
+      headers: [{ key: 'Content-Security-Policy', value: csp }],
+    },
+    {
+      // The sign-in routes on a Studio host, whatever the Cookie header looks like. Next parses cookies
+      // for has/missing with its own parser while middleware.ts uses RequestCookies, and they disagree
+      // on malformed values (`smbt-session=%`, an empty duplicate, `smbt-session =x`). A sibling host
+      // under the cookie's parent domain can toss such a cookie, so the rule above cannot be the only
+      // thing between the credential form and a missing CSP. Signed in, the gateway answers /auth with
+      // a redirect, so this costs Studio nothing.
+      source: '/(auth|api/auth)/:path*',
+      has: [{ type: 'header', key: 'x-studio-gateway' }],
       headers: [{ key: 'Content-Security-Policy', value: csp }],
     },
   ]

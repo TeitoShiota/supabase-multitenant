@@ -94,13 +94,17 @@ describe('security headers (next.config.js)', () => {
     const holders = (await rules()).filter((r) => r.headers.some((h) => h.key === 'Content-Security-Policy'))
     expect(holders.length).toBeGreaterThan(0)
     // Every CSP rule is either off for x-studio-gateway requests, or only on for those that carry no
-    // session (middleware.ts rewrites only requests with the session cookie into Studio).
+    // session (middleware.ts rewrites only requests with the session cookie into Studio), or only on
+    // for the panel's own sign-in routes, which a malformed cookie can make the middleware serve on a
+    // Studio host while Next's cookie parser still reports a session.
     for (const r of holders) {
       const off = /x-studio-gateway/i.test(JSON.stringify(r.missing ?? []))
       const signedOutOnly =
         /x-studio-gateway/i.test(JSON.stringify(r.has ?? [])) &&
         JSON.stringify(r.missing ?? []).includes(SESSION_COOKIE_NAME)
-      expect(off || signedOutOnly, JSON.stringify(r)).toBe(true)
+      const signInRoutesOnly =
+        /x-studio-gateway/i.test(JSON.stringify(r.has ?? [])) && r.source === '/(auth|api/auth)/:path*'
+      expect(off || signedOutOnly || signInRoutesOnly, JSON.stringify(r)).toBe(true)
     }
   })
 
