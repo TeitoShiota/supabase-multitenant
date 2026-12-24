@@ -90,6 +90,15 @@ const DEFAULT_SOCKET = '/var/run/docker.sock'
  * hex before they go into an API path.
  */
 export function findSelfContainerId(mountinfo: string, hostname: string): string | null {
+  return findSelfContainer(mountinfo, hostname)?.id ?? null
+}
+
+/**
+ * Same as `findSelfContainerId`, plus where the id came from: `fromDockerFiles` is true for the full id
+ * read from Docker's own `containers/<id>/` files, false for the hostname fallback (which the panel
+ * can set itself and which a shared network namespace passes on from another container).
+ */
+function findSelfContainer(mountinfo: string, hostname: string): { id: string; fromDockerFiles: boolean } | null {
   // Only the files Docker itself places in the container's own directory count: a bind of ANOTHER
   // container's directory (a log shipper) has a different mount point. Field 4 is the path inside
   // the source filesystem, so with a data-root on its own disk or at a custom path it reads
@@ -98,9 +107,9 @@ export function findSelfContainerId(mountinfo: string, hostname: string): string
     const fields = line.split(' ')
     if (!OWN_CONTAINER_FILES.has(fields[4] ?? '')) continue
     const m = CONTAINER_DIR.exec(fields[3] ?? '')
-    if (m) return m[1]
+    if (m) return { id: m[1], fromDockerFiles: true }
   }
-  return HEX_ID.test(hostname) ? hostname : null
+  return HEX_ID.test(hostname) ? { id: hostname, fromDockerFiles: false } : null
 }
 
 const OWN_CONTAINER_FILES = new Set(['/etc/hostname', '/etc/hosts', '/etc/resolv.conf'])
@@ -217,7 +226,8 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
     message: `could not verify that DATA_PATH ${dataPath} is mounted at the same path on the host: ${why}`,
   })
 
-  const id = findSelfContainerId(mountinfo, deps.hostname())
+  const self = findSelfContainer(mountinfo, deps.hostname())
+  const id = self?.id
   if (!id) return unverified('could not determine this container\'s id (custom hostname and no container mounts in /proc/self/mountinfo)')
 
   let container: InspectedContainer
@@ -297,7 +307,8 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
   //         from another filesystem can look the same. The id came from /etc/hostname, which a
   //         container shares with the one whose network namespace it joins, so when ANY container
   //         joins the inspected one's namespace we cannot tell who we are: unverified.
-  if (!(upper && typeof claimedUpper === 'string')) {
+  let identityProven = !!(upper && typeof claimedUpper === 'string')
+  if (!identityProven) {
     let listed: ListedContainer[]
     try {
       listed = await deps.listContainers()
@@ -331,8 +342,16 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
           `Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
       )
     }
+    // Own 64-hex id from Docker's containers/<id>/ files, the container really is in the daemon's
+    // list (a truthful list always has the running panel) and nothing joins its namespace: the
+    // answer is about this container, so the source comparison below must not decide (it cannot tell
+    // a symlinked or host-bind-mounted data directory from a different one). The hostname fallback
+    // proves nothing by itself, so it keeps the fail-closed source check.
+    identityProven = self.fromDockerFiles && listed.some((c) => c?.Id === fullId)
   }
-  for (const m of mounts) {
+  // Source check: only when identity is not proven. mountinfo field 4 is the directory after the
+  // kernel resolved symlinks and host binds; `Source` is the path as the operator wrote it.
+  for (const m of identityProven ? [] : mounts) {
     if (!near(m.Destination) || m.Type !== 'bind' || typeof m.Source !== 'string') continue
     const here = ownMounts.find((o) => o.point === m.Destination)
     if (here && !sameDirectory(here.root, m.Source)) {
