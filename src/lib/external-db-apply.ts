@@ -19,6 +19,7 @@ import {
   ExternalDbConfigError,
   buildTenantRegistration,
   curlConfig,
+  SLUG_RULE,
   isValidTenantSlug,
   loadExternalDbConfig,
   signPoolerJwt,
@@ -413,7 +414,7 @@ async function registerOne(
   deps: PoolerDeps
 ): Promise<PoolerTenantResult> {
   const { slug, env } = tenant
-  if (!isValidTenantSlug(slug)) return { status: 'error', detail: 'invalid project slug' }
+  if (!isValidTenantSlug(slug)) return { status: 'error', detail: SLUG_RULE }
   const password = env.POSTGRES_PASSWORD ?? ''
   const portText = env.POSTGRES_PORT ?? '5432'
   try {
@@ -473,7 +474,7 @@ export async function registerTenantOnPooler(
     return describeConfigError(error)
   }
   if (!config) return { status: 'disabled' }
-  if (!isValidTenantSlug(tenant.slug)) return { status: 'error', detail: 'invalid project slug' }
+  if (!isValidTenantSlug(tenant.slug)) return { status: 'error', detail: SLUG_RULE }
   try {
     const ensured = await ensureSharedPooler(config, deps)
     const dir = sharedPoolerDir(deps)
@@ -489,7 +490,7 @@ export async function registerTenantOnPooler(
 
 /** Remove a project from the pooler (login, then network). Safe when nothing was ever set up. */
 export async function unregisterTenantFromPooler(slug: string, deps: PoolerDeps = defaultDeps): Promise<PoolerTenantResult> {
-  if (!isValidTenantSlug(slug)) return { status: 'error', detail: 'invalid project slug' }
+  if (!isValidTenantSlug(slug)) return { status: 'error', detail: SLUG_RULE }
   try {
     const pooler = await inspect(POOLER_CONTAINER, deps)
     if (!pooler || !pooler.managed) return { status: 'disabled' }

@@ -526,6 +526,14 @@ describe('external-db-apply', () => {
       expect(r.registered).toEqual(['b-2'])
     })
 
+    it('says why a project with a too-long slug is skipped (its <slug>-db would not be a DNS label)', async () => {
+      const long = `${'x'.repeat(55)}-1700000000000`
+      const r = await syncExternalDb([tenant(long), tenant('ok-1')], deps)
+      expect(r.registered).toEqual(['ok-1'])
+      expect(r.skipped).toHaveLength(1)
+      expect(r.skipped[0].detail).toMatch(/60 characters/)
+    })
+
     it('a second sync reports everything unchanged', async () => {
       await syncExternalDb([tenant('a-1'), tenant('b-2')], deps)
       const again = await syncExternalDb([tenant('a-1'), tenant('b-2')], deps)

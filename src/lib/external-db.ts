@@ -120,12 +120,15 @@ export function loadExternalDbConfig(env: Record<string, string | undefined>): E
  * Anything else could change the Postgres user name (`.`), the URL (`@ / : ? #`), or a Docker name.
  * Capped at 60 so `<slug>-db` stays a valid 63-character DNS label.
  */
+/** Shown when a slug is refused, so a long project name is not a mystery. */
+export const SLUG_RULE = 'Invalid project slug: use 1 to 60 characters, lowercase letters, digits and - only (the project name may be too long)'
+
 export function isValidTenantSlug(slug: unknown): slug is string {
   return typeof slug === 'string' && /^[a-z0-9-]{1,60}$/.test(slug)
 }
 
 function requireSlug(slug: unknown): string {
-  if (!isValidTenantSlug(slug)) throw new ExternalDbConfigError('Invalid project slug')
+  if (!isValidTenantSlug(slug)) throw new ExternalDbConfigError(SLUG_RULE)
   return slug
 }
 
