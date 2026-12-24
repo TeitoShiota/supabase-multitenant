@@ -186,28 +186,54 @@ function hasActiveKey(block: string, key: string): boolean {
 }
 
 /**
+ * The children of the auth service's `environment:` key: where they start and end in the file, their
+ * text and the key's indent. Everything else in the service (`labels`, `x-*` fields, `build`) is not
+ * what the container gets as environment, so detection, re-pointing and safety checks stop here.
+ * Blank and comment lines never end the block.
+ */
+function authEnvironmentBlock(
+  composeContent: string
+): { start: number; end: number; text: string; keyIndent: string; serviceIndent: string } | null {
+  const found = authServiceBlock(composeContent)
+  if (!found) return null
+  const match = authEnvironmentMatch(found.block)
+  if (!match) return null
+  const start = found.start + (match.index ?? 0) + match[0].length
+  let end = composeContent.length
+  let offset = 0
+  const lines = composeContent.slice(start, found.end).split('\n')
+  for (const line of lines) {
+    const content = line.trim()
+    if (offset > 0 && content !== '' && !content.startsWith('#') && /^[ \t]*/.exec(line)![0].length <= match[1].length) {
+      end = start + offset - 1
+      break
+    }
+    offset += line.length + 1
+  }
+  end = Math.min(end, found.end)
+  return { start, end, text: composeContent.slice(start, end), keyIndent: match[1], serviceIndent: found.serviceIndent }
+}
+
+/**
  * Add the keys that have no active line in the `environment:` block of the `auth` service (a
- * commented-out line counts as missing). Only that block is touched. A map block gets `KEY: value`
- * lines, a list block (`- KEY=value`) gets list items: mixing the two makes the file invalid YAML.
+ * commented-out line counts as missing). Only that block is read and touched: a key of the same name
+ * in an `x-*` field or in `labels` is not environment. A map block gets `KEY: value` lines, a list
+ * block (`- KEY=value`) gets list items: mixing the two makes the file invalid YAML.
  */
 function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string]>): string {
-  const found = authServiceBlock(composeContent)
-  if (!found) return composeContent
-  const { start: blockStart, block } = found
+  const env = authEnvironmentBlock(composeContent)
+  if (!env) return composeContent // not a GoTrue block we understand; leave it alone
 
-  const environmentMatch = authEnvironmentMatch(block)
-  if (!environmentMatch) return composeContent // not a GoTrue block we understand; leave it alone
-
-  const missing = wanted.filter(([key]) => !hasActiveKey(block, key))
+  const missing = wanted.filter(([key]) => !hasActiveKey(env.text, key))
   if (missing.length === 0) return composeContent
 
-  const at = blockStart + (environmentMatch.index ?? 0) + environmentMatch[0].length
+  const at = env.start
   // New lines go in like the existing children of `environment:`. An empty block indents one step
   // (the file's own service indent) deeper than the key: a guessed 2 spaces breaks 4-space files.
   const firstChild = composeContent.slice(at).match(/\n([ \t]*)([^\s#][^\n]*)/)
-  const hasChildren = firstChild !== null && firstChild[1].length > environmentMatch[1].length
+  const hasChildren = firstChild !== null && firstChild[1].length > env.keyIndent.length
   const isList = hasChildren && /^-[ \t]/.test(firstChild[2])
-  const keyIndent = hasChildren ? firstChild[1] : `${environmentMatch[1]}${found.serviceIndent}`
+  const keyIndent = hasChildren ? firstChild[1] : `${env.keyIndent}${env.serviceIndent}`
   const inserted = missing
     .map(([key, value]) => (isList ? `\n${keyIndent}- ${key}=${value}` : `\n${keyIndent}${key}: ${value}`))
     .join('')
@@ -350,10 +376,10 @@ export function mfaEnvEntries(settings: MfaSettings, only?: readonly (keyof MfaS
  * Other MFA settings (expiry durations, WebAuthn) and other services are left alone.
  */
 export function ensureAuthMfaEnv(composeContent: string): string {
-  const found = authServiceBlock(composeContent)
-  if (!found) return composeContent
-  const { block } = repointMfa(found.block)
-  const repointed = composeContent.slice(0, found.start) + block + composeContent.slice(found.end)
+  const env = authEnvironmentBlock(composeContent)
+  if (!env) return composeContent
+  const { block } = repointMfa(env.text)
+  const repointed = composeContent.slice(0, env.start) + block + composeContent.slice(env.end)
   return addMissingAuthEnv(
     repointed,
     Object.values(mfaKeys).map((key): [string, string] => [key, mfaComposeValue(key, key.replace(/^GOTRUE_/, ''))])
@@ -377,8 +403,8 @@ export function mfaComposeStructureProblem(composeContent: string): string | nul
 
 /** Managed MFA keys whose line in the auth service the panel cannot safely re-point; saving would be ignored. */
 export function mfaComposeBlockers(composeContent: string): string[] {
-  const found = authServiceBlock(composeContent)
-  return found ? repointMfa(found.block).blocked : []
+  const env = authEnvironmentBlock(composeContent)
+  return env ? repointMfa(env.text).blocked : []
 }
 
 const MFA_LINE = /^([ \t]*)(-[ \t]+)?(["']?)([A-Z0-9_]+)(?:\3:|=)[ \t]*(.*?)[ \t]*$/
@@ -422,10 +448,26 @@ function lineReadsPanelVariable(line: string, key: string): boolean {
 function repointMfa(block: string): { block: string; blocked: string[] } {
   const managed = new Set<string>(Object.values(mfaKeys))
   const blocked: string[] = []
-  const lines = block.split('\n').map((line) => {
+  const all = block.split('\n')
+  const indentOf = (l: string) => /^[ \t]*/.exec(l)![0].length
+  /** YAML folds a plain scalar over deeper lines: `KEY:` then `5` below it is one value on two lines. */
+  const continues = (i: number) => {
+    for (let j = i + 1; j < all.length; j++) {
+      const t = all[j].trim()
+      if (t === '' || t.startsWith('#')) continue
+      return indentOf(all[j]) > indentOf(all[i])
+    }
+    return false
+  }
+  const lines = all.map((line, i) => {
     const m = MFA_LINE.exec(line)
     if (!m || line.trimStart().startsWith('#') || !managed.has(m[4])) return line
     const [, indent, dash = '', , key, rawValue] = m
+    if (continues(i)) {
+      // A value spread over several lines can't be wrapped on its first line without changing it.
+      blocked.push(key)
+      return line
+    }
     if (lineReadsPanelVariable(line, key)) return line // already reads the panel's variable
     const old = unquote(rawValue.replace(/^(["'])(.*)\1(?:[ \t]+#.*)?$/, '$1$2$1'))
     // A comment, a YAML tag/anchor/block scalar or flow value can't be wrapped without changing meaning.
