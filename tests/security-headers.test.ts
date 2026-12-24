@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { describe, expect, it } from 'vitest'
+import { SESSION_COOKIE_NAME } from '../src/lib/session-cookie'
 
 const require = createRequire(import.meta.url)
 const root = join(__dirname, '..')
@@ -92,7 +93,21 @@ describe('security headers (next.config.js)', () => {
   it("keeps the panel's CSP off Studio, which the gateway proxies and which ships its own", async () => {
     const holders = (await rules()).filter((r) => r.headers.some((h) => h.key === 'Content-Security-Policy'))
     expect(holders.length).toBeGreaterThan(0)
-    for (const r of holders) expect(JSON.stringify(r.missing ?? [])).toMatch(/x-studio-gateway/i)
+    // Every CSP rule is either off for x-studio-gateway requests, or only on for those that carry no
+    // session (middleware.ts rewrites only requests with the session cookie into Studio).
+    for (const r of holders) {
+      const off = /x-studio-gateway/i.test(JSON.stringify(r.missing ?? []))
+      const signedOutOnly =
+        /x-studio-gateway/i.test(JSON.stringify(r.has ?? [])) &&
+        JSON.stringify(r.missing ?? []).includes(SESSION_COOKIE_NAME)
+      expect(off || signedOutOnly, JSON.stringify(r)).toBe(true)
+    }
+  })
+
+  it('pins the cookie name in next.config.js to the one the middleware reads', () => {
+    expect(readFileSync(join(root, 'next.config.js'), 'utf8')).toContain(
+      `const SESSION_COOKIE_NAME = '${SESSION_COOKIE_NAME}'`,
+    )
   })
 
   it('denies framing on every path, the Studio host included (no has/missing condition)', async () => {

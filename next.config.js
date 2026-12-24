@@ -10,12 +10,18 @@
  * register pages are also served on the Studio host, so framing must stay denied there too.
  *
  * Panel pages only: a Content-Security-Policy. Studio ships its own scripts and policy, so the
- * /gateway/studio/ subtree and requests carrying x-studio-gateway are excluded from that one rule.
+ * /gateway/studio/ subtree is excluded, and so are Studio responses on a project's Studio host: a
+ * request there carries x-studio-gateway AND the session cookie (middleware.ts rewrites only those
+ * into Studio). A signed-out visitor on the Studio host is served the panel's own sign-in pages,
+ * which get the panel CSP like on the panel host. SESSION_COOKIE_NAME is duplicated here because
+ * this file cannot import the TS module; a test pins the two together.
  *
  * script-src keeps 'unsafe-inline' because Next injects inline bootstrap scripts and the root layout
  * sets the theme before paint; a nonce would force every page to render dynamically. Everything else
  * stays locked to the origin. 'unsafe-eval' is development only (React refresh).
  */
+const SESSION_COOKIE_NAME = 'smbt-session'
+
 function securityHeaders() {
   const dev = process.env.NODE_ENV !== 'production'
   const csp = [
@@ -44,6 +50,13 @@ function securityHeaders() {
       // Anchored: /gateway/studiox and /gateway/studio-foo are panel paths and keep the CSP.
       source: '/((?!gateway/studio(?:/|$)).*)',
       missing: [{ type: 'header', key: 'x-studio-gateway' }],
+      headers: [{ key: 'Content-Security-Policy', value: csp }],
+    },
+    {
+      // Studio host without a session: the panel's sign-in form, not Studio.
+      source: '/((?!gateway/studio(?:/|$)).*)',
+      has: [{ type: 'header', key: 'x-studio-gateway' }],
+      missing: [{ type: 'cookie', key: SESSION_COOKIE_NAME, value: '.+' }],
       headers: [{ key: 'Content-Security-Policy', value: csp }],
     },
   ]
