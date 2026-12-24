@@ -275,6 +275,35 @@ echo "Access: http://${SERVER_IP}:3000"
 
 ---
 
+## 🛡️ Tenant isolation suite (audit evidence)
+
+`npm run test:isolation` proves that one organization cannot reach another's projects, keys,
+backups, members, roles, invitations or audit log, and (data plane) that one tenant's credentials
+do not open another tenant.
+
+**Control plane** (`tests/isolation/`): runs the real route handlers against a real Postgres with
+only the session and the host shell/Docker/network replaced. The route list is read from
+`src/app/**/route.ts`; `coverage.test.ts` fails when a route+method is missing from
+`tests/isolation/manifest.ts`, so a new route cannot ship untested. Every guarded route is attacked
+as the victim's neighbour (anonymous, no org, the other org's roles, the same org's roles below the
+needed permission, every unusable API-token shape), directly and with identifiers swapped in. A
+refusal must change no row, make no shell/Docker/network call and leak no byte of the other tenant.
+A route that is known to be open is marked `knownGap` in the manifest: it is reported as an open
+gap in the report, and fails the day it is fixed so the marker has to be removed.
+
+```bash
+docker run -d --name smt-iso-pg -e POSTGRES_PASSWORD=<throwaway> -e POSTGRES_DB=smt_iso -p 127.0.0.1:55439:5432 postgres:16-alpine
+export ISOLATION_DATABASE_URL=postgresql://postgres:<throwaway>@127.0.0.1:55439/smt_iso
+DATABASE_URL=$ISOLATION_DATABASE_URL npx prisma db push --skip-generate
+npm run test:isolation        # writes reports/isolation/<date>.json and .xml
+```
+
+The suite truncates every table, so it refuses to start unless `ISOLATION_DATABASE_URL` is set
+(never the ambient `DATABASE_URL`) and the database name contains `iso`, `isolation`, `test`,
+`throwaway` or `tmp`. `npm test` does not run it.
+
+---
+
 ## 🔧 Troubleshooting
 
 ### Container won't start

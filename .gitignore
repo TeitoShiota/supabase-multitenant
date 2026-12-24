@@ -54,3 +54,6 @@ next-env.d.ts
 .pi/
 # Python bytecode from the scripts/ helpers
 scripts/__pycache__/
+
+# Tenant isolation reports are CI artifacts (audit evidence), not source
+/reports/
