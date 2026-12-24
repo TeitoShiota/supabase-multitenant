@@ -1,0 +1,40 @@
+---
+- name: Require the target and its host key
+  ansible.builtin.assert:
+    that:
+      - smt_backup_target_host is match('^[A-Za-z0-9][A-Za-z0-9.-]*$')
+      - smt_backup_known_hosts_line | length > 0
+      - smt_backup_key_src | length > 0
+
+- name: Config directory
+  ansible.builtin.file:
+    path: "{{ smt_backup_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Private key (from the controller's secret-store file; never logged)
+  ansible.builtin.copy:
+    src: "{{ smt_backup_key_src }}"
+    dest: "{{ smt_backup_config_dir }}/backup_ed25519"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Known hosts (the target's host key, verified on every copy)
+  ansible.builtin.copy:
+    content: "{{ smt_backup_known_hosts_line }}\n"
+    dest: "{{ smt_backup_config_dir }}/backup_known_hosts"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Env file the panel container loads
+  ansible.builtin.template:
+    src: backup-offsite.env.j2
+    dest: "{{ smt_backup_env_file }}"
+    owner: root
+    group: root
+    mode: "0640"

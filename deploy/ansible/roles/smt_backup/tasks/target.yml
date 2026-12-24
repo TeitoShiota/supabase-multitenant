@@ -1,0 +1,31 @@
+---
+- name: Require the source key and address
+  ansible.builtin.assert:
+    that:
+      - smt_backup_authorized_pubkey is match('^ssh-ed25519 [A-Za-z0-9+/=]+( [^\s"]*)?$')
+      - smt_backup_source_ip is match('^[0-9a-fA-F:.]+$')
+
+- name: Backup user (no password, no shell login beyond the forced command)
+  ansible.builtin.user:
+    name: "{{ smt_backup_user }}"
+    password: "!"
+    shell: /bin/sh
+    create_home: true
+    home: "/var/lib/{{ smt_backup_user }}"
+    system: true
+
+- name: Backup directory, owner-only
+  ansible.builtin.file:
+    path: "{{ smt_backup_target_dir }}"
+    state: directory
+    owner: "{{ smt_backup_user }}"
+    group: "{{ smt_backup_user }}"
+    mode: "0700"
+
+- name: Key locked to write-only rsync into one directory, from one address
+  ansible.posix.authorized_key:
+    user: "{{ smt_backup_user }}"
+    key: "{{ smt_backup_authorized_pubkey }}"
+    exclusive: true
+    key_options: >-
+      restrict,from="{{ smt_backup_source_ip }}",command="{{ smt_backup_rrsync }} -wo {{ smt_backup_target_dir }}"
