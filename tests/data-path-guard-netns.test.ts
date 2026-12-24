@@ -43,13 +43,19 @@ describe('the daemon answer must agree with this process\'s own mounts', () => {
     expect((await checkDataPath(d)).status).toBe('unverified')
   })
 
-  it('a tmpfs on DATA_PATH itself or above it is a mismatch', async () => {
-    for (const t of ['/srv/smt', '/srv']) {
-      const a = { Mounts: [bind('/srv/smt', '/srv/smt')], HostConfig: { Tmpfs: { [t]: 'size=1m' } } }
-      const r = await checkDataPath(deps(a, mountinfoFor(ID, a)))
-      expect(r.status).toBe('mismatch')
-      expect(r.message).toContain(t)
-    }
+  it('a tmpfs on DATA_PATH itself is a mismatch', async () => {
+    const a = { Mounts: [bind('/srv/smt', '/srv/smt')], HostConfig: { Tmpfs: { '/srv/smt': 'size=1m' } } }
+    const r = await checkDataPath(deps(a, mountinfoFor(ID, a)))
+    expect(r.status).toBe('mismatch')
+    expect(r.message).toContain('/srv/smt')
+  })
+
+  it('a tmpfs above DATA_PATH with no more specific bind on it is a mismatch', async () => {
+    // (a same-path bind ON DATA_PATH sits on top of an ancestor tmpfs and is fine: data-path-guard-r3)
+    const a = { Mounts: [], HostConfig: { Tmpfs: { '/srv': 'size=1m' } } }
+    const r = await checkDataPath(deps(a, mountinfoFor(ID, a)))
+    expect(r.status).toBe('mismatch')
+    expect(r.message).toContain('/srv')
   })
 
   it('a malformed Tmpfs value (array, string) is ignored, not a crash', async () => {

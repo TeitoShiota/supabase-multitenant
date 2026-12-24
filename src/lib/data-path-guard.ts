@@ -34,6 +34,9 @@ export interface InspectedMount {
 }
 
 export interface InspectedContainer {
+  Name?: string
+  /** Overlay layer paths on the host; `UpperDir` is the container's writable layer. */
+  GraphDriver?: { Data?: { UpperDir?: string } | null } | null
   Mounts?: InspectedMount[]
   /** `--tmpfs` / compose `tmpfs:` are listed here, NOT in `Mounts`. */
   HostConfig?: { Tmpfs?: Record<string, string> | null }
@@ -105,16 +108,50 @@ function isRuntimeMount(p: string): boolean {
   return OWN_CONTAINER_FILES.has(p) || ['/proc', '/sys', '/dev'].some((d) => isUnder(p, d))
 }
 
-/** Mount points in /proc/self/mountinfo (field 5, octal-escaped), without the root mount. */
-function mountPointsOf(mountinfo: string): string[] {
-  const points: string[] = []
+interface OwnMount {
+  id: string
+  parent: string
+  /** Field 4: the path of the mount inside its source filesystem. */
+  root: string
+  point: string
+}
+
+/** Mounts in /proc/self/mountinfo (ids, root, mount point; octal escapes decoded), without the root mount. */
+function parseMounts(mountinfo: string): OwnMount[] {
+  const mounts: OwnMount[] = []
+  const decode = (f: string) => norm(f.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8))))
   for (const line of mountinfo.split('\n')) {
-    const field = line.split(' ')[4]
+    const fields = line.split(' ')
+    const field = fields[4]
     if (!field || !field.startsWith('/')) continue
-    const point = norm(field.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8))))
-    if (point !== '/') points.push(point)
+    const point = decode(field)
+    if (point !== '/') mounts.push({ id: fields[0], parent: fields[1], root: decode(fields[3] || '/'), point })
   }
-  return points
+  return mounts
+}
+
+/** `upperdir=` of the root overlay in /proc/self/mountinfo: the host path of this container's writable layer. */
+function rootUpperDir(mountinfo: string): string | null {
+  for (const line of mountinfo.split('\n')) {
+    const fields = line.split(' ')
+    if (fields[4] !== '/') continue
+    const m = /(?:^|[ ,])upperdir=([^, ]+)/.exec(line.slice(line.indexOf(' - ')))
+    if (m) return norm(m[1].replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8))))
+  }
+  return null
+}
+
+/**
+ * Can the host path `source` and the in-filesystem path `root` be the same directory? `root` is
+ * relative to the filesystem the bind came from, `source` is a full host path, so one must end with
+ * the other (whole segments): `/smt` on its own disk mounted at `/srv`, `/@/srv/smt` on a btrfs
+ * subvolume. Two unrelated directories (`/srv/other` vs `/srv/smt`) fail.
+ */
+function sameDirectory(root: string, source: string): boolean {
+  const a = norm(root)
+  const b = norm(source)
+  const endsWith = (long: string, short: string) => short === '/' || long === short || long.endsWith(short)
+  return endsWith(a, b) || endsWith(b, a)
 }
 
 /** Absolute, normalised, no trailing slash. */
@@ -184,7 +221,6 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
   const tmpfsRaw = container?.HostConfig?.Tmpfs
   const tmpfsPaths =
     tmpfsRaw && typeof tmpfsRaw === 'object' && !Array.isArray(tmpfsRaw) ? Object.keys(tmpfsRaw).map(norm) : []
-  const tmpfsHit = tmpfsPaths.find((t) => isUnder(t, dataPath) || isUnder(dataPath, t))
 
   const raw = container?.Mounts
   if (!Array.isArray(raw)) return unverified('the Docker API answer has no Mounts list')
@@ -199,14 +235,28 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
   // 0. Is this the container we are running in? The id comes from /etc/hostname etc., which a
   //    container in another container's network namespace (`network_mode: container:<x>`) shares with
   //    that container. Judging someone else's mounts would refuse a correct panel or pass a wrong
-  //    one, so the daemon's answer must agree with our own mount table around DATA_PATH.
-  const own = mountPointsOf(mountinfo)
-  if (own.length === 0) {
+  //    one, so the daemon's answer must agree with our own mount table around DATA_PATH, and the
+  //    container must be provably this one (see the identity check below).
+  const ownMounts = parseMounts(mountinfo)
+  if (ownMounts.length === 0) {
     return unverified("/proc/self/mountinfo is not readable, so the daemon's answer cannot be checked against this process")
   }
+  const own = ownMounts.map((m) => m.point)
   const near = (p: string) => isUnder(p, dataPath) || isUnder(dataPath, p)
-  const claimed = new Set([...mounts.map((m) => m.Destination), ...tmpfsPaths])
-  const unexplained = own.filter((p) => near(p) && !isRuntimeMount(p)).find((p) => !claimed.has(p))
+  const listed = new Set(mounts.map((m) => m.Destination))
+  const claimed = new Set([...listed, ...tmpfsPaths])
+  // A host submount below a listed bind (a backup disk, one dataset per project) rides along in the
+  // recursive bind: it is in our table but not in `Mounts`, and its parent chain leads to the bind.
+  const byId = new Map(ownMounts.map((m) => [m.id, m]))
+  const ridesAlong = (m: OwnMount): boolean => {
+    let cur = byId.get(m.parent)
+    for (let hops = 0; cur && hops < 64; hops++) {
+      if (listed.has(cur.point)) return true
+      cur = byId.get(cur.parent)
+    }
+    return false
+  }
+  const unexplained = ownMounts.find((m) => near(m.point) && !isRuntimeMount(m.point) && !claimed.has(m.point) && !ridesAlong(m))?.point
   const unseen = mounts.map((m) => m.Destination).find((d) => near(d) && !own.includes(d))
   if (unexplained || unseen) {
     return unverified(
@@ -216,12 +266,44 @@ export async function checkDataPath(deps: GuardDeps): Promise<GuardResult> {
         `which also shares /etc/hostname. Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
     )
   }
-  if (tmpfsHit) {
-    return mismatch(`${tmpfsHit} is a tmpfs mount, so its files live in memory inside the container and the host cannot see them`)
+
+  // 0b. Is the answer provably about THIS container? Mount points agreeing is not enough: a sidecar
+  //     can list the same points from other sources. Compare what we can see of the source side.
+  //     (1) the writable layer: our root overlay's upperdir must be the container's UpperDir;
+  //     (2) per bind: the directory inside its source filesystem (mountinfo field 4) must be the
+  //         one the daemon names as Source.
+  const upper = rootUpperDir(mountinfo)
+  const claimedUpper = container?.GraphDriver?.Data?.UpperDir
+  if (upper && typeof claimedUpper === 'string' && norm(claimedUpper) !== upper) {
+    return unverified(
+      `container ${id.slice(0, 12)} is not the container this process runs in (its writable layer is not ours); ` +
+        `this happens when the panel shares another container's network namespace (\`network_mode: container:<x>\`). ` +
+        `Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
+    )
+  }
+  for (const m of mounts) {
+    if (!near(m.Destination) || m.Type !== 'bind' || typeof m.Source !== 'string') continue
+    const here = ownMounts.find((o) => o.point === m.Destination)
+    if (here && !sameDirectory(here.root, m.Source)) {
+      return unverified(
+        `the Docker API answer for container ${id.slice(0, 12)} says ${m.Destination} comes from ${m.Source}, ` +
+          `but this process has it from ${here.root} of its source filesystem: it is a different container ` +
+          `(the panel shares another container's network namespace, \`network_mode: container:<x>\`?). ` +
+          `Set DATA_PATH_GUARD_DISABLED=1 only after checking the mounts yourself`
+      )
+    }
   }
 
   // 1. The mount that holds DATA_PATH: the most specific one whose destination covers it.
   const covering = mounts.filter((m) => isUnder(dataPath, m.Destination)).sort((a, b) => b.Destination.length - a.Destination.length)[0]
+
+  // A tmpfs at or below DATA_PATH keeps project files in RAM. One on an ANCESTOR only counts when no
+  // more specific mount covers DATA_PATH: a bind on top of it is what the host sees.
+  const shadowedByCovering = (t: string) => !!covering && covering.Destination !== t && isUnder(covering.Destination, t)
+  const tmpfsHit = tmpfsPaths.find((t) => isUnder(t, dataPath) || (isUnder(dataPath, t) && !shadowedByCovering(t)))
+  if (tmpfsHit) {
+    return mismatch(`${tmpfsHit} is a tmpfs mount, so its files live in memory inside the container and the host cannot see them`)
+  }
   if (!covering) {
     const sub = mounts.filter((m) => isUnder(m.Destination, dataPath)).map((m) => m.Destination)
     return mismatch(
