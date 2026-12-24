@@ -56,6 +56,7 @@ SMOKE_EMAIL=${SMT_AIL_SMOKE_EMAIL:-smoke@smt-ail.test}
 
 SECRETS="$DATA/.env"
 STATE="$DATA/state.env"
+IMAGES="$DATA/images"
 
 lock() {
   # One container-starting preview at a time on this host (disk is limited). The script holds the
@@ -78,6 +79,12 @@ control_plane_is_ours_or_die() {
   owners=$(control_plane_owners) || die "cannot list docker objects (is docker running?)"
   foreign=$(foreign_owners "$DATA" <<<"$owners")
   [ -z "$foreign" ] || die "the $SMT_AIL_PROJECT control plane on this host belongs to another data dir ($(tr '\n' ' ' <<<"$foreign")); use that SMT_AIL_DATA"
+}
+
+control_plane_has_owner() { # does any smt-ail object carry the label of <data dir>?
+  local owners
+  owners=$(control_plane_owners) || die "cannot list docker objects (is docker running?)"
+  awk -F'\t' -v d="$1" '$2 == d {found=1} END {exit !found}' <<<"$owners"
 }
 
 own_data_dir_or_die() {
@@ -117,6 +124,16 @@ write_state() {
     printf 'SMT_AIL_CORE_COMMIT=%s\n' "$core_commit"
   } >"$tmp"
   mv "$tmp" "$STATE"
+  # Every image an `up` started, so `down --purge` removes all of them, not only the last one.
+  [ ! -L "$IMAGES" ] || die "$IMAGES is a symlink"
+  printf '%s\n' "$image" >>"$IMAGES"
+}
+
+# Panel images to remove on purge: the current one plus every one listed in <data>/images, limited
+# to the tags `up` builds (a hand-edited list cannot name any other image), de-duplicated.
+harness_images() {
+  { state_get SMT_AIL_PANEL_IMAGE; [ ! -f "$IMAGES" ] || [ -L "$IMAGES" ] || cat -- "$IMAGES"; } \
+    | grep -xE 'ail/supabase-multitenant:[0-9a-f]{12}' | awk '!seen[$0]++' || true
 }
 
 ensure_secrets() {
@@ -193,6 +210,12 @@ wait_healthy() {
 
 cmd_up() {
   lock
+  # The image is tagged with HEAD and reused when it exists, so uncommitted changes would silently
+  # not be in the preview. Same rule as scripts/ail-build-image.sh, but checked before the cache.
+  if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=all)" ]; then
+    git -C "$REPO" status --short >&2
+    die "the working tree has uncommitted changes; commit first (the preview runs the image of HEAD)"
+  fi
   if docker inspect smbt-shared-gateway >/dev/null 2>&1; then
     # The panel rewrites and restarts this fixed-name container on every project change.
     die "a container named smbt-shared-gateway exists on this host; the preview panel would take it over"
@@ -220,6 +243,24 @@ cmd_up() {
 SMOKE_FAIL=0
 check() { # check <name> <ok:0|1> [detail]
   if [ "$2" = 0 ]; then printf 'PASS  %s%s\n' "$1" "${3:+ ($3)}"; else printf 'FAIL  %s%s\n' "$1" "${3:+ ($3)}"; SMOKE_FAIL=1; fi
+}
+# The name every smoke project gets; the panel derives the slug "<name>-<timestamp>" from it.
+SMOKE_PROJECT=ail-preview-smoke
+
+# delete_smoke_project <id> <slug> <check name>: DELETE through the panel API (needs the session
+# set up by cmd_smoke: C, base, work), then check that no container, volume or network is left.
+delete_smoke_project() {
+  local id=$1 slug=$2 name=$3 code left
+  [[ $id =~ ^[A-Za-z0-9_-]{1,64}$ ]] && [[ $slug =~ $SMT_AIL_TENANT_RE ]] \
+    || { check "$name" 1 "unexpected id/slug"; return 0; }
+  code=$("${C[@]}" --max-time 300 -o "$work/body" -w '%{http_code}' -X DELETE "$base/api/projects/$id")
+  left=$( {
+    docker ps -aq --filter "label=com.docker.compose.project=$slug"
+    docker volume ls -q --filter "label=com.docker.compose.project=$slug"
+    docker network ls -q --filter "label=com.docker.compose.project=$slug"
+  } | wc -l)
+  check "$name" "$([ "$code" = 200 ] && [ "$left" = 0 ]; echo $?)" \
+    "HTTP $code, $left docker objects left $(jq -r '.error // empty' "$work/body" 2>/dev/null | head -c 200)"
 }
 
 cmd_smoke() {
@@ -270,10 +311,19 @@ cmd_smoke() {
   check "sign in (session cookie set)" "$rc" "HTTP $code"
   [ "$SMOKE_FAIL" = 0 ] || exit 1
 
-  # 4. create + deploy a project
-  code=$(jq -n '{name: "smoke", description: "ail-preview smoke test"}' \
+  # 4. create + deploy a project. A smoke project left by an earlier run (failed, or kept with
+  #    SMT_AIL_SMOKE_KEEP=1) is deleted first, so repeated smokes never pile up tenant stacks. Only
+  #    projects with the smoke's own name and slug shape are touched, never a user's project.
+  local old_ids old id slug
+  old_ids=$("${C[@]}" "$base/api/projects" | jq -r --arg n "$SMOKE_PROJECT" \
+    '.projects[]? | select(.name == $n and (.slug | test("^" + $n + "-[0-9]+$"))) | "\(.id)\t\(.slug)"' 2>/dev/null || true)
+  while IFS=$'\t' read -r old slug; do
+    [ -n "$old" ] || continue
+    delete_smoke_project "$old" "$slug" "delete leftover smoke project $slug"
+  done <<<"$old_ids"
+  [ "$SMOKE_FAIL" = 0 ] || exit 1
+  code=$(jq -n --arg n "$SMOKE_PROJECT" '{name: $n, description: "ail-preview smoke test"}' \
     | "${C[@]}" --max-time 120 -o "$work/body" -w '%{http_code}' -H 'content-type: application/json' --data-binary @- "$base/api/projects")
-  local id slug
   id=$(jq -r '.project.id // empty' "$work/body" 2>/dev/null || true)
   slug=$(jq -r '.project.slug // empty' "$work/body" 2>/dev/null || true)
   check "create project" "$([ "$code" = 200 ] && [ -n "$id" ]; echo $?)" "HTTP $code ${slug:-$(jq -r '.error // empty' "$work/body" 2>/dev/null)}"
@@ -318,6 +368,12 @@ cmd_smoke() {
   is_login_redirect "${res%% *}" "${res#* }" && rc=0 || rc=$?
   check "Studio $studio -> 307 login" "$rc" "$res"
 
+  # 7. a green smoke deletes its project through the API (which also exercises project deletion);
+  #    a failed one keeps it for debugging, and the next smoke removes it.
+  if [ "$SMOKE_FAIL" = 0 ] && [ "${SMT_AIL_SMOKE_KEEP:-0}" != 1 ]; then
+    delete_smoke_project "$id" "$slug" "delete project $slug"
+  fi
+
   if [ "$SMOKE_FAIL" = 0 ]; then log "smoke: all green (project $slug)"; else log "smoke: FAILED"; fi
   return "$SMOKE_FAIL"
 }
@@ -350,6 +406,7 @@ cmd_down() {
   control_plane_is_ours_or_die
   # 2. Tenant stacks and the data dir are only acted on when the dir is the harness's own.
   local have_data=0 why
+  why=$(data_dir_path_ok "$DATA") || die "not acting on $DATA: $why"
   if [ -e "$DATA" ] || [ -L "$DATA" ]; then
     why=$(check_purge_target "$DATA") || die "not acting on $DATA: $why"
     have_data=1
@@ -357,6 +414,29 @@ cmd_down() {
   local -a tenant_list=()
   if [ "$have_data" = 1 ]; then
     mapfile -t tenant_list < <(tenants)
+  else
+    # The data dir is gone (deleted by hand), but stacks the panel started from it may still run.
+    # They are this preview's only if the control plane still carries this dir's label; otherwise
+    # nothing proves it, so name them and fail instead of reporting a clean host.
+    mapfile -t tenant_list < <(tenants)
+    if [ "${#tenant_list[@]}" -gt 0 ] && ! control_plane_has_owner "$DATA"; then
+      die "$DATA is gone, but stacks working under $DATA/projects still exist: ${tenant_list[*]}." \
+        "No $SMT_AIL_PROJECT object proves they are this preview's, so they are left alone. Remove each" \
+        "by hand: docker ps -aq --filter label=com.docker.compose.project=<name> | xargs -r docker rm -f," \
+        "then the same for 'docker volume ls -q' / 'docker network ls -q' with volume rm / network rm."
+    fi
+    [ "${#tenant_list[@]}" = 0 ] || log "$DATA is gone; its control plane still owns tenant stacks: ${tenant_list[*]}"
+  fi
+
+  # Panel images to remove on purge, read before anything is removed: the images list in the data
+  # dir, plus the image of the panel container labelled with this data dir (covers a deleted dir).
+  local -a images=()
+  if [ "$purge" = 1 ]; then
+    mapfile -t images < <( {
+      [ "$have_data" = 0 ] || harness_images
+      docker ps -a --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" \
+        --filter "label=ail.smt-preview.data=$DATA" --format '{{.Image}}'
+    } | grep -xE 'ail/supabase-multitenant:[0-9a-f]{12}' | awk '!seen[$0]++' || true)
   fi
 
   local p
@@ -380,8 +460,6 @@ cmd_down() {
   if [ "$purge" = 1 ]; then
     docker volume ls -q --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" | xargs -r docker volume rm >/dev/null
     docker network ls -q --filter "label=com.docker.compose.project=$SMT_AIL_PROJECT" | xargs -r docker network rm >/dev/null
-    local image
-    image=$(state_get SMT_AIL_PANEL_IMAGE)
     if [ "$have_data" = 1 ]; then
       # Re-check right before deleting (the dir could have changed while tenants were removed).
       why=$(check_purge_target "$DATA") || die "not purging $DATA: $why"
@@ -392,8 +470,11 @@ cmd_down() {
         -rf -- "/purge/$(basename "$DATA")"
       [ ! -e "$DATA" ] || die "$DATA still exists"
     fi
-    if [[ $image =~ ^ail/supabase-multitenant:[0-9a-f]{12}$ ]] && [ "${SMT_AIL_KEEP_IMAGE:-0}" != 1 ]; then
-      docker image rm "$image" >/dev/null 2>&1 && log "removed image $image" || true
+    if [ "${SMT_AIL_KEEP_IMAGE:-0}" != 1 ]; then
+      local image
+      for image in "${images[@]}"; do
+        docker image rm "$image" >/dev/null 2>&1 && log "removed image $image" || true
+      done
     fi
   fi
   log "down$([ "$purge" = 1 ] && echo ' --purge'): done"

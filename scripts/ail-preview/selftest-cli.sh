@@ -6,7 +6,6 @@
 # shellcheck disable=SC2016
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-P="$HERE/preview.sh"
 
 pass=0
 fail=0
@@ -19,7 +18,7 @@ tmp=$(realpath -- "$tmp")
 holder=""
 cleanup() {
   [ -z "$holder" ] || kill "$holder" 2>/dev/null || true
-  case "$tmp" in */ail-preview-cli.??????) rm -rf -- "$tmp" ;; esac
+  [ -n "${KEEP_TMP:-}" ] || case "$tmp" in */ail-preview-cli.??????) rm -rf -- "$tmp" ;; esac
 }
 trap cleanup EXIT
 
@@ -30,13 +29,20 @@ mkdir -p "$tmp/bin"
 cat >"$tmp/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'DOCKER %s\n' "$*" >>"$STUB_LOG"
+# A tenant the smoke curl stub deleted ($STUB_STATE/deleted-<project>) has no objects any more.
+gone() { [ -e "$STUB_STATE/deleted-$1" ]; }
+all="$*"
 case "$*" in
+  "inspect --format"*) for c in "${@:4}"; do printf '/%s running healthy\n' "$c"; done; exit 0 ;;
   inspect*) exit 1 ;;
   "image inspect"*) exit 0 ;;
+  *"--format {{.Image}}") [ -z "${STUB_PANEL_IMAGE:-}" ] || printf '%s\n' "$STUB_PANEL_IMAGE"; exit 0 ;;
   *ail.smt-preview.data*) [ -z "${STUB_OWNERS:-}" ] || printf 'obj\t%s\n' "$STUB_OWNERS"; exit 0 ;;
   "ps -a --format"*) [ -z "${STUB_PS:-}" ] || printf '%s\n' "$STUB_PS"; exit 0 ;;
-  "ps -aq --filter"*|"ps -q --filter"*) echo "cid-${*##*=}"; exit 0 ;;
-  "volume ls -q"*|"network ls -q"*) echo "obj-${*##*=}"; exit 0 ;;
+  "ps -aq --filter"*|"ps -q --filter"*) p=${all##*=}; gone "$p" || echo "cid-$p"; exit 0 ;;
+  "ps --filter"*" -q") p=${3##*=}; gone "$p" || echo "cid-$p"; exit 0 ;;
+  "ps --filter"*"--format"*) p=${3##*=}; gone "$p" || echo "$p-storage"; exit 0 ;;
+  "volume ls -q"*|"network ls -q"*) p=${all##*=}; gone "$p" || echo "obj-$p"; exit 0 ;;
   "run --rm -v "*)
     # the purge container: rm -rf <src>/<name>, only inside the test's temp dir
     src=${4%%:/purge}; name=${!#}; name=${name#/purge/}
@@ -46,11 +52,77 @@ case "$*" in
 esac
 STUB
 chmod +x "$tmp/bin/docker"
-# curl: nothing listens in a test, fail fast like a closed port (never reaches a real service)
-printf '#!/bin/sh\nexit 7\n' >"$tmp/bin/curl"
+# curl: nothing listens in a test, fail fast like a closed port (never reaches a real service).
+# With STUB_CURL=api it plays the panel API instead (projects kept in $STUB_STATE/projects as
+# "<id> <slug> <name>" lines); every call is logged to $STUB_STATE/curl.log as "<METHOD> <url>".
+cat >"$tmp/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+[ "${STUB_CURL:-}" = api ] || exit 7
+out="" fmt="" method="" jar="" url="" data=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift ;;
+    -w) fmt=$2; shift ;;
+    -X) method=$2; shift ;;
+    -c) jar=$2; shift ;;
+    -b|-H|--resolve|--max-time) shift ;;
+    --data-binary) data=1; shift ;;
+    http*) url=$1 ;;
+  esac
+  shift
+done
+in=""; [ "$data" = 0 ] || in=$(cat)
+[ -n "$method" ] || { [ "$data" = 1 ] && method=POST || method=GET; }
+printf '%s %s\n' "$method" "$url" >>"$STUB_STATE/curl.log"
+db="$STUB_STATE/projects"; touch "$db"
+code=200 redirect="" body='{}'
+path=/${url#https://*/}; path=/${path#/}
+case "$url" in http://127.0.0.1:*) path=/${url#http://127.0.0.1:*/} ;; esac
+case "$method $path" in
+  "GET /auth/login") body=login ;;
+  "GET /") code=307 redirect="${url%/}/auth/login?next=%2F" ;;   # the Studio host
+  "GET /api/health") ;;
+  "GET /api/auth/registration-status") body='{"registrationOpen":false}' ;;
+  "GET /api/auth/csrf") body='{"csrfToken":"t"}' ;;
+  "POST /api/auth/callback/credentials") printf 'h\tFALSE\t/\tTRUE\t0\tsmbt-session\tv\n' >>"$jar" ;;
+  "GET /api/projects")
+    body=$(awk 'BEGIN{printf "{\"projects\":["} {printf "%s{\"id\":\"%s\",\"slug\":\"%s\",\"name\":\"%s\"}", (NR>1?",":""), $1, $2, $3} END{printf "]}"}' "$db") ;;
+  "POST /api/projects")
+    n=$(($(cat "$STUB_STATE/counter" 2>/dev/null || echo 0) + 1)); echo "$n" >"$STUB_STATE/counter"
+    name=$(jq -r '.name // ""' <<<"$in" 2>/dev/null | tr -c 'A-Za-z0-9-\n' _)
+    printf 'id-%s %s-%s %s\n' "$n" "${name:-noname}" "$n" "${name:-noname}" >>"$db"
+    body="{\"project\":{\"id\":\"id-$n\",\"slug\":\"${name:-noname}-$n\"}}" ;;
+  "POST /api/projects/"*/deploy) body='{"success":true}' ;;
+  "GET /api/projects/"*/services) body='{"groups":[{"name":"core"},{"name":"storage"}]}' ;;
+  "POST /api/projects/"*/services) body='{"success":true,"started":["core","storage"]}' ;;
+  "DELETE /api/projects/"*)
+    id=${path#/api/projects/}
+    if [ -n "${STUB_DELETE_FAIL:-}" ]; then code=500 body='{"error":"boom"}'
+    elif grep -q "^$id " "$db"; then
+      : >"$STUB_STATE/deleted-$(awk -v i="$id" '$1==i {print $2}' "$db")"
+      awk -v i="$id" '$1!=i' "$db" >"$db.new"; mv "$db.new" "$db"; body='{"success":true}'
+    else code=404; fi ;;
+  *) code=404 ;;
+esac
+if [ -n "$out" ]; then [ "$out" = /dev/null ] || printf '%s' "$body" >"$out"; else printf '%s' "$body"; fi
+fmt=${fmt//'%{http_code}'/$code}; printf '%s' "${fmt//'%{redirect_url}'/$redirect}"
+STUB
 chmod +x "$tmp/bin/curl"
 export PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/docker.log" STUB_ROOT="$tmp" SMT_AIL_LOCK="$tmp/lock" \
-  SMT_AIL_LOCK_WAIT=1 SMT_AIL_HEALTH_WAIT=0
+  SMT_AIL_LOCK_WAIT=1 SMT_AIL_HEALTH_WAIT=0 STUB_STATE="$tmp/state"
+mkdir -p "$STUB_STATE"
+
+# preview.sh runs from a throwaway git repo holding a committed copy of the harness, so the tests do
+# not depend on the state of the real checkout (`up` refuses a working tree with uncommitted changes).
+REPO="$tmp/repo"
+mkdir -p "$REPO/scripts/ail-preview"
+cp "$HERE"/{preview.sh,lib.sh,compose.yml,Caddyfile} "$REPO/scripts/ail-preview/"
+gitc() { git -C "$REPO" -c user.email=t@t -c user.name=t -c commit.gpgsign=false "$@"; }
+gitc init -q
+gitc add -A
+gitc commit -qm base
+P="$REPO/scripts/ail-preview/preview.sh"
+
 export HOME="$tmp/home"
 mkdir -p "$HOME"
 run() { # run <args...> -> sets rc, out; resets the docker log first. README form: under flock.
@@ -190,6 +262,91 @@ eq "smoke refuses a tampered .env" 1 "$rc"
 eq "tampered .env was not sourced" no "$([ -e "$tmp/pwned" ] && echo yes || echo no)"
 SMT_AIL_DATA="$FRESH" run down
 eq "down with a tampered .env falls back to label-only, no compose" 0 "$(grep -c 'DOCKER compose' "$STUB_LOG" || true)"
+
+# === review round 2 ==============================================================================
+
+# --- R2#1: down --purge removes the image of EVERY up, not only the last ------------------------
+IMG="$tmp/img/data"
+SMT_AIL_DATA="$IMG" run up
+img1="ail/supabase-multitenant:$(gitc rev-parse --short=12 HEAD)"
+gitc commit -q --allow-empty -m second
+SMT_AIL_DATA="$IMG" run up
+img2="ail/supabase-multitenant:$(gitc rev-parse --short=12 HEAD)"
+eq "two ups on two commits gave two images" 1 "$([ "$img1" != "$img2" ] && echo 1)"
+SMT_AIL_DATA="$IMG" STUB_OWNERS="$IMG" SMT_AIL_KEEP_IMAGE=1 run down
+eq "plain down removes no image" 0 "$(calls_on 'image rm')"
+SMT_AIL_DATA="$IMG" STUB_OWNERS="$IMG" run down --purge
+eq "purge succeeds" 0 "$rc"
+eq "purge removes the image of the first up" 1 "$(calls_on "image rm $img1")"
+eq "purge removes the image of the second up" 1 "$(calls_on "image rm $img2")"
+eq "purge removes nothing else" 2 "$(calls_on 'image rm')"
+SMT_AIL_DATA="$IMG" run up
+SMT_AIL_DATA="$IMG" STUB_OWNERS="$IMG" SMT_AIL_KEEP_IMAGE=1 run down --purge
+eq "SMT_AIL_KEEP_IMAGE=1 keeps every image" 0 "$(calls_on 'image rm')"
+# a forged images list cannot make purge remove an arbitrary image
+SMT_AIL_DATA="$IMG" run up
+printf 'postgres:16-alpine\nail/supabase-multitenant:main-f62f372-nav\n' >>"$IMG/images"
+SMT_AIL_DATA="$IMG" STUB_OWNERS="$IMG" run down --purge
+eq "purge ignores images list lines that are not harness tags" 0 "$(calls_on 'image rm postgres\|image rm ail/supabase-multitenant:main')"
+
+# --- R2#2: data dir deleted by hand; its tenant stacks are not silently left behind --------------
+MISS="$tmp/miss/data"
+export STUB_PS=$'smoke-9\t'"$MISS/projects/smoke-9/docker"$'\ntms-prod-1\t/elsewhere/tms/docker'
+SMT_AIL_DATA="$MISS" STUB_OWNERS="$MISS" STUB_PANEL_IMAGE=ail/supabase-multitenant:0123456789ab run down --purge
+eq "missing dir, control plane labelled with it: purge succeeds" 0 "$rc"
+eq "missing dir, labelled: its tenant is removed" 1 "$(calls_on 'ps -aq --filter label=com.docker.compose.project=smoke-9')"
+eq "missing dir, labelled: its tenant volumes are removed" 1 "$(calls_on 'volume ls -q --filter label=com.docker.compose.project=smoke-9')"
+eq "missing dir: a stack working elsewhere is never touched" 0 "$(calls_on tms-prod-1)"
+eq "missing dir: the labelled panel container's image is removed" 1 "$(calls_on 'image rm ail/supabase-multitenant:0123456789ab')"
+SMT_AIL_DATA="$MISS" STUB_OWNERS="$MISS" run down
+eq "missing dir, labelled: plain down stops its tenant" 1 "$(calls_on 'ps -q --filter label=com.docker.compose.project=smoke-9')"
+for mode in "" --purge; do
+  # shellcheck disable=SC2086
+  SMT_AIL_DATA="$MISS" run down $mode
+  eq "missing dir, no labelled control plane: down $mode fails" 1 "$rc"
+  eq "missing dir, no labelled control plane: down $mode names the stack" 1 "$(grep -c 'smoke-9' <<<"$out" | awk '{print ($1>0)}')"
+  eq "missing dir, no labelled control plane: down $mode does not touch it" 0 "$(calls_on 'project=smoke-9')"
+done
+unset STUB_PS
+
+# --- R2#3: up refuses a working tree with uncommitted changes ------------------------------------
+DIRTY="$tmp/dirty/data"
+echo x >"$REPO/scripts/ail-preview/UNTRACKED.txt"
+SMT_AIL_DATA="$DIRTY" run up
+eq "up refuses an untracked file" 1 "$rc"
+eq "the error says to commit first" 1 "$(grep -c 'uncommitted changes' <<<"$out" || true)"
+eq "nothing created for a dirty tree" no "$([ -e "$DIRTY" ] && echo yes || echo no)"
+eq "no docker action for a dirty tree" 0 "$(destructive)"
+rm -f "$REPO/scripts/ail-preview/UNTRACKED.txt"
+printf '# local edit\n' >>"$REPO/scripts/ail-preview/compose.yml"
+SMT_AIL_DATA="$DIRTY" run up
+eq "up refuses a modified tracked file" 1 "$rc"
+eq "nothing created for a modified tracked file" no "$([ -e "$DIRTY" ] && echo yes || echo no)"
+gitc checkout -q -- scripts/ail-preview/compose.yml
+
+# --- R2#4: smoke leaves at most its own project, and deletes it when green ----------------------
+SM="$tmp/smoke/data"
+SMT_AIL_DATA="$SM" run up
+printf 'id-old ail-preview-smoke-0 ail-preview-smoke\n' >"$STUB_STATE/projects"   # left by an earlier failed smoke
+: >"$STUB_STATE/curl.log"
+STUB_CURL=api SMT_AIL_DATA="$SM" run smoke
+eq "smoke green against the stub API" 0 "$rc"; [ "$rc" = 0 ] || printf "%s\n" "$out" >&2
+eq "smoke deletes a leftover smoke project first" 1 "$(grep -c 'DELETE .*/api/projects/id-old$' "$STUB_STATE/curl.log" || true)"
+eq "smoke deletes the project it created" 1 "$(grep -c 'DELETE .*/api/projects/id-1$' "$STUB_STATE/curl.log" || true)"
+eq "no smoke project left after a green smoke" "" "$(cat "$STUB_STATE/projects")"
+eq "smoke checks the stack is gone" 1 "$(grep -c 'PASS  delete project ail-preview-smoke-1' <<<"$out" || true)"
+STUB_CURL=api SMT_AIL_DATA="$SM" run smoke
+eq "second smoke green" 0 "$rc"
+eq "second smoke leaves nothing either" "" "$(cat "$STUB_STATE/projects")"
+STUB_CURL=api SMT_AIL_DATA="$SM" SMT_AIL_SMOKE_KEEP=1 run smoke
+eq "SMT_AIL_SMOKE_KEEP=1: smoke green" 0 "$rc"
+eq "SMT_AIL_SMOKE_KEEP=1 keeps exactly one project" 1 "$(grep -c . "$STUB_STATE/projects")"
+STUB_CURL=api SMT_AIL_DATA="$SM" run smoke
+eq "next smoke replaces the kept one" "" "$(cat "$STUB_STATE/projects")"
+printf 'id-x other-1 smoke\n' >"$STUB_STATE/projects"   # a user's project that is merely named smoke
+STUB_CURL=api SMT_AIL_DATA="$SM" STUB_DELETE_FAIL=1 run smoke
+eq "a failed delete makes smoke fail" 1 "$rc"
+eq "smoke never deletes a project that is not its own" 0 "$(grep -c 'DELETE .*/api/projects/id-x$' "$STUB_STATE/curl.log" || true)"
 
 echo "selftest-cli: $pass passed, $fail failed"
 [ "$fail" = 0 ]
