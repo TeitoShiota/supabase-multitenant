@@ -453,6 +453,44 @@ export function resolveComposeValue(value: string, vars: Record<string, string>)
 }
 
 /**
+ * The variables a `.env` file defines, read the way compose reads it: an optional `export`, an inline
+ * ` # comment` after an unquoted or a quoted value, single quotes literal, double quotes with escapes,
+ * and `${VAR}` / `${VAR:-default}` interpolated against `base` and the lines above. CRLF line ends
+ * are accepted. This is the one reader for the variables the auth lines and `COMPOSE_FILE` are
+ * evaluated against, so the panel and compose cannot disagree about them.
+ */
+export function parseComposeEnvFile(text: string, base: Record<string, string> = {}): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*=[ \t]*(.*)$/.exec(line)
+    if (!m) continue
+    const rest = m[2]
+    const vars = { ...base, ...out }
+    let value: string
+    if (rest.startsWith("'")) {
+      const end = rest.indexOf("'", 1)
+      value = end < 0 ? rest.slice(1) : rest.slice(1, end)
+    } else if (rest.startsWith('"')) {
+      let end = 1
+      while (end < rest.length && rest[end] !== '"') end += rest[end] === '\\' ? 2 : 1
+      const body = rest.slice(1, end)
+      const interpolated = resolveComposeValue(body, vars) ?? body
+      value = interpolated.replace(/\\([nrt"\\])/g, (_, c: string) => ({ n: '\n', r: '\r', t: '\t' })[c] ?? c)
+    } else {
+      const raw = rest.replace(/(^| )#.*$/, '').trim()
+      value = resolveComposeValue(raw, vars) ?? raw
+    }
+    out[m[1]] = value
+  }
+  return out
+}
+
+/** Compose reads CRLF files like LF ones; the line-based readers here must not see the `\r`. */
+export function normaliseEol(text: string): string {
+  return text.replace(/\r\n/g, '\n')
+}
+
+/**
  * The MFA settings auth actually runs with. For each managed variable that has an active line in the
  * auth service's `environment:` block, that line's value is resolved the way compose does, against
  * `vars` (the project's `.env` over the panel's own environment). A variable with no line reads from
@@ -472,6 +510,12 @@ export function mfaViewFromCompose(
       const m = MFA_LINE.exec(line)
       if (!m || line.trimStart().startsWith('#') || !managed.has(m[4])) continue
       const key = m[4]
+      if (m[5] === '' && !m[2]) {
+        // A value-less `KEY:` hands auth whatever `.env` (or the panel process) has for KEY, or nothing.
+        delete derived[key.replace(/^GOTRUE_/, '')]
+        if (vars[key] === undefined) delete derived[key]
+        continue
+      }
       const unquoted = unquote(m[5].replace(/^(["'])(.*)\1(?:[ \t]+#.*)?$/, '$1$2$1'))
       const text = unquoted === null ? null : /^["']/.test(m[5]) ? unquoted : unquoted.replace(/[ \t]+#.*$/, '')
       const resolved = text === null ? null : resolveComposeValue(text, vars)

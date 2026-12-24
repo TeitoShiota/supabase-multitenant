@@ -10,7 +10,10 @@ import {
   ensureAuthProviderEnv,
   mfaEnvEntries,
   mfaKeys,
+  mfaView,
   mfaViewFromCompose,
+  normaliseEol,
+  parseComposeEnvFile,
   type MfaView,
   validateMfaInput,
   providerEnvEntries,
@@ -18,8 +21,10 @@ import {
   providerViews,
   validateProviderInput,
 } from '@/lib/auth-providers'
+import { effectiveServiceEnv } from '@/lib/compose-config'
 import { prisma } from '@/lib/db'
 import { mergeEnvFile } from '@/lib/env-file'
+import { writeSecretFile } from '@/lib/secret-file'
 import { getProjectsBasePath } from '@/lib/paths'
 import { recreateServices } from '@/lib/service-groups'
 
@@ -104,17 +109,6 @@ async function applyProvider(projectId: string, input: ProviderInput): Promise<S
   return { ok: true, providers, recreated }
 }
 
-/** `KEY=value` lines of a `.env` file, quotes stripped: the variables compose interpolates with. */
-function parseEnvText(text: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const line of text.split('\n')) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line)
-    if (!m) continue
-    out[m[1]] = m[2].replace(/^(["'])(.*)\1$/, '$2')
-  }
-  return out
-}
-
 async function readOptional(file: string): Promise<string | null> {
   try {
     return await fs.readFile(file, 'utf8')
@@ -124,12 +118,15 @@ async function readOptional(file: string): Promise<string | null> {
   }
 }
 
-/** The variables compose interpolates with: the panel process environment, the panel's records, and the `.env` file over both. */
-async function projectVars(dockerDir: string, recorded: Record<string, string>): Promise<Record<string, string>> {
+/**
+ * The variables compose interpolates with: the panel process environment, and the project's `.env`
+ * over it, read the way compose reads that file (inline comments, quotes, `${VAR}` inside it). The
+ * panel's database records are NOT here: compose never sees them, only what is written to `.env`.
+ */
+async function projectVars(dockerDir: string): Promise<Record<string, string>> {
   const text = await readOptional(path.join(dockerDir, '.env')).catch(() => null)
-  // composeEnv hands compose the panel's own environment minus the keys the project's .env defines.
   const panel = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined))
-  return { ...panel, ...recorded, ...(text === null ? {} : parseEnvText(text)) }
+  return { ...panel, ...(text === null ? {} : parseComposeEnvFile(text, panel)) }
 }
 
 const MANAGED_MFA_KEY = new RegExp(`\\b(${Object.values(mfaKeys).join('|')})\\b`)
@@ -178,8 +175,33 @@ export async function readMfa(projectId: string): Promise<MfaView | null> {
   const found = await projectEnv(projectId)
   if (!found) return null
   const dockerDir = path.join(getProjectsBasePath(), found.slug, 'docker')
-  const compose = await readOptional(path.join(dockerDir, 'docker-compose.yml')).catch(() => null)
-  return mfaViewFromCompose(compose, await projectVars(dockerDir, found.env)).view
+  const raw = await readOptional(path.join(dockerDir, 'docker-compose.yml')).catch(() => null)
+  const compose = raw === null ? null : normaliseEol(raw)
+  // Compose is the source of truth for what auth runs; the panel's own reading is the fallback.
+  const fallback = mfaViewFromCompose(compose, await projectVars(dockerDir)).view
+  const effective = await effectiveServiceEnv(dockerDir, 'auth')
+  return effective ? viewFromRendered(effective, fallback) : fallback
+}
+
+/**
+ * What auth runs, with compose as the source of truth for every variable it renders. A managed key
+ * compose does not render has no line yet: the save adds one reading the project variables, so the
+ * panel's own reading (`fallback`) stands for it.
+ */
+function viewFromRendered(rendered: Record<string, string>, fallback: MfaView): MfaView {
+  const has = (k: string) => rendered[k] !== undefined && rendered[k] !== ''
+  const got = mfaView(Object.fromEntries(Object.values(mfaKeys).flatMap((k) => (rendered[k] === undefined ? [] : [[k, rendered[k]]]))))
+  return {
+    totpEnrollEnabled: has(mfaKeys.totpEnroll) ? got.totpEnrollEnabled : fallback.totpEnrollEnabled,
+    totpVerifyEnabled: has(mfaKeys.totpVerify) ? got.totpVerifyEnabled : fallback.totpVerifyEnabled,
+    maxEnrolledFactors: has(mfaKeys.maxFactors) ? got.maxEnrolledFactors : fallback.maxEnrolledFactors,
+    phoneEnabled: has(mfaKeys.phoneEnroll) || has(mfaKeys.phoneVerify) ? got.phoneEnabled : fallback.phoneEnabled,
+  }
+}
+
+/** The settings of `want` that `got` (what compose renders for auth) does not match. */
+function mfaMismatch(got: MfaView, want: Partial<Record<keyof MfaView, unknown>>): string[] {
+  return (Object.keys(want) as (keyof MfaView)[]).filter((k) => got[k] !== want[k]).map(String)
 }
 
 export type SaveMfaResult =
@@ -216,10 +238,13 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
 
     // A project made before this feature has an auth service that would drop these variables.
     let compose: string | null = null
+    let crlf = false
     let vars: Record<string, string>
     try {
-      compose = await readOptional(composePath)
-      vars = await projectVars(dockerDir, found.env)
+      const rawCompose = await readOptional(composePath)
+      crlf = rawCompose !== null && rawCompose.includes('\r\n')
+      compose = rawCompose === null ? null : normaliseEol(rawCompose)
+      vars = await projectVars(dockerDir)
     } catch (err) {
       // No compose on disk: the recreate below finds no auth service and reports that.
       console.error('MFA save: cannot read the project files', (err as NodeJS.ErrnoException).code)
@@ -228,7 +253,10 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
 
     // What auth runs now, read the way compose reads it (defaults, hard-coded values), not just the panel's variables.
     const current = mfaViewFromCompose(compose, vars)
-    const checked = validateMfaInput(body, current.view)
+    // Compose itself, when it can be asked, decides what auth runs now (every file, `.env` quirk, tag).
+    const running = await effectiveServiceEnv(dockerDir, 'auth')
+    const currentView = running ? viewFromRendered(running, current.view) : current.view
+    const checked = validateMfaInput(body, currentView)
     if (!checked.ok) return { ok: false, error: checked.error, status: 400 } as const
 
     // Only what the caller sent: a partial save must not rewrite settings it did not mention.
@@ -278,13 +306,54 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     }
 
     // Compose first: if it cannot be written nothing else has changed, and the save is refused.
+    const envPath = path.join(dockerDir, '.env')
+    const originalEnv = await readOptional(envPath).catch(() => null)
+    const originalCompose = compose === null ? null : crlf ? compose.replace(/\n/g, '\r\n') : compose
+    const restore = async () => {
+      try {
+        if (originalCompose !== null && ensured !== compose) await fs.writeFile(composePath, originalCompose)
+        if (originalEnv === null) await fs.rm(envPath, { force: true })
+        else await writeSecretFile(envPath, originalEnv)
+      } catch (err) {
+        console.error('MFA save: cannot restore the project files', (err as NodeJS.ErrnoException).code)
+      }
+    }
     if (compose !== null && ensured !== compose) {
       try {
-        await fs.writeFile(composePath, ensured as string)
+        await fs.writeFile(composePath, crlf ? (ensured as string).replace(/\n/g, '\r\n') : (ensured as string))
       } catch (err) {
         // Permissions or a full disk: auth would still drop the variables, so this is not a success.
         console.error('MFA save: cannot write docker-compose.yml', (err as NodeJS.ErrnoException).code)
         return { ok: false, status: 500, error: "Could not update the project's docker-compose.yml" } as const
+      }
+    }
+    try {
+      await mergeEnvFile(envPath, entries)
+    } catch (err) {
+      console.error('MFA save: cannot write .env', (err as NodeJS.ErrnoException).code)
+      await restore()
+      return { ok: false, status: 500, error: "Could not update the project's .env" } as const
+    }
+
+    // Post-condition, with compose as the source of truth: what it now renders for auth must be what
+    // was asked for. Any file, `.env` quirk or tag the panel's own reading missed shows up here, and
+    // the save is undone before auth is touched.
+    const rendered = await effectiveServiceEnv(dockerDir, 'auth')
+    {
+      // Compose cannot be asked (docker missing, timeout): fail closed on the panel's own reading of the
+      // files it just wrote, so a save is never reported on the strength of nothing.
+      const got = rendered
+        ? viewFromRendered(rendered, checked.value as MfaView)
+        : mfaViewFromCompose(ensured, await projectVars(dockerDir)).view
+      const want = Object.fromEntries(sent.map((k) => [k, checked.value[k]]))
+      const bad = mfaMismatch(got, want)
+      if (bad.length > 0 || got.totpEnrollEnabled !== checked.value.totpEnrollEnabled && got.totpEnrollEnabled && !got.totpVerifyEnabled) {
+        await restore()
+        return {
+          ok: false,
+          status: 409,
+          error: `Compose would run auth with a different ${bad.join(', ') || 'TOTP verification'} than saved, so nothing was changed. Check this project's compose files and .env for another definition.`,
+        } as const
       }
     }
 
@@ -296,7 +365,6 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
         create: { projectId, key, value },
       })
     }
-    await mergeEnvFile(path.join(dockerDir, '.env'), entries)
 
     const recreated = await recreateServices(dockerDir, ['auth'])
     // Report what auth will run: the saved compose and variables, read back the way compose reads them.
