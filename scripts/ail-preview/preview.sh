@@ -185,7 +185,9 @@ build_image() {
     # The fork's one build path: git archive of a clean HEAD, tagged with its sha (it refuses a
     # dirty tree, so the tag always names exactly what is in the image).
     log "building $image from HEAD with scripts/ail-build-image.sh"
-    image=$("$REPO/scripts/ail-build-image.sh" HEAD | tail -n1) || die "image build failed"
+    # ail-build-image.sh resolves the repo from its cwd: run it inside $REPO, so an absolute-path
+    # call from anywhere (another checkout included) builds this checkout, the one checked above.
+    image=$(cd "$REPO" && "$REPO/scripts/ail-build-image.sh" HEAD | tail -n1) || die "image build failed"
     [ "$image" = "$(panel_image_for "$sha")" ] || die "build script returned unexpected tag '$image'"
   fi
   printf '%s\n' "$image"
@@ -216,6 +218,8 @@ cmd_up() {
     git -C "$REPO" status --short >&2
     die "the working tree has uncommitted changes; commit first (the preview runs the image of HEAD)"
   fi
+  # Checked before anything is created, so a broken checkout fails before seeding and pulling.
+  [ -x "$REPO/scripts/ail-build-image.sh" ] || die "$REPO/scripts/ail-build-image.sh is missing or not executable"
   if docker inspect smbt-shared-gateway >/dev/null 2>&1; then
     # The panel rewrites and restarts this fixed-name container on every project change.
     die "a container named smbt-shared-gateway exists on this host; the preview panel would take it over"

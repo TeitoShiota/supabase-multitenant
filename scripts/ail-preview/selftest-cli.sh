@@ -35,7 +35,7 @@ all="$*"
 case "$*" in
   "inspect --format"*) for c in "${@:4}"; do printf '/%s running healthy\n' "$c"; done; exit 0 ;;
   inspect*) exit 1 ;;
-  "image inspect"*) exit 0 ;;
+  "image inspect"*) [ -z "${STUB_NO_IMAGE:-}" ] || exit 1; exit 0 ;;
   *"--format {{.Image}}") [ -z "${STUB_PANEL_IMAGE:-}" ] || printf '%s\n' "$STUB_PANEL_IMAGE"; exit 0 ;;
   *ail.smt-preview.data*) [ -z "${STUB_OWNERS:-}" ] || printf 'obj\t%s\n' "$STUB_OWNERS"; exit 0 ;;
   "ps -a --format"*) [ -z "${STUB_PS:-}" ] || printf '%s\n' "$STUB_PS"; exit 0 ;;
@@ -117,6 +117,7 @@ mkdir -p "$STUB_STATE"
 REPO="$tmp/repo"
 mkdir -p "$REPO/scripts/ail-preview"
 cp "$HERE"/{preview.sh,lib.sh,compose.yml,Caddyfile} "$REPO/scripts/ail-preview/"
+cp "$HERE/../ail-build-image.sh" "$REPO/scripts/"
 gitc() { git -C "$REPO" -c user.email=t@t -c user.name=t -c commit.gpgsign=false "$@"; }
 gitc init -q
 gitc add -A
@@ -129,6 +130,13 @@ run() { # run <args...> -> sets rc, out; resets the docker log first. README for
   : >"$STUB_LOG"
   rc=0
   out=$(timeout 30 flock -w 5 "$SMT_AIL_LOCK" bash "$P" "$@" 2>&1) || rc=$?
+}
+run_in() { # run_in <cwd> <args...>: like run, but started from another working directory
+  local dir=$1
+  shift
+  : >"$STUB_LOG"
+  rc=0
+  out=$(cd "$dir" && timeout 30 flock -w 5 "$SMT_AIL_LOCK" bash "$P" "$@" 2>&1) || rc=$?
 }
 run_bare() { # same, without an outer lock (the script must take it itself)
   : >"$STUB_LOG"
@@ -347,6 +355,44 @@ printf 'id-x other-1 smoke\n' >"$STUB_STATE/projects"   # a user's project that 
 STUB_CURL=api SMT_AIL_DATA="$SM" STUB_DELETE_FAIL=1 run smoke
 eq "a failed delete makes smoke fail" 1 "$rc"
 eq "smoke never deletes a project that is not its own" 0 "$(grep -c 'DELETE .*/api/projects/id-x$' "$STUB_STATE/curl.log" || true)"
+
+# === review round 3 ==============================================================================
+
+# --- R3#1: up called by absolute path builds the script's own checkout, whatever the cwd ---------
+own="ail/supabase-multitenant:$(gitc rev-parse --short=12 HEAD)"
+built() { grep -c -- "DOCKER build .*-t $1 " "$STUB_LOG" || true; }
+CWD="$tmp/cwd/data"
+mkdir -p "$tmp/nogit"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$CWD" run_in "$tmp/nogit" up
+eq "up from a non-repo cwd succeeds" 0 "$rc"; [ "$rc" = 0 ] || printf "%s\n" "$out" >&2
+eq "up from a non-repo cwd builds the script's own HEAD" 1 "$(built "$own")"
+OTHER="$tmp/other"
+mkdir -p "$OTHER"
+git -C "$OTHER" init -q
+echo other >"$OTHER/f"
+git -C "$OTHER" add -A
+git -C "$OTHER" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm other
+other="ail/supabase-multitenant:$(git -C "$OTHER" rev-parse --short=12 HEAD)"
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$CWD" run_in "$OTHER" up
+eq "up from another checkout succeeds" 0 "$rc"; [ "$rc" = 0 ] || printf "%s\n" "$out" >&2
+eq "up from another checkout builds the script's own HEAD" 1 "$(built "$own")"
+eq "up from another checkout never builds that checkout" 0 "$(built "$other")"
+echo dirt >"$OTHER/untracked"   # the other checkout's state must not matter either
+SMT_AIL_HEALTH_WAIT=1 STUB_CURL=api STUB_NO_IMAGE=1 SMT_AIL_DATA="$CWD" run_in "$OTHER" up
+eq "a dirty other checkout as cwd does not block up" 0 "$rc"
+eq "and up still builds the script's own HEAD" 1 "$(built "$own")"
+# a checkout whose build script is not executable fails before anything is created
+gitc update-index --chmod=-x scripts/ail-build-image.sh
+chmod -x "$REPO/scripts/ail-build-image.sh"
+gitc commit -qm noexec
+NOX="$tmp/nox/data"
+STUB_NO_IMAGE=1 SMT_AIL_DATA="$NOX" run_in "$tmp/nogit" up
+eq "up refuses a missing/non-executable build script" 1 "$rc"
+eq "nothing created when the build script is unusable" no "$([ -e "$NOX" ] && echo yes || echo no)"
+eq "no docker action when the build script is unusable" 0 "$(destructive)"
+gitc update-index --chmod=+x scripts/ail-build-image.sh
+chmod +x "$REPO/scripts/ail-build-image.sh"
+gitc commit -qm exec
 
 echo "selftest-cli: $pass passed, $fail failed"
 [ "$fail" = 0 ]

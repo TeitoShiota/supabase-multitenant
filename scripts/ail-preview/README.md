@@ -40,8 +40,10 @@ it inherits instead of deadlocking.
 5. `up` refuses a working tree with uncommitted changes (tracked or untracked), before it looks at
    the image cache: the preview runs the image of `HEAD`, so local edits would silently not be in
    it. The panel image `ail/supabase-multitenant:<12-char HEAD sha>` is built by
-   `scripts/ail-build-image.sh` (git archive of HEAD).
-   An existing tag is reused; `SMT_AIL_REBUILD=1` forces a rebuild. Every image an `up` started
+   `scripts/ail-build-image.sh` (git archive of HEAD), run inside the checkout that holds
+   `preview.sh`. The caller's working directory does not matter: calling the script by absolute
+   path from `/` or from another checkout still previews this checkout. An existing tag is
+   reused; `SMT_AIL_REBUILD=1` forces a rebuild. Every image an `up` started
    is appended to `<data>/images`, so `down --purge` can remove all of them.
 6. Compose project `smt-ail` (`compose.yml`): `db`, `panel` on `127.0.0.1:3100`, `proxy` on
    `127.0.0.1:3543`. It does not collide with the live preview (`smt-preview`, 3000/3443). Every
