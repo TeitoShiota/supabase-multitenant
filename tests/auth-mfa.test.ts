@@ -43,8 +43,10 @@ describe('mfaKeys / mfaView', () => {
         GOTRUE_MFA_MAX_ENROLLED_FACTORS: '3; rm -rf /',
       })
     ).toMatchObject({ totpEnrollEnabled: true, maxEnrolledFactors: 10 })
-    expect(mfaView({ GOTRUE_MFA_MAX_ENROLLED_FACTORS: '0' }).maxEnrolledFactors).toBe(10)
-    expect(mfaView({ GOTRUE_MFA_MAX_ENROLLED_FACTORS: '99' }).maxEnrolledFactors).toBe(10)
+    // GoTrue runs whatever parses as a number, so the view reports that, not a made-up default.
+    expect(mfaView({ GOTRUE_MFA_MAX_ENROLLED_FACTORS: '0' }).maxEnrolledFactors).toBe(0)
+    expect(mfaView({ GOTRUE_MFA_MAX_ENROLLED_FACTORS: '20' }).maxEnrolledFactors).toBe(20)
+    expect(mfaView({ GOTRUE_MFA_MAX_ENROLLED_FACTORS: '99' }).maxEnrolledFactors).toBe(99)
   })
 
   it('shows whether phone MFA is on, but never offers to change it', () => {
@@ -173,14 +175,14 @@ describe('ensureAuthMfaEnv', () => {
     expect(ensureAuthMfaEnv(once)).toBe(once)
   })
 
-  it('leaves a hand-edited line alone', () => {
+  it('keeps a hand-set value as the fallback of the panel variable, so it still applies until the panel saves', () => {
     const edited = COMPOSE.replace(
       '      GOTRUE_API_HOST: 0.0.0.0',
       '      GOTRUE_API_HOST: 0.0.0.0\n      GOTRUE_MFA_TOTP_ENROLL_ENABLED: "false"'
     )
     const out = ensureAuthMfaEnv(edited)
     expect(out.match(/^\s*GOTRUE_MFA_TOTP_ENROLL_ENABLED:/gm)).toHaveLength(1)
-    expect(out).toContain('GOTRUE_MFA_TOTP_ENROLL_ENABLED: "false"')
+    expect(out).toContain('GOTRUE_MFA_TOTP_ENROLL_ENABLED: ${GOTRUE_MFA_TOTP_ENROLL_ENABLED:-false}')
   })
 
   it('re-points a line uncommented exactly as the upstream template says, so the panel setting reaches GoTrue', () => {

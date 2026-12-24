@@ -139,23 +139,35 @@ export function ensureAuthProviderEnv(composeContent: string): string {
   return addMissingAuthEnv(composeContent, wanted)
 }
 
-/**
- * Add `KEY: value` lines to the `environment:` block of the `auth` service for keys that have no
- * active line there (a commented-out line counts as missing). Only that block is touched.
- */
 /** The `auth:` service block of a compose file: where it starts, ends and its text. */
 function authServiceBlock(composeContent: string): { start: number; end: number; block: string } | null {
-  const serviceMatch = composeContent.match(/^([ \t]*)auth:[ \t]*$/m)
-  if (!serviceMatch) return null
+  // Only a key directly under `services:` is a service: `depends_on: { auth: ... }` is not.
+  const services = composeContent.match(/^services:[ \t]*$/m)
+  if (!services) return null
+  const afterServices = (services.index ?? 0) + services[0].length
+  const child = composeContent.slice(afterServices).match(/\n([ \t]+)[^\s#]/)
+  if (!child) return null
+  const serviceIndent = child[1]
 
-  const serviceIndent = serviceMatch[1]
-  const start = (serviceMatch.index ?? 0) + serviceMatch[0].length
+  const serviceMatch = new RegExp(`^${serviceIndent}auth:[ \\t]*$`, 'm').exec(composeContent.slice(afterServices))
+  if (!serviceMatch) return null
+  const start = afterServices + serviceMatch.index + serviceMatch[0].length
   const rest = composeContent.slice(start)
   const endMatch = rest.match(new RegExp(`\\n${serviceIndent}\\S|\\n\\S`))
   const end = endMatch?.index !== undefined ? start + endMatch.index : composeContent.length
   return { start, end, block: composeContent.slice(start, end) }
 }
 
+/** An active (not commented-out) line that sets `key`, in map (`KEY: v`) or list (`- KEY=v`) form. */
+function hasActiveKey(block: string, key: string): boolean {
+  return new RegExp(`^[ \\t]*(-[ \\t]+)?["']?${key}(?![A-Z0-9_])`, 'm').test(block)
+}
+
+/**
+ * Add the keys that have no active line in the `environment:` block of the `auth` service (a
+ * commented-out line counts as missing). Only that block is touched. A map block gets `KEY: value`
+ * lines, a list block (`- KEY=value`) gets list items: mixing the two makes the file invalid YAML.
+ */
 function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string]>): string {
   const found = authServiceBlock(composeContent)
   if (!found) return composeContent
@@ -164,15 +176,16 @@ function addMissingAuthEnv(composeContent: string, wanted: Array<[string, string
   const environmentMatch = block.match(/^([ \t]*)environment:[ \t]*$/m)
   if (!environmentMatch) return composeContent // not a GoTrue block we understand; leave it alone
 
-  const additions: string[] = []
-  for (const [key, value] of wanted) {
-    if (!new RegExp(`^[ \\t]*${key}:`, 'm').test(block)) additions.push(`${key}: ${value}`)
-  }
-  if (additions.length === 0) return composeContent
+  const missing = wanted.filter(([key]) => !hasActiveKey(block, key))
+  if (missing.length === 0) return composeContent
 
-  const keyIndent = `${environmentMatch[1]}  `
-  const inserted = additions.map((line) => `\n${keyIndent}${line}`).join('')
   const at = blockStart + (environmentMatch.index ?? 0) + environmentMatch[0].length
+  const firstChild = composeContent.slice(at).match(/\n([ \t]*)([^\s#][^\n]*)/)
+  const isList = firstChild !== null && firstChild[2].startsWith('-') && /^-[ \t]/.test(firstChild[2])
+  const keyIndent = isList ? firstChild[1] : `${environmentMatch[1]}  `
+  const inserted = missing
+    .map(([key, value]) => (isList ? `\n${keyIndent}- ${key}=${value}` : `\n${keyIndent}${key}: ${value}`))
+    .join('')
   return `${composeContent.slice(0, at)}${inserted}${composeContent.slice(at)}`
 }
 
@@ -228,10 +241,11 @@ function mfaRaw(env: Record<string, string>, key: string): string | undefined {
   return legacy === '' ? undefined : legacy
 }
 
+/** GoTrue reads the cap as a float64 (strconv.ParseFloat), so "3.0" runs as 3 and "20" runs as 20. */
 function readFactors(value: string | undefined): number {
-  if (value === undefined || !/^\d{1,2}$/.test(value)) return MFA_DEFAULTS.maxEnrolledFactors
+  if (value === undefined || !/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(value)) return MFA_DEFAULTS.maxEnrolledFactors
   const n = Number(value)
-  return n >= 1 && n <= MFA_MAX_FACTORS_LIMIT ? n : MFA_DEFAULTS.maxEnrolledFactors
+  return Number.isFinite(n) ? n : MFA_DEFAULTS.maxEnrolledFactors
 }
 
 /** The project's MFA settings from its environment; anything missing or malformed reads as the default. */
@@ -285,40 +299,85 @@ export function validateMfaInput(body: unknown, current: MfaSettings): MfaValida
   return { ok: true, value: next }
 }
 
-/** The `.env` entries for the settings. Phone MFA is deliberately absent: the compose default is off. */
-export function mfaEnvEntries(settings: MfaSettings): Record<string, string> {
-  return {
-    [mfaKeys.totpEnroll]: String(settings.totpEnrollEnabled),
-    [mfaKeys.totpVerify]: String(settings.totpVerifyEnabled),
-    [mfaKeys.maxFactors]: String(settings.maxEnrolledFactors),
+/**
+ * The `.env` entries for the settings, limited to `only` when given (a partial save writes only what
+ * it was sent). Phone MFA is deliberately absent: the compose default is off.
+ */
+export function mfaEnvEntries(settings: MfaSettings, only?: readonly (keyof MfaSettings)[]): Record<string, string> {
+  const all: Record<keyof MfaSettings, [string, string]> = {
+    totpEnrollEnabled: [mfaKeys.totpEnroll, String(settings.totpEnrollEnabled)],
+    totpVerifyEnabled: [mfaKeys.totpVerify, String(settings.totpVerifyEnabled)],
+    maxEnrolledFactors: [mfaKeys.maxFactors, String(settings.maxEnrolledFactors)],
   }
+  const names = only ?? (Object.keys(all) as (keyof MfaSettings)[])
+  return Object.fromEntries(names.map((n) => all[n]))
 }
 
 /**
  * Make the `auth` service of a project's compose pass the MFA variables through under their own
- * `GOTRUE_MFA_*` names, with GoTrue's defaults and phone MFA off. Idempotent; never overwrites a
- * hand-edited line.
+ * `GOTRUE_MFA_*` names, with GoTrue's defaults and phone MFA off. Idempotent.
  *
- * The one line it does rewrite is the stock template's `GOTRUE_MFA_X: ${MFA_X}` (once uncommented)
- * for the five variables the panel manages, inside the auth service only. That line reads a variable
- * the panel never writes, so the panel's setting would be ignored. The old variable stays as the
- * fallback, `${GOTRUE_MFA_X:-${MFA_X:-default}}`, so a value an operator set there keeps applying until
- * the panel saves its own. Other MFA settings (expiry durations, WebAuthn) are left alone.
+ * A line for one of the five managed variables inside the auth service that does not already read the
+ * panel's variable (`${GOTRUE_MFA_X...}`) is re-pointed at it, whatever its shape: the stock
+ * `${MFA_X}` (quoted or not), `${MFA_X:-d}`, or a hard-coded value. What the line said stays as the
+ * innermost fallback, `${GOTRUE_MFA_X:-<old>}`, so an operator's setting keeps applying until the
+ * panel saves its own. A line that cannot be re-pointed safely is reported by `mfaComposeBlockers`.
+ * Other MFA settings (expiry durations, WebAuthn) and other services are left alone.
  */
 export function ensureAuthMfaEnv(composeContent: string): string {
   const found = authServiceBlock(composeContent)
   if (!found) return composeContent
-  const managed = Object.values(mfaKeys).join('|')
-  const stockLine = new RegExp(`^([ \\t]+)(${managed}):[ \\t]*\\$\\{(MFA_[A-Z_]+)\\}[ \\t]*$`, 'gm')
-  const block = found.block.replace(
-    stockLine,
-    (_m, indent: string, key: string, legacy: string) => `${indent}${key}: ${mfaComposeValue(key, legacy)}`
-  )
-  const stock = composeContent.slice(0, found.start) + block + composeContent.slice(found.end)
+  const { block } = repointMfa(found.block)
+  const repointed = composeContent.slice(0, found.start) + block + composeContent.slice(found.end)
   return addMissingAuthEnv(
-    stock,
+    repointed,
     Object.values(mfaKeys).map((key): [string, string] => [key, mfaComposeValue(key, key.replace(/^GOTRUE_/, ''))])
   )
+}
+
+/** Managed MFA keys whose line in the auth service the panel cannot safely re-point; saving would be ignored. */
+export function mfaComposeBlockers(composeContent: string): string[] {
+  const found = authServiceBlock(composeContent)
+  return found ? repointMfa(found.block).blocked : []
+}
+
+const MFA_LINE = /^([ \t]*)(-[ \t]+)?(["']?)([A-Z0-9_]+)(?:\3:|=)[ \t]*(.*?)[ \t]*$/
+
+function unquote(value: string): string | null {
+  const m = /^(["'])(.*)\1$/.exec(value)
+  if (m) return m[2]
+  return /^["']/.test(value) ? null : value
+}
+
+function repointMfa(block: string): { block: string; blocked: string[] } {
+  const managed = new Set<string>(Object.values(mfaKeys))
+  const blocked: string[] = []
+  const lines = block.split('\n').map((line) => {
+    const m = MFA_LINE.exec(line)
+    if (!m || line.trimStart().startsWith('#') || !managed.has(m[4])) return line
+    const [, indent, dash = '', , key, rawValue] = m
+    if (rawValue.includes('${' + key)) return line // already reads the panel's variable
+    const old = unquote(rawValue.replace(/^(["'])(.*)\1(?:[ \t]+#.*)?$/, '$1$2$1'))
+    // A comment, a YAML tag/anchor/block scalar or flow value can't be wrapped without changing meaning.
+    if (old === null || /\s#|^[|>&*!\[{]/.test(old) || /^[|>&*!\[{]/.test(rawValue) || /[\s"'`]/.test(old)) {
+      blocked.push(key)
+      return line
+    }
+    let inner = old
+    const bare = /^\$\{(MFA_[A-Z_]+)\}$/.exec(old)
+    if (bare) inner = '${' + bare[1] + ':-' + mfaComposeDefault(key) + '}'
+    else if (old === '') inner = mfaComposeDefault(key)
+    const value = '${' + key + ':-' + inner + '}'
+    return dash ? `${indent}${dash}${key}=${value}` : `${indent}${key}: ${value}`
+  })
+  // Safety net: a managed key that is active but still does not read the panel's variable (a shape the
+  // line parser did not understand) would be saved and ignored, so it is reported, not skipped.
+  for (const key of managed) {
+    if (blocked.includes(key)) continue
+    const active = lines.filter((l) => !l.trimStart().startsWith('#') && hasActiveKey(l, key))
+    if (active.length > 0 && !active.some((l) => l.includes('${' + key))) blocked.push(key)
+  }
+  return { block: lines.join('\n'), blocked }
 }
 
 function mfaComposeValue(key: string, legacy: string): string {

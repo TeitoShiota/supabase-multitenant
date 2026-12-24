@@ -211,3 +211,23 @@ describe('MFA route authorisation', () => {
     expect(JSON.stringify(await res.json())).not.toContain('hunter2')
   })
 })
+
+describe('saveMfa with an auth line the panel cannot manage', () => {
+  it('refuses with 409 naming the key, and touches nothing', async () => {
+    const odd = COMPOSE.replace(
+      '      GOTRUE_API_HOST: 0.0.0.0',
+      '      GOTRUE_API_HOST: 0.0.0.0\n      GOTRUE_MFA_MAX_ENROLLED_FACTORS: [5]'
+    )
+    await fsp.writeFile(path.join(docker(), 'docker-compose.yml'), odd)
+    const envBefore = await fsp.readFile(path.join(docker(), '.env'), 'utf8')
+
+    const r = await saveMfa('p1', { maxEnrolledFactors: 3 })
+
+    expect(r).toMatchObject({ ok: false, status: 409 })
+    expect(r.ok === false && r.error).toMatch(/GOTRUE_MFA_MAX_ENROLLED_FACTORS/)
+    expect(await fsp.readFile(path.join(docker(), 'docker-compose.yml'), 'utf8')).toBe(odd)
+    expect(await fsp.readFile(path.join(docker(), '.env'), 'utf8')).toBe(envBefore)
+    expect(mocks.upsert).not.toHaveBeenCalled()
+    expect(mocks.recreate).not.toHaveBeenCalled()
+  })
+})

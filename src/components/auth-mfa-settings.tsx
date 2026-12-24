@@ -62,7 +62,9 @@ export function AuthMfaSettings({ projectId }: { projectId: string }) {
   }, [projectId])
 
   const maxNumber = Number(max)
-  const maxValid = /^\d{1,2}$/.test(max) && maxNumber >= 1 && maxNumber <= 10
+  // An operator may run a cap outside 1..10; it is only validated (and sent) when the user changes it.
+  const maxChanged = mfa !== null && max !== String(mfa.maxEnrolledFactors)
+  const maxValid = !maxChanged || (/^\d{1,2}$/.test(max) && maxNumber >= 1 && maxNumber <= 10)
   const mismatch = enroll && !verify
 
   async function save() {
@@ -76,7 +78,7 @@ export function AuthMfaSettings({ projectId }: { projectId: string }) {
         body: JSON.stringify({
           totpEnrollEnabled: enroll,
           totpVerifyEnabled: verify,
-          maxEnrolledFactors: maxNumber,
+          ...(maxChanged ? { maxEnrolledFactors: maxNumber } : {}),
         }),
       })
       const data = await response.json()

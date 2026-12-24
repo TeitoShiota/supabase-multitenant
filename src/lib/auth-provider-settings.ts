@@ -5,6 +5,7 @@ import {
   type ProviderInput,
   type ProviderView,
   ensureAuthMfaEnv,
+  mfaComposeBlockers,
   ensureAuthProviderEnv,
   mfaEnvEntries,
   mfaView,
@@ -128,6 +129,8 @@ function serialised<T>(projectId: string, task: () => Promise<T>): Promise<T> {
  * Change a project's MFA settings and recreate only its auth container. `body` is the raw request
  * body: it is validated here so every caller (panel route, platform route) applies the same rules.
  */
+const MFA_SETTING_KEYS = ['totpEnrollEnabled', 'totpVerifyEnabled', 'maxEnrolledFactors'] as const
+
 export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult> {
   return serialised(projectId, async () => {
     const found = await projectEnv(projectId)
@@ -136,7 +139,49 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     const checked = validateMfaInput(body, mfaView(found.env))
     if (!checked.ok) return { ok: false, error: checked.error, status: 400 } as const
 
-    const entries = mfaEnvEntries(checked.value)
+    // Only what the caller sent: a partial save must not rewrite settings it did not mention.
+    const sent = MFA_SETTING_KEYS.filter((k) => k in (body as Record<string, unknown>))
+    const entries = mfaEnvEntries(checked.value, sent)
+
+    const dockerDir = path.join(getProjectsBasePath(), found.slug, 'docker')
+    const composePath = path.join(dockerDir, 'docker-compose.yml')
+
+    // A project made before this feature has an auth service that would drop these variables.
+    let compose: string | null = null
+    try {
+      compose = await fs.readFile(composePath, 'utf8')
+    } catch (err) {
+      // No compose on disk: the recreate below finds no auth service and reports that.
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.error('MFA save: cannot read docker-compose.yml', (err as NodeJS.ErrnoException).code)
+        return { ok: false, status: 500, error: "Could not read the project's docker-compose.yml" } as const
+      }
+    }
+    let ensured = compose
+    if (compose !== null) {
+      const blockers = mfaComposeBlockers(compose)
+      if (blockers.length > 0) {
+        return {
+          ok: false,
+          status: 409,
+          error: `The auth service in this project's docker-compose.yml sets ${blockers.join(', ')} in a form the panel cannot manage. Make it read the panel's variable or remove the line, then save again.`,
+        } as const
+      }
+      ensured = ensureAuthMfaEnv(compose)
+    }
+
+    // Compose first: if it cannot be written nothing else has changed, and the save is refused.
+    if (compose !== null && ensured !== compose) {
+      try {
+        await fs.writeFile(composePath, ensured as string)
+      } catch (err) {
+        // Permissions or a full disk: auth would still drop the variables, so this is not a success.
+        console.error('MFA save: cannot write docker-compose.yml', (err as NodeJS.ErrnoException).code)
+        return { ok: false, status: 500, error: "Could not update the project's docker-compose.yml" } as const
+      }
+    }
+
+    // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
     for (const [key, value] of Object.entries(entries)) {
       await prisma.projectEnvVar.upsert({
         where: { projectId_key: { projectId, key } },
@@ -144,19 +189,7 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
         create: { projectId, key, value },
       })
     }
-
-    const dockerDir = path.join(getProjectsBasePath(), found.slug, 'docker')
     await mergeEnvFile(path.join(dockerDir, '.env'), entries)
-
-    // A project made before this feature has an auth service that would drop these variables.
-    const composePath = path.join(dockerDir, 'docker-compose.yml')
-    try {
-      const compose = await fs.readFile(composePath, 'utf8')
-      const ensured = ensureAuthMfaEnv(compose)
-      if (ensured !== compose) await fs.writeFile(composePath, ensured)
-    } catch {
-      // No compose on disk: the recreate below finds no auth service and reports that.
-    }
 
     const recreated = await recreateServices(dockerDir, ['auth'])
     return { ok: true, mfa: mfaView({ ...found.env, ...entries }), recreated } as const
