@@ -298,9 +298,18 @@ const SAFE_SIGNATURE_OIDS = new Set([
   '1.2.840.10045.4.3.2', // ecdsa-with-SHA256
   '1.2.840.10045.4.3.3', // ecdsa-with-SHA384
   '1.2.840.10045.4.3.4', // ecdsa-with-SHA512
-  '1.3.101.112', // Ed25519
-  '1.3.101.113', // Ed448
 ])
+// EdDSA is left off on purpose: the supabase CLI (Go crypto/tls) refuses an Ed25519 or Ed448 server
+// certificate, so a pooler serving one would break `supabase db push`.
+
+/** Extensions a server certificate may mark critical: keyUsage, subjectAltName, basicConstraints, extKeyUsage. */
+const KNOWN_CRITICAL_EXTENSIONS = new Set(['2.5.29.15', '2.5.29.17', '2.5.29.19', '2.5.29.37'])
+const OID_KEY_USAGE = '2.5.29.15'
+const OID_SERVER_AUTH = '1.3.6.1.5.5.7.3.1'
+const OID_ANY_EKU = '2.5.29.37.0'
+/** Curves every client in use (libpq/OpenSSL, Go) accepts for a server key. */
+const SAFE_CURVES = new Set(['prime256v1', 'secp384r1'])
+const MIN_RSA_BITS = 2048
 
 /** One DER element: its tag, where its content starts and where it ends. */
 function derElement(buf: Buffer, pos: number): { tag: number; start: number; end: number } {
@@ -319,16 +328,11 @@ function derElement(buf: Buffer, pos: number): { tag: number; start: number; end
   return { tag, start, end: start + length }
 }
 
-/** The signature algorithm OID (dotted) of a DER certificate: Certificate = { tbs, algorithm, signature }. */
-function signatureAlgorithmOid(der: Buffer): string {
-  const outer = derElement(der, 0)
-  const tbs = derElement(der, outer.start)
-  const algorithm = derElement(der, tbs.end)
-  const oid = derElement(der, algorithm.start)
-  if (oid.tag !== 0x06 || oid.end === oid.start) throw new Error('no algorithm')
+/** Dotted form of the OID whose content bytes are der[start..end). */
+function oidString(der: Buffer, start: number, end: number): string {
   const parts: number[] = []
   let value = 0
-  for (let i = oid.start; i < oid.end; i++) {
+  for (let i = start; i < end; i++) {
     value = value * 128 + (der[i] & 0x7f)
     if (!(der[i] & 0x80)) {
       parts.push(value)
@@ -338,6 +342,100 @@ function signatureAlgorithmOid(der: Buffer): string {
   const first = parts.shift() as number
   const head = first < 80 ? [Math.floor(first / 40), first % 40] : [2, first - 80]
   return [...head, ...parts].join('.')
+}
+
+/** The signature algorithm OID (dotted) of a DER certificate: Certificate = { tbs, algorithm, signature }. */
+function signatureAlgorithmOid(der: Buffer): string {
+  const outer = derElement(der, 0)
+  const tbs = derElement(der, outer.start)
+  const algorithm = derElement(der, tbs.end)
+  const oid = derElement(der, algorithm.start)
+  if (oid.tag !== 0x06 || oid.end === oid.start) throw new Error('no algorithm')
+  return oidString(der, oid.start, oid.end)
+}
+
+interface CertExtension {
+  oid: string
+  critical: boolean
+  /** The extension's own DER value (the content of the OCTET STRING). */
+  value: Buffer
+}
+
+/** The extensions of a DER certificate (the [3] element of the TBS part). */
+function certificateExtensions(der: Buffer): CertExtension[] {
+  const outer = derElement(der, 0)
+  const tbs = derElement(der, outer.start)
+  let pos = tbs.start
+  let wrapper: { tag: number; start: number; end: number } | undefined
+  while (pos < tbs.end) {
+    const el = derElement(der, pos)
+    if (el.tag === 0xa3) wrapper = el
+    pos = el.end
+  }
+  if (!wrapper) return []
+  const list = derElement(der, wrapper.start)
+  const out: CertExtension[] = []
+  let at = list.start
+  while (at < list.end) {
+    const ext = derElement(der, at)
+    at = ext.end
+    const oid = derElement(der, ext.start)
+    if (oid.tag !== 0x06) throw new Error('bad extension')
+    let next = derElement(der, oid.end)
+    let critical = false
+    if (next.tag === 0x01) {
+      critical = der[next.start] !== 0
+      next = derElement(der, next.end)
+    }
+    if (next.tag !== 0x04) throw new Error('bad extension')
+    out.push({ oid: oidString(der, oid.start, oid.end), critical, value: der.subarray(next.start, next.end) })
+  }
+  return out
+}
+
+/** The keyUsage bit numbers that are set (0 digitalSignature, 2 keyEncipherment, 5 keyCertSign ...). */
+function keyUsageBits(value: Buffer): Set<number> {
+  const bits = derElement(value, 0)
+  if (bits.tag !== 0x03 || bits.end - bits.start < 2) throw new Error('bad keyUsage')
+  const unused = value[bits.start]
+  const out = new Set<number>()
+  for (let i = bits.start + 1; i < bits.end; i++) {
+    for (let b = 0; b < 8; b++) {
+      if (i === bits.end - 1 && b >= 8 - unused) break
+      if (value[i] & (0x80 >> b)) out.add((i - bits.start - 1) * 8 + b)
+    }
+  }
+  return out
+}
+
+/** The entries of a Node `subjectAltName` string (`DNS:a, IP Address:1.2.3.4`). */
+function sanEntries(san: string): Array<{ type: string; value: string }> {
+  return san
+    .split(/, (?=(?:DNS|IP Address|email|URI|othername|Registered ID|DirName):)/)
+    .map((part) => {
+      const at = part.indexOf(':')
+      let value = part.slice(at + 1)
+      if (value.startsWith('"')) {
+        try {
+          value = JSON.parse(value) as string
+        } catch {
+          // keep the raw text: it will not match a host name
+        }
+      }
+      return { type: part.slice(0, at), value }
+    })
+}
+
+/** Whole-label compare: an exact name, or `*.rest` where `*` is a complete first label with two or more labels after it. */
+function dnsNameMatches(pattern: string, host: string): boolean {
+  const p = pattern.toLowerCase().split('.')
+  const h = host.toLowerCase().split('.')
+  if (p.some((label) => label === '')) return false
+  if (p[0] === '*') {
+    const rest = p.slice(1)
+    return rest.length >= 2 && !rest.some((l) => l.includes('*')) && rest.length === h.length - 1 && rest.every((l, i) => l === h[i + 1])
+  }
+  return !pattern.includes('*') && p.length === h.length && p.every((l, i) => l === h[i])
 }
 
 /** Bytes that may stand before the first PEM marker: printable ASCII and white space, nothing else. */
@@ -357,8 +455,12 @@ function textBeforeMarker(data: Buffer, marker: string): boolean {
  * refused with the path named and the running pooler is left alone.
  *  - PEM text (no byte order mark, no DER, nothing binary before the first marker),
  *  - the key is unencrypted and belongs to the certificate,
- *  - a SHA-2 or EdDSA signature (a SHA-1 certificate fails every handshake),
- *  - the certificate is valid for EXTERNAL_DB_HOST (`sslmode=verify-full` is what the dialog shows),
+ *  - a SHA-2 RSA or ECDSA signature (a SHA-1 certificate fails every handshake),
+ *  - a key clients accept: RSA 2048 or larger, EC P-256 or P-384 (not EdDSA, secp256k1, brainpool, P-521),
+ *  - a subjectAltName entry for EXTERNAL_DB_HOST, matched label by label (`sslmode=verify-full` is what
+ *    the dialog shows; the CN alone does not count, a wildcard covers one whole label),
+ *  - no unknown critical extension, keyUsage with digitalSignature, EKU with serverAuth when present,
+ *  - every CERTIFICATE block in the file parses,
  *  - it is inside its validity period now.
  * Each path is resolved once (links, intermediate directories, `..` are followed; a dangling link, a
  * loop or a directory is refused). The checked bytes are then what is mounted, from panel-owned
@@ -389,6 +491,16 @@ export async function readOperatorTls(certPath: string, keyPath: string, host: s
   } catch {
     throw new ExternalDbConfigError(`The certificate ${certPath} is not a PEM certificate`)
   }
+  // Every CERTIFICATE block is served as the chain: one that is not a certificate makes every handshake
+  // fail (bad_record_mac), so each block must parse.
+  const blocks = certData.toString('latin1').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? []
+  for (const block of blocks) {
+    try {
+      new X509Certificate(block)
+    } catch {
+      throw new ExternalDbConfigError(`The certificate file ${certPath} holds a CERTIFICATE block that is not a certificate`)
+    }
+  }
   let privateKey
   try {
     privateKey = createPrivateKey(keyData)
@@ -409,9 +521,53 @@ export async function readOperatorTls(certPath: string, keyPath: string, host: s
       `The certificate ${certPath} uses a signature algorithm that clients refuse (${oid || 'unknown'}): use SHA-256 or stronger`
     )
   }
-  const forHost = /^[0-9.]+$/.test(host) ? x509.checkIP(host) : x509.checkHost(host)
-  if (forHost === undefined) {
-    throw new ExternalDbConfigError(`The certificate ${certPath} is not valid for ${host} (EXTERNAL_DB_HOST): verify-full clients would refuse it`)
+  // Key: RSA of at least 2048 bits, or EC on P-256 / P-384. Every other kind fails with some client.
+  const keyType = x509.publicKey.asymmetricKeyType
+  const details = x509.publicKey.asymmetricKeyDetails
+  const keyOk =
+    (keyType === 'rsa' && (details?.modulusLength ?? 0) >= MIN_RSA_BITS) ||
+    (keyType === 'ec' && SAFE_CURVES.has(details?.namedCurve ?? ''))
+  if (!keyOk) {
+    throw new ExternalDbConfigError(
+      `The certificate ${certPath} has a key that clients refuse (${keyType ?? 'unknown'}${details?.modulusLength ? ` ${details.modulusLength} bits` : ''}${details?.namedCurve ? ` ${details.namedCurve}` : ''}): use RSA 2048 or larger, or EC P-256 / P-384`
+    )
+  }
+  // Name: a subjectAltName entry that matches EXTERNAL_DB_HOST label by label. The CN does not count.
+  const entries = x509.subjectAltName ? sanEntries(x509.subjectAltName) : []
+  const forHost = /^[0-9.]+$/.test(host)
+    ? entries.some((e) => e.type === 'IP Address' && e.value === host)
+    : entries.some((e) => e.type === 'DNS' && dnsNameMatches(e.value, host))
+  if (!forHost) {
+    throw new ExternalDbConfigError(
+      `The certificate ${certPath} is not valid for ${host} (EXTERNAL_DB_HOST): it needs a subjectAltName entry for it (the CN alone does not count, a wildcard covers one whole label)`
+    )
+  }
+  // Extensions: no unknown critical one, keyUsage allows a handshake signature, EKU allows a TLS server.
+  let extensions: CertExtension[]
+  try {
+    extensions = certificateExtensions(x509.raw)
+  } catch {
+    throw new ExternalDbConfigError(`The certificate ${certPath} has extensions that cannot be read`)
+  }
+  const unknown = extensions.find((e) => e.critical && !KNOWN_CRITICAL_EXTENSIONS.has(e.oid))
+  if (unknown) {
+    throw new ExternalDbConfigError(`The certificate ${certPath} has a critical extension (${unknown.oid}) that clients do not understand`)
+  }
+  const usage = extensions.find((e) => e.oid === OID_KEY_USAGE)
+  if (usage) {
+    let bits: Set<number>
+    try {
+      bits = keyUsageBits(usage.value)
+    } catch {
+      throw new ExternalDbConfigError(`The certificate ${certPath} has a keyUsage that cannot be read`)
+    }
+    if (!bits.has(0)) {
+      throw new ExternalDbConfigError(`The certificate ${certPath} has a keyUsage without digitalSignature: a TLS server needs it`)
+    }
+  }
+  const extendedUsage = x509.keyUsage // Node: the extended key usage OIDs
+  if (extendedUsage !== undefined && !extendedUsage.some((o) => o === OID_SERVER_AUTH || o === OID_ANY_EKU)) {
+    throw new ExternalDbConfigError(`The certificate ${certPath} has an extended key usage without serverAuth`)
   }
   if (now < new Date(x509.validFrom) || now >= new Date(x509.validTo)) {
     throw new ExternalDbConfigError(

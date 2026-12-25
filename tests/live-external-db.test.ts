@@ -168,12 +168,14 @@ describe.skipIf(!live)('live pooler', () => {
       const PWB = 'Pw-live-other-9876543210'
       sh('docker', ['network', 'create', `${slugB}_default`])
       execFileSync('docker', ['run', '-d', '--name', `${slugB}-db`, '--network', `${slugB}_default`, '-e', `POSTGRES_PASSWORD=${PWB}`, '-e', `POSTGRES_DB=${DB}`, TENANT_IMAGE])
-      for (let i = 0; i < 90; i++) {
-        if (sh('docker', ['exec', `${slugB}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-tAc', 'select 1']).stdout.trim() === '1') break
+      // The image restarts its server once after init: wait for several answers in a row.
+      let stable = 0
+      for (let i = 0; i < 120 && stable < 5; i++) {
+        stable = sh('docker', ['exec', `${slugB}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-tAc', 'select 1']).stdout.trim() === '1' ? stable + 1 : 0
         await new Promise((r) => setTimeout(r, 1000))
       }
       sh('docker', ['exec', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-c', 'create table only_in_a(x int)'])
-      expect((await registerTenantOnPooler({ slug: slugB, env: { POSTGRES_PASSWORD: PWB } }, deps)).status).toBe('registered')
+      const rb = await registerTenantOnPooler({ slug: slugB, env: { POSTGRES_PASSWORD: PWB } }, deps); console.log('REG-B', JSON.stringify(rb)); expect(rb.status).toBe('registered')
       expect((await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)).status).toBe('unchanged')
       const tables = (user: string, pw: string) => {
         const r = psql(user, pw, '15432', 'require')
@@ -198,7 +200,7 @@ describe.skipIf(!live)('live pooler', () => {
       const before = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
       const renewed = await fs.readdir(path.join(dir, 'tls'))
       console.log('TLS-FILES', JSON.stringify(renewed))
-      sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost',
+      sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
         '-keyout', path.join(dir, 'tls', 'key.pem'), '-out', path.join(dir, 'tls', 'cert.pem')])
       expect((await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)).status).not.toBe('error')
       const after = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
@@ -288,7 +290,7 @@ describe.skipIf(!live)('live pooler', () => {
       // Finding L3: a certificate with another certificate's key is refused; the working pooler stays.
       const tlsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'live-pooler-tls-'))
       for (const n of ['one', 'two']) {
-        sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost',
+        sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
           '-keyout', path.join(tlsDir, `${n}.key`), '-out', path.join(tlsDir, `${n}.crt`)])
       }
       const idBefore = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
@@ -303,17 +305,24 @@ describe.skipIf(!live)('live pooler', () => {
       // pair is served from panel-owned copies and verifies under verify-full; a replacement that
       // cannot start (session port taken) leaves the working pooler serving.
       const mk = (n: string, extra: string[], san = 'DNS:localhost') =>
-        sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-addext', `subjectAltName=${san}`,
+        sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', ...(san ? ['-addext', `subjectAltName=${san}`] : []),
           '-keyout', path.join(tlsDir, `${n}.key`), '-out', path.join(tlsDir, `${n}.crt`), ...extra])
       mk('good', [])
       mk('sha1', ['-sha1'])
       mk('foreign', [], 'DNS:other.example')
       sh('openssl', ['x509', '-in', path.join(tlsDir, 'good.crt'), '-outform', 'DER', '-out', path.join(tlsDir, 'der.crt')])
+      // Round 8 (T'): shapes a client rejects although the signature, host and validity look fine.
+      mk('cnonly', [], '')
+      sh('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:secp256k1', '-nodes', '-days', '2', '-subj', '/CN=localhost',
+        '-addext', 'subjectAltName=DNS:localhost', '-keyout', path.join(tlsDir, 'k1.key'), '-out', path.join(tlsDir, 'k1.crt')])
+      sh('openssl', ['req', '-x509', '-newkey', 'ed25519', '-nodes', '-days', '2', '-subj', '/CN=localhost',
+        '-addext', 'subjectAltName=DNS:localhost', '-keyout', path.join(tlsDir, 'ed.key'), '-out', path.join(tlsDir, 'ed.crt')])
+      mk('eku', ['-addext', 'extendedKeyUsage=clientAuth'])
       const withTls = (n: string, cert = `${n}.crt`): PoolerDeps => ({
         ...deps, env: { ...deps.env, EXTERNAL_DB_TLS_CERT_PATH: path.join(tlsDir, cert), EXTERNAL_DB_TLS_KEY_PATH: path.join(tlsDir, `${n}.key`) },
       })
       const tenantArgs = { slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }
-      for (const [label, d] of [['DER', withTls('good', 'der.crt')], ['SHA-1', withTls('sha1')], ['OTHER-HOST', withTls('foreign')]] as const) {
+      for (const [label, d] of [['DER', withTls('good', 'der.crt')], ['SHA-1', withTls('sha1')], ['OTHER-HOST', withTls('foreign')], ['CN-ONLY', withTls('cnonly')], ['SECP256K1', withTls('k1')], ['ED25519', withTls('ed')], ['EKU-CLIENT', withTls('eku')]] as const) {
         const r = await registerTenantOnPooler(tenantArgs, d)
         console.log('TLS-REFUSED', label, r.status)
         expect(r.status).toBe('error')
@@ -328,6 +337,17 @@ describe.skipIf(!live)('live pooler', () => {
         'psql', '-h', 'localhost', '-p', '15432', '-U', `postgres.${slug}`, '-d', DB, '-tAc', 'select 1'])
       console.log('VERIFY-FULL', verified.status, verified.stderr.trim().slice(0, 200))
       expect(verified.status).toBe(0)
+      if (process.env.SMT_LIVE_CLI === '1') {
+        // The real supabase CLI (Go TLS) with verify-full against the served certificate.
+        const proj2 = await fs.mkdtemp(path.join(os.tmpdir(), 'live-sbvf-'))
+        await fs.mkdir(path.join(proj2, 'supabase'), { recursive: true })
+        const vf = spawnSync('npx', ['-y', 'supabase@2.122.1', 'migration', 'list', '--db-url',
+          `postgresql://postgres.${slug}:${PW}@localhost:15432/${DB}?sslmode=verify-full&sslrootcert=${path.join(tlsDir, "good.crt")}`], {
+          cwd: proj2, encoding: 'utf8', timeout: 240_000, env: { ...process.env, SUPABASE_TELEMETRY_DISABLED: '1' },
+        })
+        console.log('CLI-VERIFY-FULL', vf.status, `${vf.stdout}${vf.stderr}`.split(PW).join('<PW>').slice(-300))
+        expect(vf.status).toBe(0)
+      }
       const goodId = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
       sh('docker', ['rm', '-f', 'live-port-blocker'])
       execFileSync('docker', ['run', '-d', '--name', 'live-port-blocker', '-p', '127.0.0.1:17777:7777', 'postgres:16-alpine', 'nc', '-lk', '-p', '7777'])

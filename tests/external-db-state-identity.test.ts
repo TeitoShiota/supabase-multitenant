@@ -392,12 +392,10 @@ describe('external database access: allow-listed operator certificate (#164, rou
   describe('the check: every shape on the allow-list passes, everything else is refused with the path named', () => {
     const accepted: Array<[string, () => { cert: string; key: string } | Promise<{ cert: string; key: string }>]> = [
       ['RSA 2048, SHA-256', () => gen('a')],
-      ['RSA 1024 (weak but served)', () => gen('rsa1024', { key: ['-newkey', 'rsa:1024'] })],
       ['RSA, SHA-384', () => gen('sha384', { extra: ['-sha384'] })],
       ['RSA, SHA-512', () => gen('sha512', { extra: ['-sha512'] })],
       ['EC P-256', () => gen('p256', { key: ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256'] })],
       ['EC P-384', () => gen('p384', { key: ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-384'] })],
-      ['Ed25519', () => gen('ed', { key: ['-newkey', 'ed25519'] })],
       ['a wildcard for the host', () => gen('wild', { cn: '*.example.test', san: 'DNS:*.example.test' })],
       ['text before the marker (openssl "Bag Attributes")', async () => {
         const p = gen('bag')
@@ -437,6 +435,8 @@ describe('external database access: allow-listed operator certificate (#164, rou
     })
 
     const refused: Array<[string, () => { cert: string; key: string } | Promise<{ cert: string; key: string }>]> = [
+      ['an RSA 1024 key (libpq verify-full refuses it)', () => gen('rsa1024', { key: ['-newkey', 'rsa:1024'] })],
+      ['an Ed25519 key or signature (the supabase CLI refuses it)', () => gen('ed', { key: ['-newkey', 'ed25519'] })],
       ['a DER certificate', async () => {
         const p = gen('der')
         ossl(['x509', '-in', p.cert, '-outform', 'DER', '-out', `${p.cert}.der`])
