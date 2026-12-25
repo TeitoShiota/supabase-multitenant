@@ -52,8 +52,16 @@ export const ENV_TRAEFIK_DYNAMIC_PATH = 'TRAEFIK_DYNAMIC_PATH'
  * - "production" when deployed via Docker/install.sh
  * - "development" for local dev (default)
  */
-export function getMode(): string {
-  return process.env[ENV_MODE] || 'development'
+export function getMode(env: Record<string, string | undefined> = process.env): string {
+  return env[ENV_MODE] || 'development'
+}
+
+/**
+ * The data directory: `DATA_PATH`, or the default. Must be the same absolute path inside the panel
+ * container and on the host (see data-path-guard.ts).
+ */
+export function getDataPath(env: Record<string, string | undefined> = process.env): string {
+  return env[ENV_DATA_PATH] || DEFAULT_DATA_DIR
 }
 
 /**
@@ -81,11 +89,10 @@ export function getTraefikDynamicPath(): string {
 /**
  * Base directory that holds one folder per Supabase project.
  */
-export function getProjectsBasePath(): string {
-  const mode = getMode()
+export function getProjectsBasePath(env: Record<string, string | undefined> = process.env): string {
+  const mode = getMode(env)
   if (mode === 'production') {
-    const dataPath = process.env[ENV_DATA_PATH] || DEFAULT_DATA_DIR
-    return path.join(dataPath, 'projects')
+    return path.join(getDataPath(env), 'projects')
   }
   return path.join(process.cwd(), 'supabase-projects')
 }
@@ -96,7 +103,7 @@ export function getProjectsBasePath(): string {
 export function getCoreBasePath(): string {
   const mode = getMode()
   if (mode === 'production') {
-    const dataPath = process.env[ENV_DATA_PATH] || DEFAULT_DATA_DIR
+    const dataPath = getDataPath()
     return path.join(dataPath, 'core')
   }
   return path.join(process.cwd(), 'supabase-core')
@@ -111,7 +118,7 @@ export function getCoreBasePath(): string {
 export function getBackupsBasePath(): string {
   const mode = getMode()
   if (mode === 'production') {
-    const dataPath = process.env[ENV_DATA_PATH] || DEFAULT_DATA_DIR
+    const dataPath = getDataPath()
     return path.join(dataPath, 'backups')
   }
   return path.join(process.cwd(), 'backups')

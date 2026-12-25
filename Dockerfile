@@ -62,7 +62,7 @@ RUN chown -R nextjs:nodejs /app
 
 # Note: We run as root because:
 # 1. Docker socket access requires root
-# 2. Mounted volumes (/data/core, /data/projects) are created as root
+# 2. The mounted data directory (DATA_PATH, same path inside and out) is created as root
 # In a more secure setup, you could use rootless Docker or adjust volume permissions
 
 # Expose port

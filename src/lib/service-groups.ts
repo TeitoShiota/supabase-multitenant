@@ -25,6 +25,7 @@
 import path from 'node:path'
 
 import { composeEnv } from './compose-env'
+import { DataPathError } from './data-path-guard'
 import { exec } from 'node:child_process'
 import { promisify } from 'node:util'
 
@@ -639,6 +640,9 @@ async function compose(
     })
     return { stdout, stderr }
   } catch (error) {
+    // The guard's refusal keeps its own type and message: it is not a compose failure, and callers
+    // that carry on after a compose error must be able to tell the two apart.
+    if (error instanceof DataPathError) throw error
     const message = sanitizeComposeOutput(error instanceof Error ? error.message : String(error))
     throw new ServiceGroupError(
       `docker compose ${args[0]} failed in ${path.basename(projectDir)}: ${message}`,
