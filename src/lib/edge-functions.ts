@@ -204,7 +204,12 @@ export async function readFunctionSource(slug: string, name: string): Promise<st
 }
 
 /** Write (create or replace) a function's `index.ts`, atomically. Other files in the folder are left alone. */
-export async function deployFunction(slug: string, name: string, source: unknown): Promise<DeployedFunction> {
+export async function deployFunction(
+  slug: string,
+  name: string,
+  source: unknown,
+  hooks: DeployHooks = {}
+): Promise<DeployedFunction> {
   assertFunctionName(name)
   if (typeof source !== 'string' || source.trim() === '') {
     throw new EdgeFunctionError('`source` must be the non-empty contents of index.ts')
@@ -214,7 +219,10 @@ export async function deployFunction(slug: string, name: string, source: unknown
   }
   return withLiveProject(slug, async () => {
     const dir = path.join(functionsDir(slug), name)
-    await fs.mkdir(dir, { recursive: true })
+    await ensureFunctionsDir(slug)
+    await fs.mkdir(dir).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    })
     const target = path.join(dir, 'index.ts')
     const replaced = await fs
       .access(target)
@@ -231,7 +239,7 @@ export async function deployFunction(slug: string, name: string, source: unknown
       files: stats.files,
       replaced,
     }
-  })
+  }, (result) => (result.replaced && hooks.onReplaced ? hooks.onReplaced() : Promise.resolve()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -260,17 +268,44 @@ function withProjectLock<T>(slug: string, task: () => Promise<T>): Promise<T> {
  * refuses it (the same owner check resume and redeploy use); and the project's `docker/` folder
  * must still be there, because a folder is the only trace a finished delete leaves.
  */
-function withLiveProject<T>(slug: string, task: () => Promise<T>): Promise<T> {
+function withLiveProject<T>(
+  slug: string,
+  task: () => Promise<T>,
+  after?: (result: T) => Promise<unknown>
+): Promise<T> {
   const dockerDir = path.join(getProjectsBasePath(), slug, 'docker')
   const gone = () => new EdgeFunctionError('The project does not exist or is being deleted; nothing was stored', 404)
   return runUnlessDeleting(dockerDir, async () => {
     const stat = await fs.lstat(dockerDir).catch(() => null)
     if (!stat?.isDirectory()) throw gone()
-    return withProjectLock(slug, task)
+    const result = await withProjectLock(slug, task)
+    // The runtime restart runs here, still inside the project's lifecycle queue: a pause or a
+    // functions-group disable queued behind this call runs after the restart, never between the
+    // write and the restart (a restart starts a stopped container).
+    if (after) await after(result)
+    return result
   }).catch((error) => {
     if (error instanceof ServiceGroupError) throw gone()
+    // The folder was removed under us after the check above. Nothing below creates a parent
+    // (non-recursive mkdir only), so a vanished project ends here instead of coming back.
+    if (isEnoent(error)) throw gone()
     throw error
   })
+}
+
+/**
+ * Make sure `docker/volumes/functions` exists, creating at most that one folder. Nothing at or
+ * above `docker/volumes` is ever created: a project folder that is gone stays gone (ENOENT -> 404).
+ */
+async function ensureFunctionsDir(slug: string): Promise<void> {
+  await fs.mkdir(functionsDir(slug)).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  })
+}
+
+/** Called once, inside the project's lifecycle queue, when a deploy replaced something. */
+export interface DeployHooks {
+  onReplaced?: () => Promise<unknown>
 }
 
 const STAGING_PREFIX = '.fn-staging-'
@@ -337,7 +372,6 @@ async function writeTree(root: string, files: Array<{ path: string; data: Buffer
  * something was replaced.
  */
 async function swapIn(fresh: string, target: string, trash: string): Promise<boolean> {
-  await fs.mkdir(path.dirname(target), { recursive: true })
   const existed = await fs
     .lstat(target)
     .then(() => true)
@@ -358,7 +392,7 @@ async function swapIn(fresh: string, target: string, trash: string): Promise<boo
 /** Run `build` against a fresh staging folder under `volumes`, and remove the folder afterwards, whatever happens. */
 async function withStaging<T>(slug: string, build: (stage: string) => Promise<T>): Promise<T> {
   const volumes = path.dirname(functionsDir(slug))
-  await fs.mkdir(volumes, { recursive: true })
+  await ensureFunctionsDir(slug)
   await removeStaleStaging(volumes)
   const stage = path.join(volumes, `${STAGING_PREFIX}${randomBytes(6).toString('hex')}`)
   await fs.mkdir(stage, { mode: 0o700 })
@@ -375,7 +409,12 @@ async function withStaging<T>(slug: string, build: (stage: string) => Promise<T>
  * from the previous deploy disappear. The archive is validated and written to a staging folder
  * first; the live folder is swapped only when everything succeeded.
  */
-export async function deployFunctionArchive(slug: string, name: string, archive: Buffer): Promise<DeployedFunction> {
+export async function deployFunctionArchive(
+  slug: string,
+  name: string,
+  archive: Buffer,
+  hooks: DeployHooks = {}
+): Promise<DeployedFunction> {
   assertFunctionName(name)
   const files = await readArchive(archive, uploadLimits())
   if (!files.some((f) => f.path === 'index.ts')) {
@@ -396,7 +435,8 @@ export async function deployFunctionArchive(slug: string, name: string, archive:
         files: stats.files,
         replaced,
       }
-    })
+    }),
+    (result) => (result.replaced && hooks.onReplaced ? hooks.onReplaced() : Promise.resolve())
   )
 }
 
@@ -460,7 +500,7 @@ async function classifyTree(root: string): Promise<Map<string, ExistingKind>> {
 export async function deploySharedArchive(
   slug: string,
   archive: Buffer,
-  options: { replace?: boolean } = {}
+  options: { replace?: boolean } & DeployHooks = {}
 ): Promise<DeployedShared> {
   const limits = uploadLimits()
   const files = await readArchive(archive, limits)
@@ -555,7 +595,8 @@ export async function deploySharedArchive(
         replaced: existed,
         mode,
       }
-    })
+    }),
+    (result) => (result.replaced && options.onReplaced ? options.onReplaced() : Promise.resolve())
   )
 }
 
@@ -573,7 +614,7 @@ function formatLimit(bytes: number): string {
  */
 export async function restartFunctionsRuntime(slug: string): Promise<boolean> {
   const container = `${slug}-edge-functions`
-  const probe = `docker inspect --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ${container}`
+  const probe = `docker inspect --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' -- ${container}`
   // `docker restart` STARTS a stopped container. A paused project, or one whose functions group is
   // disabled, has it stopped on purpose: only a running runtime has workers to drop.
   try {
@@ -583,7 +624,7 @@ export async function restartFunctionsRuntime(slug: string): Promise<boolean> {
     return false
   }
   try {
-    await execAsync(`docker restart --time 5 ${container}`, { timeout: 60000 })
+    await execAsync(`docker restart --time 5 -- ${container}`, { timeout: 60000 })
   } catch {
     return false
   }
@@ -600,17 +641,25 @@ export async function restartFunctionsRuntime(slug: string): Promise<boolean> {
   return true
 }
 
-export async function deleteFunction(slug: string, name: string): Promise<void> {
+export async function deleteFunction(
+  slug: string,
+  name: string,
+  hooks: { onDeleted?: () => Promise<unknown> } = {}
+): Promise<void> {
   assertFunctionName(name)
-  await withProjectLock(slug, async () => {
-    const dir = path.join(functionsDir(slug), name)
-    try {
-      await fs.access(path.join(dir, 'index.ts'))
-    } catch {
-      throw new EdgeFunctionError(`Function "${name}" does not exist`, 404)
-    }
-    await fs.rm(dir, { recursive: true, force: true })
-  })
+  await withLiveProject(
+    slug,
+    async () => {
+      const dir = path.join(functionsDir(slug), name)
+      try {
+        await fs.access(path.join(dir, 'index.ts'))
+      } catch {
+        throw new EdgeFunctionError(`Function "${name}" does not exist`, 404)
+      }
+      await fs.rm(dir, { recursive: true, force: true })
+    },
+    () => (hooks.onDeleted ? hooks.onDeleted() : Promise.resolve())
+  )
 }
 
 /**
@@ -629,7 +678,7 @@ export async function functionLogs(slug: string, name: string, limit = 50): Prom
   assertFunctionName(name)
   try {
     const { stdout, stderr } = await execAsync(
-      `docker logs --tail 2000 --timestamps ${slug}-edge-functions`,
+      `docker logs --tail 2000 --timestamps -- ${slug}-edge-functions`,
       { timeout: 15000, maxBuffer: 8 * 1024 * 1024 }
     )
     return linesForFunction(`${stdout}\n${stderr}`, name, limit)

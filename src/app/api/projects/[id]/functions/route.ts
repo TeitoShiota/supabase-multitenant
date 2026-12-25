@@ -110,9 +110,12 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     try {
       const archive = await readLimitedBody(request, archiveByteCap(uploadLimits()))
       if (upload.kind === 'shared') {
-        const shared = await deploySharedArchive(auth.project.slug, archive, { replace: upload.replace })
-        // Workers keep imported modules for up to a minute: drop them so the new _shared is used.
-        if (shared.replaced) await restartFunctionsRuntime(auth.project.slug)
+        // Workers keep imported modules for up to a minute: the runtime restarts inside the deploy's
+        // lifecycle slot (onReplaced) so a pause queued behind it cannot be undone by the restart.
+        const shared = await deploySharedArchive(auth.project.slug, archive, {
+          replace: upload.replace,
+          onReplaced: () => restartFunctionsRuntime(auth.project.slug),
+        })
         await audit('project.function.shared.deploy', {
           files: shared.files,
           totalFiles: shared.totalFiles,
@@ -121,8 +124,9 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
         })
         return NextResponse.json({ shared }, { status: 201 })
       }
-      const fn = await deployFunctionArchive(auth.project.slug, upload.name, archive)
-      if (fn.replaced) await restartFunctionsRuntime(auth.project.slug)
+      const fn = await deployFunctionArchive(auth.project.slug, upload.name, archive, {
+        onReplaced: () => restartFunctionsRuntime(auth.project.slug),
+      })
       await audit('project.function.deploy', { name: fn.name, sizeBytes: fn.sizeBytes, files: fn.files })
       return NextResponse.json({ function: fn }, { status: 201 })
     } catch (error) {
@@ -152,9 +156,11 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
   }
   try {
-    const fn = await deployFunction(auth.project.slug, body.name as string, body.source)
-    // A replaced function may still be held by a running worker; drop them so the new code serves.
-    if (fn.replaced) await restartFunctionsRuntime(auth.project.slug)
+    // A replaced function may still be held by a running worker; the restart drops them so the new
+    // code serves, and runs inside the deploy's lifecycle slot.
+    const fn = await deployFunction(auth.project.slug, body.name as string, body.source, {
+      onReplaced: () => restartFunctionsRuntime(auth.project.slug),
+    })
     await audit('project.function.deploy', { name: fn.name, sizeBytes: fn.sizeBytes })
     return NextResponse.json({ function: fn }, { status: 201 })
   } catch (error) {

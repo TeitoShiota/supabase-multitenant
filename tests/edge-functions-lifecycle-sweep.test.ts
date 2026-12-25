@@ -70,7 +70,7 @@ async function expectRefused(run: () => Promise<unknown>) {
 
 describe.each(calls)('%s against every project state', (_label, run) => {
   it('live project: stored', async () => {
-    mkdirSync(dockerPath(), { recursive: true })
+    mkdirSync(path.join(dockerPath(), 'volumes'), { recursive: true })
     await run(SLUG)
     expect(existsSync(path.join(dockerPath(), 'volumes', 'functions'))).toBe(true)
   })
@@ -101,7 +101,7 @@ describe.each(calls)('%s against every project state', (_label, run) => {
   })
 
   it('a delete is running (holds the project): refused at once, and the folder it is removing stays removed', async () => {
-    mkdirSync(dockerPath(), { recursive: true })
+    mkdirSync(path.join(dockerPath(), 'volumes'), { recursive: true })
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
     const deleting = runExclusiveChange(
@@ -119,7 +119,7 @@ describe.each(calls)('%s against every project state', (_label, run) => {
   })
 
   it('a delete that started while the upload was queued behind the project lock: refused', async () => {
-    mkdirSync(dockerPath(), { recursive: true })
+    mkdirSync(path.join(dockerPath(), 'volumes'), { recursive: true })
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
     // A non-hold change keeps the project lock busy, so the upload queues behind it.
@@ -147,7 +147,7 @@ describe.each(calls)('%s against every project state', (_label, run) => {
 
   it('a refusal leaves no staging folder and does not poison the next deploy of a live project', async () => {
     await expectRefused(() => run('ghost'))
-    mkdirSync(dockerPath(), { recursive: true })
+    mkdirSync(path.join(dockerPath(), 'volumes'), { recursive: true })
     await run(SLUG)
     expect(existsSync(path.join(dockerPath(), 'volumes', 'functions'))).toBe(true)
   })
@@ -212,7 +212,7 @@ describe('restartFunctionsRuntime against every container state', () => {
 
   it('never issues a start/up/compose command, only the one restart of the named container', async () => {
     await restartFunctionsRuntime(SLUG)
-    expect(commands.filter((c) => !c.startsWith('docker inspect'))).toEqual([`docker restart --time 5 ${SLUG}-edge-functions`])
+    expect(commands.filter((c) => !c.startsWith('docker inspect'))).toEqual([`docker restart --time 5 -- ${SLUG}-edge-functions`])
   })
 
   it('a slug cannot add a second command: the container name is the slug the panel stored', async () => {
@@ -234,7 +234,7 @@ describe('the JSON branch keeps its old behaviour under the new byte cap', () =>
     return (await import('../src/app/api/projects/[id]/functions/route')).POST
   }
   const send = async (body: BodyInit | null, headers: Record<string, string> = { 'content-type': 'application/json' }) => {
-    mkdirSync(dockerPath(), { recursive: true })
+    mkdirSync(path.join(dockerPath(), 'volumes'), { recursive: true })
     const POST = await route()
     return POST(
       new Request('http://panel.test/api/projects/p1/functions', { method: 'POST', body, headers }) as never,

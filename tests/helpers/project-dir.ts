@@ -7,5 +7,5 @@ import path from 'node:path'
  * into a slug must create it first.
  */
 export function makeProjectDir(dataDir: string, ...slugs: string[]): void {
-  for (const slug of slugs) mkdirSync(path.join(dataDir, 'projects', slug, 'docker'), { recursive: true })
+  for (const slug of slugs) mkdirSync(path.join(dataDir, 'projects', slug, 'docker', 'volumes'), { recursive: true })
 }
