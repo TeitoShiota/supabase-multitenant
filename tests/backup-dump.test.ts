@@ -86,7 +86,7 @@ describe('resolveDumpScope', () => {
     expect(() => resolveDumpScope({ schemas: ['public', name] })).toThrow(InvalidBackupOptionsError)
   })
 
-  it('accepts schema names an application database really has', () => {
+  it('accepts schema names the customer database really has', () => {
     const names = ['app_private', 'app_hidden', 'reporting', 'report_contract', 'cron', 'vault', '_realtime']
     expect(resolveDumpScope({ schemas: names })).toEqual({ scope: 'partial', schemas: names })
   })

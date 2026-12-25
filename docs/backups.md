@@ -37,7 +37,17 @@ roles/manifest. `"scope":"full"` with `schemas` is refused rather than guessed a
 The panel's **restore** into a live project replays only application schemas plus `auth.users`/
 `identities` and storage bucket/object rows; it skips extensions, event triggers, publications and
 the platform-owned schemas (`cron`, `vault`, `realtime`, `graphql*`, `extensions`, ...), because the
-target has its own. A disaster restore of a *whole database* (new server, empty database) is
+target has its own.
+
+**Privileges survive the panel restore.** A dump that carries ACL entries (the default full dump) is
+rendered to SQL with its grants and revokes and run in one transaction that first clears the target's
+default privileges and puts them back afterwards. Both halves are needed: `--no-acl` loses the grants
+on custom schemas (`authenticated` could no longer read them), and the target's defaults re-grant what
+the source had revoked (`anon` could execute a function or read a table that was locked down). A dump
+without ACL entries (older partial backups, uploads) keeps the previous behaviour, where the target's
+default privileges grant `anon`/`authenticated`/`service_role` on what it creates.
+
+A disaster restore of a *whole database* (new server, empty database) is
 `pg_restore` of the full dump after the roles file, into a database created by the superuser
 (`pg_restore --clean --if-exists --exit-on-error -U supabase_admin -d <db>`).
 
@@ -52,11 +62,25 @@ must be started with that setting pointing at the restored database.
 
 Set `BACKUP_OFFSITE_TARGET=rsync` (see `.env.example`) and every completed database backup is also
 copied to another host over SSH: dump and roles first, the manifest last. Host keys are always
-verified against the `known_hosts` file you name; nothing is ever deleted on the target. A failed
-copy never fails the backup: the row keeps `status=completed` and an `error` starting with
-`off-box copy failed`, the detail goes to the panel log (not to the API), and the scheduler retries
-it on its next run. A misconfigured target is reported the same way, so it cannot pass unnoticed.
-New targets plug into `TARGET_FACTORIES` in `src/lib/backup-target.ts`.
+verified against the `known_hosts` file you name. The panel never passes `--delete`, `--inplace` or
+`--partial`: rsync writes a hidden temp file and renames it when complete, so a half-copied file never
+carries its final name on the target.
+
+The copy runs **in the background**: the request or scheduler pass that took the backup does not wait
+for it (an rsync can take an hour). The row's `error` column is the copy's state:
+
+| `error` | meaning | retried |
+|---|---|---|
+| `null` | copied, or no target configured | no |
+| `off-box copy pending` | a copy is owed (written in the same update that completes the row, so a restart mid-copy leaves it) | yes |
+| `off-box copy failed: ...` | the last attempt failed; the detail is in the panel log, not the API | yes, backing off 15 min, 30 min, ... up to 6 h per backup |
+| `off-box copy abandoned: ...` | can never be copied (local files gone, a name the target refuses) | no |
+
+A failed copy never fails the backup: the row keeps `status=completed`. A backup that keeps failing
+backs off instead of holding the head of the queue, so the ones behind it still get their turn. A
+misconfigured target is reported on the row too, so it cannot pass unnoticed. New targets plug into
+`TARGET_FACTORIES` in `src/lib/backup-target.ts`. Project slugs may start with `-` (the panel makes
+those from names such as "Ørestad"): they are accepted, and no operand can be read as an option.
 
 ## Retention
 

@@ -23,7 +23,19 @@ import {
   sidecarPaths,
   type ManifestEntry,
 } from './backup-dump'
-import { selectBackupTarget } from './backup-target'
+import { buildRestoreScript, listHasAclEntries } from './backup-restore-grants'
+import {
+  OFFSITE_ABANDONED,
+  OFFSITE_ERROR_PREFIX,
+  OFFSITE_PENDING,
+  copyBackupOffsite,
+  offsiteState,
+  planOffsite,
+  retryOffsiteCopies,
+  settleOffsiteCopies,
+  startOffsiteCopy,
+  type OffsiteResult,
+} from './backup-offsite'
 
 export { DEFAULT_SCHEMAS, InvalidBackupOptionsError }
 
@@ -371,114 +383,25 @@ export interface DatabaseBackupResult {
   sizeBytes: number
   sha256: string
   scope: 'full' | 'partial'
-  /** Present when an off-box target is configured. A failed copy never fails the backup. */
-  offsite?: { target: string; ok: boolean; error?: string }
+  /**
+   * Present when an off-box target is configured. A failed copy never fails the backup, and the
+   * copy runs in the background: `pending: true` means it was handed off and has not finished.
+   */
+  offsite?: OffsiteResult
 }
 
-/** Marks a backup row whose local dump is fine but whose off-box copy is missing. */
-export const OFFSITE_ERROR_PREFIX = 'off-box copy failed'
-
-/** Files that make up one backup set, dump first and manifest (the "complete" marker) last. */
-function backupSetFiles(fileName: string, withSidecars: boolean): string[] {
-  return withSidecars
-    ? [fileName, path.basename(rolesFilePath(fileName)), path.basename(manifestFilePath(fileName))]
-    : [fileName]
+export {
+  OFFSITE_ABANDONED,
+  OFFSITE_ERROR_PREFIX,
+  OFFSITE_PENDING,
+  copyBackupOffsite,
+  offsiteState,
+  retryOffsiteCopies,
+  settleOffsiteCopies,
 }
 
 async function removeBackupFiles(filePath: string): Promise<void> {
   await Promise.all([filePath, ...sidecarPaths(filePath)].map((f) => fs.rm(f, { force: true })))
-}
-
-/**
- * Copy a finished backup to the configured off-box target. Never throws: the local backup is
- * valid whether or not the copy worked, and an operator must be able to tell the two apart.
- * A failure is recorded on the backup row (`error`, with a fixed prefix) and retried by the
- * scheduler (`retryOffsiteCopies`). The detail (host names, rsync output) goes to the panel log
- * only: the row and the API response are read by project members, who must not learn where the
- * platform keeps its backups.
- */
-export async function copyBackupOffsite(row: {
-  id: string
-  fileName: string
-  filePath: string
-  slug: string
-  sidecars: boolean
-}): Promise<{ target: string; ok: boolean; error?: string } | undefined> {
-  let target
-  try {
-    target = selectBackupTarget()
-  } catch (error) {
-    console.error(`[backup] ${row.slug}: off-box target is misconfigured: ${errorText(error)}`)
-    const message = `${OFFSITE_ERROR_PREFIX}: the off-box target is misconfigured (see the panel log)`
-    await markOffsite(row.id, message)
-    return { target: 'invalid', ok: false, error: message }
-  }
-  if (!target) return undefined
-  try {
-    await target.push({
-      slug: row.slug,
-      dir: path.dirname(row.filePath),
-      files: backupSetFiles(row.fileName, row.sidecars),
-    })
-    await markOffsite(row.id, null)
-    return { target: target.name, ok: true }
-  } catch (error) {
-    console.error(`[backup] ${row.slug}: ${row.fileName} was not copied off-box: ${errorText(error)}`)
-    const message = `${OFFSITE_ERROR_PREFIX}: see the panel log`
-    await markOffsite(row.id, message)
-    return { target: target.name, ok: false, error: message }
-  }
-}
-
-function errorText(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, 600)
-}
-
-async function markOffsite(id: string, failure: string | null): Promise<void> {
-  try {
-    await prisma.projectBackup.update({ where: { id }, data: { error: failure } })
-  } catch {
-    // The row may be gone (pruned meanwhile); nothing to record on.
-  }
-}
-
-/**
- * Try again for every completed database backup whose off-box copy failed (or never ran because
- * the target was down). Each backup is isolated: one failing does not stop the next. Returns how
- * many copies succeeded. A no-op when no target is configured.
- */
-export async function retryOffsiteCopies(limit = 20): Promise<number> {
-  let configured
-  try {
-    configured = selectBackupTarget()
-  } catch {
-    return 0 // misconfigured: createDatabaseBackup already reports it per backup
-  }
-  if (!configured) return 0
-  const rows = await prisma.projectBackup.findMany({
-    where: { kind: 'database', status: 'completed', error: { startsWith: OFFSITE_ERROR_PREFIX } },
-    orderBy: { createdAt: 'asc' },
-    take: limit,
-    select: { id: true, fileName: true, filePath: true, project: { select: { slug: true } } },
-  })
-  let copied = 0
-  for (const row of rows) {
-    if (!(await fs.stat(row.filePath).catch(() => null))) continue // pruned since: nothing to copy
-    const sidecars = !!(await fs.stat(manifestFilePath(row.filePath)).catch(() => null))
-    try {
-      const result = await copyBackupOffsite({
-        id: row.id,
-        fileName: row.fileName,
-        filePath: row.filePath,
-        slug: row.project.slug,
-        sidecars,
-      })
-      if (result?.ok) copied++
-    } catch (error) {
-      console.error(`[backup] retry of ${row.fileName} failed: ${errorText(error)}`)
-    }
-  }
-  return copied
 }
 
 export async function createDatabaseBackup(
@@ -587,9 +510,18 @@ export async function createDatabaseBackup(
     await fs.writeFile(manifestFilePath(filePath), formatManifest(manifest), { mode: 0o600 })
   }
 
+  // Decide what the target is owed BEFORE the row completes, and write it in the same update: a
+  // restart between "completed" and "copied" then leaves `pending`, which the scheduler retries.
+  const plan = planOffsite()
   await prisma.projectBackup.update({
     where: { id: row.id },
-    data: { status: 'completed', sizeBytes: BigInt(stat.size), sha256, completedAt: new Date() },
+    data: {
+      status: 'completed',
+      sizeBytes: BigInt(stat.size),
+      sha256,
+      completedAt: new Date(),
+      error: plan.mark,
+    },
   })
 
   const result: DatabaseBackupResult = {
@@ -599,14 +531,17 @@ export async function createDatabaseBackup(
     sha256,
     scope: scope.scope,
   }
-  const offsite = await copyBackupOffsite({
-    id: row.id,
-    fileName,
-    filePath,
-    slug: project.slug,
-    sidecars: full,
-  })
-  if (offsite) result.offsite = offsite
+  if (plan.result) {
+    result.offsite = plan.result // misconfigured: nothing to copy, already recorded on the row
+  } else if (plan.target) {
+    // Not awaited: an rsync can run for an hour, and the HTTP request or scheduler pass that took
+    // the backup must not wait for it. The row says `pending` until the copy finishes.
+    startOffsiteCopy(
+      { id: row.id, fileName, filePath, slug: project.slug, sidecars: full },
+      plan.target
+    )
+    result.offsite = { target: plan.target.name, ok: false, pending: true }
+  }
   return result
 }
 
@@ -811,19 +746,46 @@ export async function restoreDatabaseBackup(
     }
 
     // supabase_admin, not postgres: tables made through the SQL editor are owned by it, and
-    // --clean cannot ALTER a table its role does not own. The dump carries no owners (--no-owner),
-    // and default privileges in public re-grant anon/authenticated/service_role on what it creates.
-    const restore = await run('docker', [
-      'exec', container, 'pg_restore', '-U', 'supabase_admin', '-d', database,
-      '--no-owner', '--no-acl', '--clean', '--if-exists', '--single-transaction',
-      '-L', listInContainer, inContainer,
-    ])
+    // --clean cannot ALTER a table its role does not own. The dump carries no owners (--no-owner).
+    //
+    // A dump WITH ACL entries (the default full dump) replays them, inside a script that first
+    // clears the target's default privileges (see backup-restore-grants.ts): otherwise `--no-acl`
+    // drops custom-schema grants and the target's defaults re-grant what the source had revoked.
+    // A dump without ACL entries (older partial backups, `--no-acl`) keeps the old single
+    // transaction: default privileges in public re-grant anon/authenticated/service_role.
+    const keptList = filterRestoreList(listing.stdout)
+    const sqlInContainer = '/tmp/smbt-restore.sql'
+    const scriptInContainer = '/tmp/smbt-restore.script.sql'
+    const hostScript = `${backup.filePath}.restore.script.sql`
+    let restore
+    if (listHasAclEntries(keptList)) {
+      await fs.writeFile(hostScript, buildRestoreScript(sqlInContainer), { mode: 0o600 })
+      const cpScript = await run('docker', ['cp', hostScript, `${container}:${scriptInContainer}`])
+      if (cpScript.code !== 0) throw new Error(`Could not hand the restore script to ${target.slug}: ${cpScript.stderr.slice(-300)}`)
+      const render = await run('docker', [
+        'exec', container, 'pg_restore', '--no-owner', '--clean', '--if-exists',
+        '-L', listInContainer, '-f', sqlInContainer, inContainer,
+      ])
+      if (render.code !== 0) throw new Error(`pg_restore failed for ${target.slug}: ${render.stderr.slice(-600)}`)
+      restore = await run('docker', [
+        'exec', container, 'psql', '-X', '-q', '-U', 'supabase_admin', '-d', database, '-f', scriptInContainer,
+      ])
+    } else {
+      restore = await run('docker', [
+        'exec', container, 'pg_restore', '-U', 'supabase_admin', '-d', database,
+        '--no-owner', '--no-acl', '--clean', '--if-exists', '--single-transaction',
+        '-L', listInContainer, inContainer,
+      ])
+    }
     if (restore.code !== 0) {
       throw new Error(`pg_restore failed for ${target.slug}: ${restore.stderr.slice(-600)}`)
     }
   } finally {
     await fs.rm(hostList, { force: true })
-    await run('docker', ['exec', container, 'rm', '-f', inContainer, listInContainer]).catch(() => undefined)
+    await fs.rm(`${backup.filePath}.restore.script.sql`, { force: true })
+    await run('docker', [
+      'exec', container, 'rm', '-f', inContainer, listInContainer, '/tmp/smbt-restore.sql', '/tmp/smbt-restore.script.sql',
+    ]).catch(() => undefined)
   }
 
   await prisma.projectBackup.update({

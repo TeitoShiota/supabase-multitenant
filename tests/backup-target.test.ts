@@ -178,12 +178,19 @@ describe('buildRsyncArgs', () => {
     expect(args.slice(dashDash + 1)).toEqual([`${dir}/a.dump`, 'smtbackup@backup.example.test:/srv/smt-backups/acme-1/'])
   })
 
-  it('makes files owner-only on the target and keeps half-copied files out of the final name', () => {
+  it('makes files owner-only on the target', () => {
     const args = buildRsyncArgs(config, dir, 'acme-1', ['a.dump'])
     expect(args).toContain('--chmod=F600,D700')
-    expect(args).toContain('--partial')
     expect(args).toContain('--mkpath')
   })
+
+  it.each(['--partial', '--partial-dir', '--inplace', '--append', '--append-verify', '--delete'])(
+    'never uses %s: a half-copied file must not carry its final name (a write-once target would keep it)',
+    (flag) => {
+      const args = buildRsyncArgs(config, dir, 'acme-1', ['a.dump', 'a.dump.roles.sql'])
+      expect(args.some((a) => a === flag || a.startsWith(`${flag}=`))).toBe(false)
+    }
+  )
 
   it('brackets an IPv6 host and strips trailing slashes of the remote path', () => {
     const v6 = rsyncConfigFromEnv({ ...GOOD_ENV, BACKUP_OFFSITE_RSYNC_HOST: '2001:db8::1', BACKUP_OFFSITE_RSYNC_PATH: '/srv/x/' })
@@ -195,20 +202,33 @@ describe('buildRsyncArgs', () => {
     'my-very-long-project-name-'.repeat(6) + '1788963289601', // no length cap on project names
     'e-1788963289601', // name "æ" becomes "-" then the timestamp
     '1-2-3_x',
+    // The panel turns EVERY char outside [a-z0-9] into '-', so a name that starts with one gives a
+    // slug that starts with '-' (Ørestad, Æblehaven, " x", "-x"). Refusing those made the retry loop
+    // spin for ever on a backup that could never be copied.
+    '--1788963289601',
+    '-x-1788963289601',
+    '-',
   ])('accepts the slug %j the panel can really produce, with its longest file name', (slug) => {
     const longest = `${slug}_database_20261224T120000Z.dump.roles.sql`
     expect(longest.length).toBeLessThan(256)
-    expect(() => buildRsyncArgs(config, dir, slug, [longest])).not.toThrow()
+    const args = buildRsyncArgs(config, dir, slug, [longest])
+    // Never an option: the remote directory is host:/path/<slug>/, the sources are absolute paths,
+    // and everything after `--` is an operand.
+    expect(args.at(-1)).toBe(`smtbackup@backup.example.test:/srv/smt-backups/${slug}/`)
+    expect(args.indexOf('--')).toBeGreaterThan(0)
+    for (const operand of args.slice(args.indexOf('--') + 1)) {
+      expect(operand.startsWith('-')).toBe(false)
+    }
   })
 
-  it.each(['../evil', 'a/b', '-x', '', 'A', 'a b', 'a\nb', 'a\0b', '..', '.', 'x'.repeat(201), 'æ', 'a:b', 'a;b'])(
+  it.each(['../evil', 'a/b', '', 'A', 'a b', 'a\nb', 'a\0b', '..', '.', 'x'.repeat(201), 'æ', 'a:b', 'a;b'])(
     'refuses the slug %j (it becomes a remote directory name)',
     (slug) => {
       expect(() => buildRsyncArgs(config, dir, slug, ['a.dump'])).toThrow(BackupTargetConfigError)
     }
   )
 
-  it.each(['', '../x.dump', '/etc/passwd', 'a/b.dump', '-e', '--rsh=id', 'a b', 'a\nb', 'a\0b', '.hidden', 'a:b', 'x'.repeat(300), 'a;b'])(
+  it.each(['', '../x.dump', '/etc/passwd', 'a/b.dump', '--rsh=id', 'a b', 'a\nb', 'a\0b', '.hidden', 'a:b', 'x'.repeat(300), 'a;b'])(
     'refuses the file name %j',
     (file) => {
       expect(() => buildRsyncArgs(config, dir, 'acme-1', [file])).toThrow(BackupTargetConfigError)

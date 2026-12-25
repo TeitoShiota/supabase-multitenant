@@ -32,12 +32,14 @@ vi.mock('@/lib/db', () => ({
       findMany: vi.fn(async ({ where }: { where: Record<string, unknown> }) =>
         [...h.rows.values()]
           .filter((r) => {
-            const err = (where.error as { startsWith?: string } | undefined)?.startsWith
-            return (
-              r.kind === where.kind &&
-              r.status === where.status &&
-              (!err || (typeof r.error === 'string' && r.error.startsWith(err)))
-            )
+            const starts = (c: unknown) => (c as { error?: { startsWith?: string } } | undefined)?.error?.startsWith
+            const prefixes = [
+              starts(where),
+              ...((where.OR as unknown[] | undefined) ?? []).map(starts),
+            ].filter((p): p is string => typeof p === 'string')
+            const errorOk =
+              prefixes.length === 0 || prefixes.some((p) => typeof r.error === 'string' && r.error.startsWith(p))
+            return r.kind === where.kind && r.status === where.status && errorOk
           })
           .map((r) => ({ ...r, project: { slug: 'acme-1' } }))
       ),
@@ -45,6 +47,7 @@ vi.mock('@/lib/db', () => ({
         const row = h.rows.get(where.id)
         return row && row.projectId === where.projectId ? row : null
       }),
+      findUnique: vi.fn(async ({ where }: { where: { id: string } }) => h.rows.get(where.id) ?? null),
       delete: vi.fn(async ({ where }: { where: { id: string } }) => {
         h.rows.delete(where.id)
       }),
@@ -95,12 +98,16 @@ vi.mock('child_process', () => ({
 
 import {
   OFFSITE_ERROR_PREFIX,
+  OFFSITE_PENDING,
   InvalidBackupOptionsError,
   copyBackupOffsite,
   createDatabaseBackup,
   deleteBackup,
+  restoreDatabaseBackup,
   retryOffsiteCopies,
+  settleOffsiteCopies,
 } from '@/lib/backup'
+import { resetOffsiteInFlightForRestart, resetOffsiteRetryState } from '@/lib/backup-offsite'
 import { prisma } from '@/lib/db'
 
 const PROJECT = { id: 'p1', slug: 'acme-1' }
@@ -114,6 +121,8 @@ beforeEach(async () => {
   h.target = null
   h.targetError = null
   h.pushes = []
+  resetOffsiteInFlightForRestart()
+  resetOffsiteRetryState()
   h.behave = (args) => {
     if (args[0] === 'inspect') return { code: 0, stdout: 'POSTGRES_DB=supabase_multitenant\n' }
     if (isDump(args)) return { code: 0, stdout: 'PGDMP-binary-content' }
@@ -254,7 +263,11 @@ describe('off-box copy', () => {
   it('pushes dump, roles and manifest (manifest last) after the backup completed', async () => {
     h.target = okTarget()
     const result = await createDatabaseBackup(PROJECT)
-    expect(result.offsite).toEqual({ target: 'rsync', ok: true })
+    // Handed to the background: the request does not wait for rsync, and the row says so.
+    expect(result.offsite).toEqual({ target: 'rsync', ok: false, pending: true })
+    expect(h.rows.get(result.id)!.status).toBe('completed')
+    expect(h.rows.get(result.id)!.error).toBe(OFFSITE_PENDING)
+    await settleOffsiteCopies()
     expect(h.pushes).toEqual([
       {
         slug: 'acme-1',
@@ -265,9 +278,36 @@ describe('off-box copy', () => {
     expect(h.rows.get(result.id)!.error).toBeNull()
   })
 
+  it('every file the push names exists on disk when it is pushed, and the manifest lists the dump and roles', async () => {
+    // Guards the create path itself, not buildRsyncArgs: a push that names a file the backup did
+    // not write (or leaves one out) is caught here, whatever the target does with it.
+    let seen: string[] = []
+    h.target = {
+      name: 'rsync',
+      push: async (set: unknown) => {
+        const s = set as { dir: string; files: string[] }
+        seen = await Promise.all(
+          s.files.map(async (f) => `${f}:${(await fs.stat(path.join(s.dir, f))).size > 0}`)
+        )
+        h.pushes.push(set)
+      },
+    }
+    const result = await createDatabaseBackup(PROJECT)
+    await settleOffsiteCopies()
+    expect(seen).toEqual([
+      `${result.fileName}:true`,
+      `${result.fileName}.roles.sql:true`,
+      `${result.fileName}.sha256:true`,
+    ])
+    const manifest = await fs.readFile(path.join(h.base, 'acme-1', `${result.fileName}.sha256`), 'utf8')
+    expect(manifest).toContain(result.fileName)
+    expect(manifest).toContain(`${result.fileName}.roles.sql`)
+  })
+
   it('a partial dump pushes just the dump', async () => {
     h.target = okTarget()
     const result = await createDatabaseBackup(PROJECT, { schemas: ['public'] })
+    await settleOffsiteCopies()
     expect((h.pushes[0] as { files: string[] }).files).toEqual([result.fileName])
   })
 
@@ -280,7 +320,7 @@ describe('off-box copy', () => {
     }
     const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const result = await createDatabaseBackup(PROJECT)
-    expect(result.offsite?.ok).toBe(false)
+    await settleOffsiteCopies()
     const row = h.rows.get(result.id)!
     expect(row.status).toBe('completed')
     expect(String(row.error)).toMatch(new RegExp(`^${OFFSITE_ERROR_PREFIX}`))
@@ -304,17 +344,56 @@ describe('off-box copy', () => {
     spy.mockRestore()
   })
 
+  it('the create call does not wait for a slow copy', async () => {
+    let release: () => void = () => undefined
+    let started: () => void = () => undefined
+    const pushStarted = new Promise<void>((resolve) => (started = resolve))
+    h.target = {
+      name: 'rsync',
+      push: () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+          started()
+        }),
+    }
+    const result = await createDatabaseBackup(PROJECT) // would hang here if it awaited the push
+    expect(result.offsite).toEqual({ target: 'rsync', ok: false, pending: true })
+    expect(h.rows.get(result.id)!.error).toBe(OFFSITE_PENDING)
+    await pushStarted
+    release()
+    await settleOffsiteCopies()
+    expect(h.rows.get(result.id)!.error).toBeNull()
+  })
+
+  it('a restart in the middle of the copy leaves a row the next pass picks up', async () => {
+    // Simulate the process dying while the push runs: the push never resolves, nothing writes
+    // the row again. The row must already say "owed", not "done".
+    h.target = { name: 'rsync', push: () => new Promise<void>(() => undefined) }
+    const result = await createDatabaseBackup(PROJECT)
+    expect(h.rows.get(result.id)!.error).toBe(OFFSITE_PENDING)
+    // "New process": nothing in flight, a working target.
+    resetOffsiteInFlightForRestart()
+    h.target = okTarget()
+    expect(await retryOffsiteCopies()).toBe(1)
+    expect(h.rows.get(result.id)!.error).toBeNull()
+    expect(h.pushes).toHaveLength(1)
+  })
+
   it('copyBackupOffsite never throws, even when the row is gone', async () => {
     h.target = okTarget()
+    const dir = path.join(h.base, 'acme-1')
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(path.join(dir, 'a.dump'), 'x')
     await expect(
-      copyBackupOffsite({ id: 'missing', fileName: 'a.dump', filePath: '/x/a.dump', slug: 'acme-1', sidecars: false })
+      copyBackupOffsite({ id: 'missing', fileName: 'a.dump', filePath: path.join(dir, 'a.dump'), slug: 'acme-1', sidecars: false })
     ).resolves.toEqual({ target: 'rsync', ok: true })
   })
 
-  it('retries failed copies later, flips the flag, and skips backups that were pruned', async () => {
+  it('retries failed copies later, flips the flag, and gives up on backups whose files are gone', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     h.target = { name: 'rsync', push: async () => Promise.reject(new Error('down')) }
     const first = await createDatabaseBackup(PROJECT)
+    await settleOffsiteCopies()
     expect(String(h.rows.get(first.id)!.error)).toMatch(/^off-box copy failed/)
 
     // A second failed backup whose files were pruned meanwhile.
@@ -327,8 +406,8 @@ describe('off-box copy', () => {
     expect(await retryOffsiteCopies()).toBe(1)
     expect(h.rows.get(first.id)!.error).toBeNull()
     expect(h.pushes).toHaveLength(1)
-    expect(String(h.rows.get('ghost')!.error)).toMatch(/^off-box copy failed/)
-    // Nothing left to retry: a second pass copies nothing.
+    // Abandoned, not retried for ever.
+    expect(String(h.rows.get('ghost')!.error)).toMatch(/^off-box copy abandoned/)
     expect(await retryOffsiteCopies()).toBe(0)
     spy.mockRestore()
   })
@@ -344,6 +423,7 @@ describe('off-box copy', () => {
     h.target = { name: 'rsync', push: async () => Promise.reject(new Error('down')) }
     const a = await createDatabaseBackup(PROJECT)
     const b = await createDatabaseBackup({ id: 'p1', slug: 'acme-1' })
+    await settleOffsiteCopies()
     let n = 0
     h.target = {
       name: 'rsync',
@@ -367,5 +447,69 @@ describe('deleting a backup removes its roles file and manifest too', () => {
     expect(await deleteBackup(result.id, 'p1')).toBe(true)
     expect(await list()).toEqual([])
     expect(h.rows.size).toBe(0)
+  })
+})
+
+describe('panel restore keeps privileges (constitution IV)', () => {
+  const TARGET = { id: 'p2', slug: 'acme-2', status: 'active' }
+  const FULL_LISTING = [
+    ';',
+    '3673; 0 0 ACL - SCHEMA app_private supabase_admin',
+    '3700; 0 0 ACL public TABLE secrets supabase_admin',
+    '210; 1259 16400 TABLE public p supabase_admin',
+  ].join('\n')
+  const NO_ACL_LISTING = ';\n210; 1259 16400 TABLE public p supabase_admin\n'
+
+  async function restoreWith(listing: string) {
+    const dump = path.join(h.base, 'x.dump')
+    await fs.writeFile(dump, 'PGDMP')
+    h.rows.set('b1', { id: 'b1', kind: 'database', status: 'completed', fileName: 'x.dump', filePath: dump })
+    h.behave = (args) => {
+      if (args[0] === 'inspect') return { code: 0, stdout: 'POSTGRES_DB=supabase_multitenant\n' }
+      if (args.includes('pg_restore') && args.includes('-l')) return { code: 0, stdout: listing }
+      if (args.includes('psql') && args.includes('-tAc')) return { code: 0, stdout: '0\n' }
+      return { code: 0 }
+    }
+    h.calls = []
+    await restoreDatabaseBackup('b1', TARGET)
+    return h.calls.filter((a) => a[0] === 'exec')
+  }
+
+  it('a dump with ACL entries is rendered to SQL (ACLs kept) and run by psql in ONE transaction script', async () => {
+    const execs = await restoreWith(FULL_LISTING)
+    const render = execs.find((a) => a.includes('pg_restore') && a.includes('-f'))!
+    const psql = execs.find((a) => a.includes('psql') && a.includes('-f'))!
+    expect(render).toBeDefined()
+    expect(render).not.toContain('--no-acl') // the whole point: grants and revokes survive
+    expect(render).toEqual(expect.arrayContaining(['--no-owner', '--clean', '--if-exists', '-L']))
+    expect(psql).toEqual(expect.arrayContaining(['-U', 'supabase_admin', '-f', '/tmp/smbt-restore.script.sql']))
+    // Never the old direct restore (it would drop ACLs).
+    expect(execs.some((a) => a.includes('pg_restore') && a.includes('-d'))).toBe(false)
+  })
+
+  it('a dump without ACL entries keeps the single-transaction --no-acl restore', async () => {
+    const execs = await restoreWith(NO_ACL_LISTING)
+    const direct = execs.find((a) => a.includes('pg_restore') && a.includes('-d'))!
+    expect(direct).toEqual(expect.arrayContaining(['--no-owner', '--no-acl', '--single-transaction']))
+    expect(execs.some((a) => a.includes('psql') && a.includes('-f'))).toBe(false)
+  })
+
+  it('a failing render stops the restore before anything touches the database', async () => {
+    const dump = path.join(h.base, 'y.dump')
+    await fs.writeFile(dump, 'PGDMP')
+    h.rows.set('b2', { id: 'b2', kind: 'database', status: 'completed', fileName: 'y.dump', filePath: dump })
+    h.behave = (args) => {
+      if (args[0] === 'inspect') return { code: 0, stdout: 'POSTGRES_DB=supabase_multitenant\n' }
+      if (args.includes('pg_restore') && args.includes('-l')) return { code: 0, stdout: FULL_LISTING }
+      if (args.includes('psql') && args.includes('-tAc')) return { code: 0, stdout: '0\n' }
+      if (args.includes('pg_restore') && args.includes('-f')) return { code: 1, stderr: 'boom' }
+      return { code: 0 }
+    }
+    h.calls = []
+    await expect(restoreDatabaseBackup('b2', TARGET)).rejects.toThrow(/pg_restore failed/)
+    expect(h.calls.some((a) => a.includes('psql') && a.includes('-f'))).toBe(false)
+    // temp files are cleaned up either way
+    await expect(fs.stat(`${dump}.restore.script.sql`)).rejects.toThrow()
+    await expect(fs.stat(`${dump}.restore.list`)).rejects.toThrow()
   })
 })

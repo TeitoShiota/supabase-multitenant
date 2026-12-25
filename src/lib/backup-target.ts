@@ -66,8 +66,8 @@ const USER = /^[a-z_][a-z0-9_-]{0,31}$/
 const SAFE_ABS_PATH = /^\/[A-Za-z0-9._/-]{0,1023}$/
 // Every slug the panel can make: name with anything but [a-z0-9] turned into '-', then '-<ms timestamp>'. No
 // length cap exists upstream, so allow what a file name can carry (slug + '_database_<stamp>.dump.roles.sql' < 255).
-const SLUG = /^[a-z0-9][a-z0-9_-]{0,199}$/
-const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/
+const SLUG = /^[a-z0-9_-]{1,200}$/
+const FILE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$/
 
 function requireEnv(env: Record<string, string | undefined>, key: string): string {
   const value = env[key]
@@ -151,8 +151,11 @@ export function rsyncSshCommand(config: RsyncTargetConfig): string {
  * The rsync argument vector for one batch of files of one project. Pure: unit tested.
  *
  *  - never `--delete`: the target keeps its own history, and a bug here must not erase it;
- *  - never `--inplace`: rsync writes a temp file and renames it, so a half-copied file never
- *    carries its final name on the target;
+ *  - never `--inplace` and never `--partial`: rsync writes a temp file (`.name.XXXXXX`) and renames
+ *    it when the file is complete, so a half-copied file never carries its final name on the
+ *    target. `--partial` would keep the half file UNDER the final name, and a write-once target
+ *    (which refuses to overwrite) would then keep the truncated file for good while the retry
+ *    reports success;
  *  - `--chmod`: files arrive owner-only (they hold data and password hashes);
  *  - `--` before the operands, so a file name can never be read as an option.
  */
@@ -174,7 +177,6 @@ export function buildRsyncArgs(
   const destination = `${config.user}@${config.host.includes(':') ? `[${config.host}]` : config.host}:${remoteDir}`
   return [
     '--archive',
-    '--partial',
     '--mkpath',
     '--chmod=F600,D700',
     '--no-motd',
