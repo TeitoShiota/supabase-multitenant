@@ -8,7 +8,7 @@ const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as 
 type Method = (typeof METHODS)[number]
 
 // Vite resolves this at transform time; keys look like `/src/app/api/account/route.ts`.
-const loaders = import.meta.glob('/src/app/**/route.ts') as Record<string, () => Promise<Record<string, unknown>>>
+const loaders = import.meta.glob('/src/app/**/route.{ts,tsx,js,jsx,mjs,cjs}') as Record<string, () => Promise<Record<string, unknown>>>
 
 export interface RouteRef {
   /** `METHOD api/projects/[id]` (no leading slash, no trailing `/route.ts`). */
@@ -23,7 +23,7 @@ export async function discoverRoutes(): Promise<RouteRef[]> {
   const out: RouteRef[] = []
   for (const [file, load] of Object.entries(loaders)) {
     const mod = await load()
-    const template = file.replace(/^\/src\/app\//, '').replace(/\/route\.ts$/, '')
+    const template = file.replace(/^\/src\/app\//, '').replace(/\/route\.(?:[cm]?[jt]sx?)$/, '')
     for (const method of METHODS) {
       if (typeof mod[method] === 'function') out.push({ key: `${method} ${template}`, method, template, file })
     }
