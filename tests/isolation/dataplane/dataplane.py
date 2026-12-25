@@ -186,8 +186,23 @@ def mounts_docker_sock(inspect: dict, project_dir: str | None = None, volume_inf
         # resolved there (symlinked ancestors, file links, relative links), both against the resolved
         # project dir. realpath is not strict: a source that does not exist resolves lexically.
         written = _norm(src)
-        resolved = os.path.realpath(src) if written else None
-        if not (_under(written, root) and _under(resolved, real_root)):
+        try:
+            # a dangling or looping link anywhere on the path as written ('..' is applied by the kernel
+            # after the links before it, so walk the raw components) cannot be judged: refused. A source
+            # that does not exist at all (no link involved) resolves non-strictly: Docker creates it.
+            if written:
+                acc = ''
+                for seg in src.split('/'):
+                    acc = acc + '/' + seg if seg else acc
+                    if acc and os.path.islink(acc) and not os.path.exists(acc):
+                        raise FileNotFoundError(acc)
+            resolved = os.path.realpath(src) if written else None
+        except (OSError, RuntimeError, ValueError):
+            bad.append(f'{label} {src} (dangling or looping link on the path)')
+            return
+        # lexical form: under the project dir as written, or as its resolved form (a symlinked project root)
+        lexical_ok = _under(written, root) or _under(written, real_root)
+        if not (lexical_ok and _under(resolved, real_root)):
             bad.append(f'{label} {src}' + (f' (resolves to {resolved})' if resolved and resolved != written else ''))
 
     for m in inspect.get('Mounts') or []:
@@ -359,6 +374,29 @@ def selftest() -> int:
         for name, src in (('plain bind', 'volumes/data'), ('link that stays inside', 'volumes/inner')):
             assert not mounts_docker_sock(bind(os.path.join(proj, src)), project_dir=proj), f'false positive: {name}'
         assert not mounts_docker_sock(bind(os.path.join(proj, 'volumes', 'not-yet-created')), project_dir=proj)
+        # path identity, lexical AND resolved: dangling/looping links, '..' after a link, intermediate links
+        os.symlink(os.path.join(proj, 'volumes', 'gone'), os.path.join(proj, 'volumes', 'dangling'))
+        os.symlink(os.path.join(proj, 'volumes', 'loop2'), os.path.join(proj, 'volumes', 'loop1'))
+        os.symlink(os.path.join(proj, 'volumes', 'loop1'), os.path.join(proj, 'volumes', 'loop2'))
+        os.makedirs(os.path.join(proj, 'volumes', 'x'))
+        os.symlink('/var/run', os.path.join(proj, 'volumes', 'x', 'hop'))
+        for name, src in (('dangling leaf', 'volumes/dangling'), ('dangling intermediate', 'volumes/dangling/sub'),
+                          ('looping link', 'volumes/loop1'), ('looping intermediate', 'volumes/loop1/sub'),
+                          ('.. after a link (lexically inside, really /var)', 'volumes/x/hop/../zz'),
+                          ('.. after a link to the socket dir', 'volumes/run/../run/docker.sock'),
+                          ('intermediate link then file', 'volumes/run/docker.sock'),
+                          ('the project dir parent', '..'), ('outside sibling by ..', '../../../..')):
+            assert mounts_docker_sock(bind(os.path.join(proj, src)), project_dir=proj), f'path identity escape missed: {name}'
+        # symlinked project root: binds written through the link or through the real path are both inside
+        link_root = os.path.join(os.path.realpath(tmp), 'rootlink')
+        os.symlink(os.path.join(os.path.realpath(tmp), 'projects', 'p1', 'docker'), link_root)
+        assert not mounts_docker_sock(bind(os.path.join(link_root, 'volumes', 'data')), project_dir=link_root)
+        assert not mounts_docker_sock(bind(os.path.join(proj, 'volumes', 'data')), project_dir=link_root)
+        # written outside the (differently spelled) root but resolving inside: refused, a link that can be
+        # retargeted after the check is not evidence of containment (conservative: a loud false positive)
+        assert mounts_docker_sock(bind(os.path.join(link_root, 'volumes', 'data')), project_dir=proj)
+        assert mounts_docker_sock(bind(os.path.join(link_root, 'volumes', 'run')), project_dir=link_root)
+        assert mounts_docker_sock(bind('/var/run'), project_dir=link_root)
     # every attached network must be the tenant's own, not only HostConfig.NetworkMode
     assert mounts_docker_sock(bind('/x', nets=('p1_default', 'p2_default')), project_dir='/x')
     assert mounts_docker_sock({'Name': '/p1-x', 'HostConfig': {'NetworkMode': 'p1_default'},
