@@ -254,13 +254,14 @@ describe('assertComposeBinds: the host must see every bind source directory', ()
   it('a compose file that cannot be resolved (broken YAML, missing required variable) is not probed and warns: compose stops on it by itself', async () => {
     const warnings: string[] = []
     const failing = async () => {
-      throw new Error('error while interpolating services.a.volumes.[]: required variable NOPE is missing a value')
+      throw Object.assign(new Error('error while interpolating services.a.volumes.[]: required variable NOPE is missing a value'), { code: 1 })
     }
     await assertComposeBinds(dockerDir, ENV, { run: failing, guard: guardDeps(() => 'no'), warn: (m) => warnings.push(m) })
     expect(warnings).toHaveLength(1)
     expect(warnings[0]).toContain('NOPE')
-    await assertComposeBinds(dockerDir, ENV, { run: run('not json'), guard: guardDeps(() => 'no'), warn: (m) => warnings.push(m) })
-    expect(warnings).toHaveLength(2)
+    expect(warnings).toHaveLength(1)
+    // a successful run whose output is not a JSON object is not 'compose rejected the file': refused
+    await expect(assertComposeBinds(dockerDir, ENV, { run: run('not json'), guard: guardDeps(() => 'no'), warn: (m) => warnings.push(m) })).rejects.toBeInstanceOf(DataPathError)
   })
 
   it('a relative source is refused without asking the daemon', async () => {

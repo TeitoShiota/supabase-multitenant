@@ -123,6 +123,24 @@ function isUnder(child: string, dir: string): boolean {
 
 const octal = (f: string) => f.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8)))
 
+/**
+ * Every mount point in a `/proc/self/mountinfo` text (field 5, octal escapes decoded, normalised,
+ * absolute only). Lines that are not mountinfo lines are skipped. The compose bind check uses it
+ * to find what the panel itself mounted below a bind source.
+ */
+export function ownMountPoints(mountinfo: string): string[] {
+  const points: string[] = []
+  for (const line of mountinfo.split('\n')) {
+    const sep = line.indexOf(' - ')
+    if (sep < 0) continue
+    const field = line.slice(0, sep).split(' ')[4]
+    if (!field) continue
+    const point = norm(octal(field))
+    if (path.posix.isAbsolute(point)) points.push(point)
+  }
+  return points
+}
+
 /** Where this process has `dir` from, read off its own mountinfo. A hint, never a verdict. */
 function mountinfoHint(mountinfo: string, dir: string): string | null {
   let best: { point: string; root: string; fstype: string; source: string } | null = null
