@@ -267,6 +267,36 @@ export async function rollbackFailedCreate(created: CreatedProjectResources): Pr
   return failed
 }
 
+// Longest readable part of a slug. With '-' and a 13-digit ms timestamp the slug stays at 54
+// characters, so `<slug>-studio` is still a valid DNS label (63) and a valid folder/compose name.
+const SLUG_BASE_MAX = 40
+
+/**
+ * The readable part of a project slug: lower case ASCII letters and digits joined by single dashes.
+ * æ/ø/å become ae/oe/aa, other letters lose their diacritics (NFKD), everything else becomes a dash.
+ * Never empty, never starts or ends with a dash.
+ */
+export function slugifyProjectName(name: string): string {
+  const base = name
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/æ/g, 'ae')
+    .replace(/ø/g, 'oe')
+    .replace(/å/g, 'aa')
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+/, '')
+    .slice(0, SLUG_BASE_MAX)
+    .replace(/-+$/, '')
+  return base || 'project'
+}
+
+/** `<name>-<timestamp>`: matches `^[a-z0-9][a-z0-9_-]*$`, what compose namespacing and project names accept. */
+export function projectSlug(name: string, timestamp: number): string {
+  return `${slugifyProjectName(name)}-${timestamp}`
+}
+
 export async function createProject(
   name: string,
   userId: string,
@@ -306,7 +336,7 @@ export async function createProject(
     await ensureCoreSeeded(getCoreBasePath())
     // Generate unique slug
     const timestamp = Date.now()
-    const slug = `${name.toLowerCase().replace(/[^a-z0-9]/g, '-')}-${timestamp}`
+    const slug = projectSlug(name, timestamp)
 
     // Create project in database
     const project = await prisma.project.create({

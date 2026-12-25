@@ -138,6 +138,19 @@ describe('createProject rolls back a failed create', () => {
     expect(dockerCalls).toEqual([])
   })
 
+  it.each(['Ørestad', 'Æblehaven', 'Åbyhøj', '../x', '---', ''])(
+    'a name that starts with a non-[a-z0-9] character (%j) creates a project',
+    async (name) => {
+      const result = await createProject(name, 'user-1')
+
+      expect(result.success).toBe(true)
+      const slug = mocks.projectCreate.mock.calls[0][0].data.slug as string
+      expect(slug).toMatch(/^[a-z0-9][a-z0-9_-]*$/)
+      expect(await projectFolders()).toEqual([slug])
+      expect(mocks.projectDelete).not.toHaveBeenCalled()
+    },
+  )
+
   it('copy fails: no folder, no row, and the user sees the copy error', async () => {
     mocks.exec.mockImplementation((cmd: string, ...rest: unknown[]) => {
       const cb = rest[rest.length - 1] as (err: Error | null, out?: unknown) => void
@@ -400,8 +413,10 @@ describe('reviewer attacks: the rollback only ever tears down this project', () 
   })
 
   it.each(['Ørestad', 'Æblehaven', 'Åbyhøj', '-x', '../x', '.env'])(
-    'a user-chosen name %j that the namespacing rejects cannot make the rollback tear down `supabase`',
+    'a user-chosen name %j whose create fails after the copy cannot make the rollback tear down `supabase`',
     async (name) => {
+      mocks.allocateSlot.mockRejectedValue(new Error('no free gateway slot'))
+
       const result = await createProject(name, 'user-1')
 
       expect(result.success).toBe(false)
