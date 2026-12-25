@@ -3,6 +3,7 @@ import { requireProjectPermission } from '@/lib/access'
 import {
   BACKUP_KINDS,
   BackupNotReadyError,
+  InvalidBackupOptionsError,
   DEFAULT_RETENTION,
   createDatabaseBackup,
   createStorageBackup,
@@ -56,10 +57,13 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     try {
       created =
         kind === 'database'
-          ? await createDatabaseBackup(project, { schemas: body?.schemas })
+          ? await createDatabaseBackup(project, { schemas: body?.schemas, scope: body?.scope })
           : await createStorageBackup(project)
     } catch (error) {
       // "The project is not running yet" is an instruction, not a server fault.
+      if (error instanceof InvalidBackupOptionsError) {
+        return NextResponse.json({ error: error.message }, { status: error.status })
+      }
       if (error instanceof BackupNotReadyError) {
         return NextResponse.json({ error: error.message }, { status: error.status })
       }

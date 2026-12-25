@@ -19,10 +19,83 @@ Every artifact records its size and a sha256 in the panel database (`project_bac
 
 ### Dump scope
 
-The default scope is the **application schema only** (`public`). Platform-managed schemas
-(`auth`, `storage`, `realtime`, …) are opt-in via the `schemas` option, because dumping them
-into a fresh project clashes with the roles and objects that project's own init scripts
-create. For a full platform move, request them explicitly — see #92 (auth migration).
+The default is the **whole database** (`pg_dump -Fc` as `supabase_admin`, owners and grants
+kept): every schema the application created, `auth`, `storage`, `vault`, `cron` (pg_cron jobs),
+extensions and the realtime publication. Two files sit next to the dump:
+
+| File | Content |
+| --- | --- |
+| `<dump>.roles.sql` | `pg_dumpall --roles-only`: roles and password hashes (owner-only, mode 600) |
+| `<dump>.sha256` | `sha256sum` lines for the dump and the roles file; written last, so its presence means the set is complete |
+
+If the roles dump fails, the whole backup fails: a full backup without its roles is not one.
+
+The old partial mode is still there: name `schemas` (or `"scope":"partial"`, which means
+`public`, `auth`, `storage`) and you get the previous dump, without owners or grants and without
+roles/manifest. `"scope":"full"` with `schemas` is refused rather than guessed at.
+
+The panel's **restore** into a live project replays only application schemas plus `auth.users`/
+`identities` and storage bucket/object rows; it skips extensions, event triggers, publications and
+the platform-owned schemas (`cron`, `vault`, `realtime`, `graphql*`, `extensions`, ...), because the
+target has its own.
+
+**A restore is all-or-nothing.** One psql transaction does everything that changes the target: it
+creates a bare `NOLOGIN` stub for each role named in the backup's roles file that the target lacks
+(a `GRANT ... TO app_reader` in the dump needs the role to exist; roles are cluster-wide and a dump
+never carries them), replaces the end users and storage rows, replays the dump, and sets default
+privileges. If any step fails the whole transaction rolls back and the project is as it was
+(before, the end users were wiped in a separate committed call and lost on every failed replay).
+A replay that holds psql meta-commands (`\connect`, `\!`, ...) or more than one transaction is refused before anything runs: only `\restrict`/`\unrestrict` are let through. A backup without a roles file (an upload) that names a role the target lacks fails with the role's
+name and "nothing was changed"; create the role and restore again.
+
+**Privileges survive the panel restore.** A dump that carries ACL entries (the default full dump) is
+rendered to SQL with its grants and revokes. The target's default privileges are saved by name,
+cleared before the replay and put back afterwards only where the dump has none: the dump's own
+`DEFAULT ACL` entries win for every schema the replay recreates. Both halves are needed: `--no-acl`
+loses the grants on custom schemas (`authenticated` could no longer read them), and the target's
+defaults would re-grant what the source had revoked (`anon` could execute a function, or read every
+table created after the restore). A dump without ACL entries (older partial backups, uploads) keeps the
+previous behaviour, where the target's default privileges grant `anon`/`authenticated`/`service_role`
+on what it creates.
+
+**File names are unique.** Two backups of one project in the same second no longer share a name:
+the name is claimed with an exclusive create and the stamp moves on by a second when it is taken, so
+a second backup can never truncate the first one's dump, roles file or manifest.
+
+A disaster restore of a *whole database* (new server, empty database) is
+`pg_restore` of the full dump after the roles file, into a database created by the superuser
+(`pg_restore --clean --if-exists --exit-on-error -U supabase_admin -d <db>`).
+
+**Vault secrets** are stored encrypted with a key that lives in the database container
+(`pgsodium_root.key`), not in the dump. They restore as ciphertext and decrypt only on a server
+with the same key. Back that key up separately if you use Vault.
+
+**pg_cron** can only be created in the database named by `cron.database_name`; a restore target
+must be started with that setting pointing at the restored database.
+
+### Off-box copy
+
+Set `BACKUP_OFFSITE_TARGET=rsync` (see `.env.example`) and every completed backup (database dumps, storage archives and uploaded dumps or archives) is also
+copied to another host over SSH: a dump's roles file and manifest travel with it (dump and roles first, manifest last). Host keys are always
+verified against the `known_hosts` file you name. The panel never passes `--delete`, `--inplace` or
+`--partial`: rsync writes a hidden temp file and renames it when complete, so a half-copied file never
+carries its final name on the target.
+
+The copy runs **in the background**: the request or scheduler pass that took the backup does not wait
+for it (an rsync can take an hour). The row's `error` column is the copy's state:
+
+| `error` | meaning | retried |
+|---|---|---|
+| `null` | copied, or no target configured | no |
+| `off-box copy pending` | a copy is owed (written in the same update that completes the row, so a restart mid-copy leaves it) | yes |
+| `off-box copy failed: ...` | the last attempt failed; the detail is in the panel log, not the API | yes, backing off 15 min, 30 min, ... up to 6 h per backup |
+| `off-box copy abandoned: ...` | can never be copied (local files gone, a name the target refuses) | no |
+
+A failed copy never fails the backup: the row keeps `status=completed`. A backup that keeps failing
+backs off instead of holding the head of the queue, so the ones behind it still get their turn. A
+misconfigured target is reported on the row too, so it cannot pass unnoticed. New targets plug into
+`TARGET_FACTORIES` in `src/lib/backup-target.ts`. Project slugs may start with `-` (the panel makes
+those from names such as "Ørestad"): they are accepted, and no operand can be read as an option.
 
 ## Retention
 

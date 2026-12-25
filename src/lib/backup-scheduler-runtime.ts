@@ -14,6 +14,7 @@ import {
   DEFAULT_RETENTION,
   createDatabaseBackup,
   pruneBackups,
+  retryOffsiteCopies,
 } from '@/lib/backup'
 import {
   DEFAULT_BACKUP_INTERVAL_HOURS,
@@ -72,6 +73,12 @@ export async function backupPass(intervalMs: number): Promise<void> {
         )
       }
     }
+    // Backups whose off-box copy failed earlier (target down, key rotated) get another go.
+    const retried = await retryOffsiteCopies().catch((error) => {
+      console.error(`[backup-scheduler] off-box retry failed: ${error instanceof Error ? error.message : error}`)
+      return 0
+    })
+    if (retried > 0) console.log(`[backup-scheduler] copied ${retried} earlier backup(s) off-box`)
   } finally {
     running = false
   }

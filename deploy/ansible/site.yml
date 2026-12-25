@@ -1,0 +1,17 @@
+---
+# Template. Do not run from this repository.
+- name: Receiving side of the off-box backup copy
+  hosts: smt_backup_target
+  become: true
+  roles:
+    - role: smt_backup
+      vars:
+        smt_backup_side: target
+
+- name: Source side of the off-box backup copy
+  hosts: smt_backup_source
+  become: true
+  roles:
+    - role: smt_backup
+      vars:
+        smt_backup_side: source

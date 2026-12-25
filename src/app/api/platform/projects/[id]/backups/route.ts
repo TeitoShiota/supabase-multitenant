@@ -6,6 +6,7 @@ import {
   DEFAULT_RETENTION,
   type BackupKind,
   BackupNotReadyError,
+  InvalidBackupOptionsError,
   createDatabaseBackup,
   createStorageBackup,
   listBackups,
@@ -30,7 +31,7 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
   try {
     const actor = await requirePlatformAccess(request, 'admin')
     const { id } = await ctx.params
-    const body = (await request.json().catch(() => ({}))) as { kind?: string; schemas?: string[] }
+    const body = (await request.json().catch(() => ({}))) as { kind?: string; schemas?: unknown; scope?: unknown }
 
     const project = await prisma.project.findFirst({ where: { OR: [{ slug: id }, { id }] } })
     if (!project) return NextResponse.json({ error: 'No such project' }, { status: 404 })
@@ -45,9 +46,12 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
     try {
       created =
         kind === 'database'
-          ? await createDatabaseBackup(target, { schemas: body.schemas })
+          ? await createDatabaseBackup(target, { schemas: body.schemas, scope: body.scope })
           : await createStorageBackup(target)
     } catch (error) {
+      if (error instanceof InvalidBackupOptionsError) {
+        return NextResponse.json({ error: error.message }, { status: error.status })
+      }
       if (error instanceof BackupNotReadyError) {
         return NextResponse.json({ error: error.message }, { status: error.status })
       }
