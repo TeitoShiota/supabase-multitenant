@@ -1,4 +1,5 @@
 import type { Tenant, World } from './fixture'
+import type { Entitled } from './entitled'
 
 /**
  * Every HTTP route the panel exposes, and what the isolation suite does to it.
@@ -38,6 +39,15 @@ export interface Entry {
   calls?: (victim: Tenant, own: Tenant, world: World) => Call[]
   /** Statuses that count as "refused". Default 401/403/404. */
   denied?: number[]
+  /**
+   * Who passes the guard, when the default for the guard flavour (see entitled.ts) is wrong. Every attack
+   * call is also made by this caller as a positive control: it must NOT be refused.
+   */
+  entitled?: (victim: Tenant, world: World) => Entitled
+  /** Only the account that minted the resource may use the route (a token revoking itself): adds the other admin's token as attacker. */
+  creatorOnly?: boolean
+  /** The route re-reads `users.disabled` itself, not only through the session: adds a disabled admin whose session is still presented. */
+  recheckDisabled?: boolean
   /** Read-only side effects that are not an effect on a tenant (e.g. a status refresh). Matches the recorded call. */
   allowEffects?: RegExp
   /** Values of the victim that the route discloses on purpose to a caller who holds the credential. */
@@ -248,10 +258,10 @@ export const manifest: Record<string, Entry> = {
   'GET api/platform/projects/[id]/usage': { kind: 'platform', guard: 'read', calls: (v) => [{ params: T(v) }] },
   'GET api/tokens': { kind: 'platform', guard: 'read', calls: () => [{}] },
   'POST api/tokens': { kind: 'platform', guard: 'admin', calls: () => [{ body: { name: 'evil', scope: 'admin' } }] },
-  'DELETE api/tokens/[id]': { kind: 'platform', guard: 'admin', calls: (_v, _o, w) => [{ params: { id: w.tokens.admin.slice(0, 8) } }] },
+  'DELETE api/tokens/[id]': { kind: 'platform', guard: 'admin', calls: (_v, _o, w) => [{ params: { id: w.tokenId } }], creatorOnly: true },
 
   // ---------------------------------------------------------------- platform-wide (system level)
-  'POST api/gateway/sync': { kind: 'platform-wide', guard: 'system administrator (users.role owner|admin)', calls: () => [{ body: {} }] },
+  'POST api/gateway/sync': { kind: 'platform-wide', guard: 'system administrator (users.role owner|admin)', calls: () => [{ body: {} }], recheckDisabled: true },
   'GET api/system/check': { kind: 'platform-wide', guard: 'system administrator', calls: () => [{}], knownGap: 'any signed-in user may run the host Docker check (and `docker pull`)' },
   'GET api/system/metrics': { kind: 'platform-wide', guard: 'system administrator', calls: () => [{}], knownGap: 'any signed-in user may read host-wide container metrics' },
   'GET api/system/backups/run': { kind: 'public', guard: 'none', reason: 'static hint text, no data' },
@@ -277,6 +287,7 @@ export const manifest: Record<string, Entry> = {
   'POST api/ai/[projectId]/v1/[...path]': {
     kind: 'tenant',
     guard: 'the project internal token as Bearer',
+    entitled: (v) => ({ as: null, headers: { authorization: `Bearer ${v.aiToken}` } }),
     calls: (v, own) => [
       { params: { projectId: v.project.id, path: ['responses'] }, body: { model: 'x', input: 'hi' } },
       { params: { projectId: v.project.id, path: ['responses'] }, body: { model: 'x' }, headers: { authorization: 'Bearer ' } },

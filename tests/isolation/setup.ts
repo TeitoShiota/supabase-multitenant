@@ -10,20 +10,29 @@ assertThrowawayDatabase(process.env.ISOLATION_DATABASE_URL, process.env.DATABASE
  */
 interface IsoState {
   user: null | { id: string; email: string; role: string }
+  /** A session cookie that is still presented although the account was switched off since it was issued. */
+  stale: boolean
   shell: string[]
 }
 const g = globalThis as unknown as { __iso?: IsoState }
-g.__iso ??= { user: null, shell: [] }
+g.__iso ??= { user: null, stale: false, shell: [] }
 const state = g.__iso
 
 vi.mock('@/auth', () => ({
-  auth: async () =>
-    state.user
-      ? {
-          user: { id: state.user.id, email: state.user.email, name: null, role: state.user.role },
-          expires: new Date(Date.now() + 3600_000).toISOString(),
-        }
-      : null,
+  // Same rule as the real `jwt` callback in src/auth.ts: the account is re-read on every request, a
+  // disabled or deleted one has no session, and the role is the database's, not the cookie's.
+  // `stale` skips that re-read to model a session the callback has not refreshed yet, so a route's
+  // own `disabled` check can be attacked.
+  auth: async () => {
+    if (!state.user) return null
+    const { prisma } = await import('@/lib/db')
+    const db = await prisma.user.findUnique({ where: { id: state.user.id }, select: { role: true, disabled: true } })
+    if (!db || (db.disabled && !state.stale)) return null
+    return {
+      user: { id: state.user.id, email: state.user.email, name: null, role: db.role },
+      expires: new Date(Date.now() + 3600_000).toISOString(),
+    }
+  },
   handlers: {
     GET: async () => new Response(null, { status: 204 }),
     POST: async () => new Response(null, { status: 204 }),

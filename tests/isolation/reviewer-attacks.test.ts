@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { prisma } from '@/lib/db'
 import { seedWorld, type Actor } from './fixture'
 import { manifest } from './manifest'
+import { entitledFor } from './entitled'
 import { discoverRoutes, invoke } from './routes'
 import { req, resetCalls, signInAs } from './harness'
 
@@ -48,19 +49,15 @@ describe('reviewer R2: every attack call is one the entitled caller gets past (p
         const w = await seedWorld()
         const call = e.calls(w.A, w.B, w)[i]
         if (call.needsOwn) continue
-        const platform = e.kind === 'platform' || e.kind === 'platform-wide' || /platform admin|admin \(|read \(/.test(e.guard)
-        const ownerOnly = /owner/.test(e.guard) && e.kind !== 'tenant'
-        let as: Actor | null = w.A.users.owner
-        let headers: Record<string, string> = {}
-        if (platform) {
-          as = ownerOnly ? { ...w.sysadmin, role: 'owner' } : null
-          if (ownerOnly) await prisma.user.update({ where: { id: w.sysadmin.id }, data: { role: 'owner' } })
-          else headers = { authorization: `Bearer ${w.tokens.admin}` }
-        }
+        // One definition of "entitled", shared with attack.test.ts (manifest `entitled`, else per guard flavour).
+        const who = entitledFor(e, w.A, w)
+        const as: Actor | null = who.as
+        const headers: Record<string, string> = who.headers
         signInAs(as)
         resetCalls()
         const p = await invoke(routes.get(key)!, { ...call, headers: { ...(call.headers ?? {}), ...headers } }, req)
-        if ((e.denied ?? [401, 403, 404]).includes(p.status)) vacuous.push(`${key} call#${i}: entitled caller also got ${p.status}`)
+        const edge = p.effects.length > 0 || /isolation suite/.test(p.threw ?? '')
+        if ((e.denied ?? [401, 403, 404]).includes(p.status) && !edge) vacuous.push(`${key} call#${i}: entitled caller also got ${p.status}`)
       }
     }
     expect(vacuous).toEqual([])

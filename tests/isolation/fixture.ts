@@ -1,10 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { prisma } from '@/lib/db'
 import { hashApiToken, mintApiToken } from '@/lib/api-tokens'
 import { generateInviteToken } from '@/lib/invitations'
+import { functionsDir } from '@/lib/edge-functions'
 
 export type OrgRole = 'owner' | 'admin' | 'developer' | 'viewer'
 export interface Actor {
@@ -23,6 +24,12 @@ export interface Tenant {
   /** A member row that belongs to this org and is not the owner. */
   member: { id: string; userId: string }
   users: Record<OrgRole, Actor>
+  /** A member whose access is exactly a custom role holding only `org:read`. */
+  narrow: Actor
+  /** An org admin member whose account is switched off: entitled on paper, nobody in practice. */
+  disabledMember: Actor
+  /** The project AI relay token (what Studio presents as its key). */
+  aiToken: string
   /** Strings that exist only in this tenant. They must never appear in another tenant's response. */
   canaries: string[]
   secretValue: string
@@ -31,7 +38,14 @@ export interface World {
   A: Tenant
   B: Tenant
   outsider: Actor
+  /** `users.role = admin`: a system administrator, in no organization. */
   sysadmin: Actor
+  /** `users.role = owner`: the panel owner, in no organization. */
+  panelOwner: Actor
+  /** A second system administrator; owns none of `tokens.admin`'s tokens. */
+  otherSysadmin: Actor
+  /** A system administrator whose account was switched off (`users.disabled`). */
+  disabledAdmin: Actor
   tokens: {
     admin: string
     read: string
@@ -39,7 +53,13 @@ export interface World {
     expired: string
     demotedCreator: string
     deletedCreator: string
+    /** Minted by `otherSysadmin`: valid, but not the creator of `tokenId`. */
+    otherAdmin: string
+    /** Minted by an administrator who was disabled afterwards. */
+    disabledCreator: string
   }
+  /** The id of an API token minted by `sysadmin` (what DELETE api/tokens/[id] takes). */
+  tokenId: string
   dir: string
 }
 
@@ -74,6 +94,17 @@ async function tenant(key: 'A' | 'B', dir: string): Promise<Tenant> {
       },
     },
   })
+  // A member whose custom role holds one unrelated permission (the API refuses an empty role, and an empty list falls back to the built-in role). A custom role REPLACES the built-in set, so this member lacks even what a viewer has.
+  const narrowRole = await prisma.customRole.create({
+    data: { name: `Narrow-${tag}`, permissions: ['org:read'], organizationId: org.id },
+  })
+  const narrow = await user(`narrow-${tag}@iso.test`)
+  await prisma.organizationMember.create({
+    data: { userId: narrow.id, organizationId: org.id, role: 'viewer', customRoleId: narrowRole.id },
+  })
+  const disabledMember = await user(`disabled-${tag}@iso.test`)
+  await prisma.organizationMember.create({ data: { userId: disabledMember.id, organizationId: org.id, role: 'admin' } })
+  await prisma.user.update({ where: { id: disabledMember.id }, data: { disabled: true } })
   const secretValue = `SECRET-${tag}-${hex(8)}`
   const project = await prisma.project.create({
     data: {
@@ -84,6 +115,15 @@ async function tenant(key: 'A' | 'B', dir: string): Promise<Tenant> {
       envVars: { create: [{ key: 'JWT_SECRET', value: secretValue }] },
     },
   })
+  // The project's own AI relay settings and one deployed function: the routes that read them must be
+  // attackable for the right reason (the caller), not refused because the resource is missing.
+  const aiToken = `ai-${tag}-${hex(16)}`
+  for (const [field, value] of Object.entries({ provider: 'openai', api_key: `sk-${tag}-${hex(8)}`, base_url: 'https://ai.invalid/v1', model: 'm', token: aiToken })) {
+    await prisma.panelSettings.create({ data: { key: `ai:${project.id}:${field}`, value } })
+  }
+  const fnDir = path.join(functionsDir(project.slug), 'hello')
+  mkdirSync(fnDir, { recursive: true })
+  writeFileSync(path.join(fnDir, 'index.ts'), `Deno.serve(() => new Response('hello-${secretValue}'))`)
   const fileName = `backup-${tag}.dump`
   const filePath = path.join(dir, fileName)
   writeFileSync(filePath, `PGDMP-${secretValue}`)
@@ -120,9 +160,13 @@ async function tenant(key: 'A' | 'B', dir: string): Promise<Tenant> {
     invitation: { id: invitation.id, email: inviteEmail, token: invite.token },
     member: { id: member.id, userId: users.viewer.id },
     users,
+    narrow,
+    disabledMember,
+    aiToken,
     secretValue,
     canaries: [
       secretValue,
+      aiToken,
       org.name,
       org.slug,
       project.name,
@@ -170,7 +214,10 @@ export async function seedWorld(): Promise<World> {
   const B = await tenant('B', dir)
   const outsider = await user(`outsider-${hex(3)}@iso.test`)
   const sysadmin = await user(`sysadmin-${hex(3)}@iso.test`, 'admin')
+  const otherSysadmin = await user(`sysadmin2-${hex(3)}@iso.test`, 'admin')
+  const panelOwner = await user(`panelowner-${hex(3)}@iso.test`, 'owner')
   const demoted = await user(`demoted-${hex(3)}@iso.test`, 'admin')
+  const disabled = await user(`disabled-${hex(3)}@iso.test`, 'admin')
   const tokens = {
     admin: await token(sysadmin.id, 'admin'),
     read: await token(sysadmin.id, 'read'),
@@ -178,10 +225,46 @@ export async function seedWorld(): Promise<World> {
     expired: await token(sysadmin.id, 'admin', { expiresAt: new Date(Date.now() - 1000) }),
     demotedCreator: await token(demoted.id, 'admin'),
     deletedCreator: await token(null, 'admin'),
+    disabledCreator: await token(disabled.id, 'admin'),
+    otherAdmin: await token(otherSysadmin.id, 'admin'),
   }
   // The creator loses system authority after minting: the token must die with it.
   await prisma.user.update({ where: { id: demoted.id }, data: { role: 'member' } })
-  return { A, B, outsider, sysadmin, tokens, dir }
+  // ... or the account is switched off: same.
+  await prisma.user.update({ where: { id: disabled.id }, data: { disabled: true } })
+  const tokenRow = await prisma.apiToken.findFirstOrThrow({ where: { tokenHash: hashApiToken(tokens.admin) } })
+  return { A, B, outsider, sysadmin, otherSysadmin, disabledAdmin: disabled, panelOwner, tokens, tokenId: tokenRow.id, dir }
+}
+
+/**
+ * Hash of every file and directory under the places a handler may write to: DATA_PATH (project
+ * trees, functions, env/compose files, traefik config) and the backup directory. A denied request
+ * must leave the disk exactly as it was, not only the database.
+ */
+export function diskFingerprint(): string {
+  const h = createHash('sha256')
+  const walk = (root: string, rel = '') => {
+    let names: string[] = []
+    try {
+      names = readdirSync(path.join(root, rel)).sort()
+    } catch {
+      return
+    }
+    for (const n of names) {
+      const r = path.join(rel, n)
+      const abs = path.join(root, r)
+      const st = statSync(abs)
+      if (st.isDirectory()) {
+        h.update(`d:${root}:${r}\n`)
+        walk(root, r)
+      } else {
+        h.update(`f:${root}:${r}:${st.size}:${createHash('sha256').update(readFileSync(abs)).digest('hex')}\n`)
+      }
+    }
+  }
+  walk(process.env.DATA_PATH ?? '')
+  if (dir) walk(dir)
+  return h.digest('hex')
 }
 
 /**
