@@ -163,7 +163,7 @@ async function inspectHint(deps: GuardDeps, dir: string): Promise<string | null>
 }
 
 /** The directories the panel really writes to: the data root and the projects base (production), or the projects base. */
-function probeDirs(env: Env): string[] {
+export function probeDirs(env: Env): string[] {
   const dirs: string[] = []
   if ((env[ENV_MODE] || 'development') === 'production') dirs.push(norm(getDataPath(env)))
   dirs.push(norm(getProjectsBasePath(env)))
@@ -345,7 +345,7 @@ async function classifyBindSource(options: DockerInspectOptions, source: string)
 }
 
 /** `dir`, or its nearest existing ancestor directory: a directory that is not created yet cannot be a stale mount. */
-function existingDir(dir: string): string | null {
+export function existingDir(dir: string): string | null {
   let d = path.posix.resolve(dir)
   for (;;) {
     try {
@@ -412,7 +412,15 @@ function realDeps(): GuardDeps {
  * its mounts under a running container.
  */
 export async function assertDataPath(deps: GuardDeps = realDeps(), dir?: string): Promise<GuardResult> {
-  const result = await checkDataPath(deps, dir === undefined ? undefined : [dir])
+  return assertDataPathDirs(dir === undefined ? undefined : [dir], deps)
+}
+
+/**
+ * {@link assertDataPath} for several directories at once (the bind sources of a compose file): the
+ * first one the host does not see refuses the call, any it cannot verify refuses it too.
+ */
+export async function assertDataPathDirs(dirs: string[] | undefined, deps: GuardDeps = realDeps()): Promise<GuardResult> {
+  const result = await checkDataPath(deps, dirs)
   if (result.status === 'ok') return result
   throw new DataPathError(result.message)
 }

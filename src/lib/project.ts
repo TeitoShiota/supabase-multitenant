@@ -191,11 +191,15 @@ export interface CreatedProjectResources {
 export async function rollbackFailedCreate(created: CreatedProjectResources): Promise<string[]> {
   const { id, slug, projectDir } = created
   const failed: string[] = []
+  // A refusal by the data-path guard means compose was NOT asked to stop anything, so a stack may
+  // still be running from this folder. Removing the folder and the row now would orphan it.
+  let refusedByGuard = false
   const step = async (label: string, run: () => Promise<unknown>) => {
     try {
       await run()
     } catch (error) {
       failed.push(label)
+      if (error instanceof DataPathError) refusedByGuard = true
       console.error(`Rollback of failed project ${slug}: ${label} failed:`, error)
     }
   }
@@ -233,6 +237,14 @@ export async function rollbackFailedCreate(created: CreatedProjectResources): Pr
         maxBuffer: 1024 * 1024 * 5,
       })
     })
+
+    if (refusedByGuard) {
+      console.error(
+        `Rollback of failed project ${slug}: the data-path guard refused \`docker compose down\`, so the ` +
+          `folder ${resolved}, the network and the database row are kept. Fix the data path, then delete the project.`
+      )
+      return failed
+    }
 
     // `down` removes the network when it works; this covers a failed `down`. Already gone is the
     // normal case and not an error.
@@ -693,6 +705,7 @@ export async function deployProject(projectId: string) {
             maxBuffer: 1024 * 1024 * 10 // 10MB buffer
           })
         } catch (pullError) {
+          if (pullError instanceof DataPathError) throw pullError
           console.warn('Failed to pull some images, will try to use existing/cached images:', pullError)
           // Continue with deployment even if pull fails
         }
@@ -713,6 +726,7 @@ export async function deployProject(projectId: string) {
       )
 
     } catch (composeError) {
+      if (composeError instanceof DataPathError) throw composeError
       // If the main docker compose command fails, provide better error message
       const errorMessage = composeError instanceof Error ? composeError.message : 'Unknown Docker error'
 
@@ -741,7 +755,8 @@ export async function deployProject(projectId: string) {
       const containers = JSON.parse(`[${stdout.trim().split('\n').join(',')}]`)
       const runningContainers = containers.filter((c: { State: string }) => c.State === 'running')
       console.log(`Deployment successful: ${runningContainers.length} containers running`)
-    } catch {
+    } catch (psError) {
+      if (psError instanceof DataPathError) throw psError
       console.warn('Could not verify container status, but deployment may have succeeded')
     }
 
@@ -876,6 +891,7 @@ export async function resumeProject(projectId: string) {
       try {
         await execAsync('docker compose start', { cwd: projectDir, env: await composeEnv(projectDir) })
       } catch (startError) {
+        if (startError instanceof DataPathError) throw startError
         console.warn('compose start failed, falling back to up -d:', startError)
         await execAsync('docker compose up -d --remove-orphans', {
           cwd: projectDir,
