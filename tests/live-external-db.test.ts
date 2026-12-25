@@ -46,11 +46,28 @@ describe.skipIf(!live)('live pooler', () => {
       const createBefore = sh('docker', ['exec', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-tAc', "select has_database_privilege('postgres', current_database(), 'CREATE')"])
       console.log('CREATE-BEFORE', createBefore.stdout.trim())
       expect(createBefore.stdout.trim()).toBe('f')
+      // A tenant that revoked API-role privileges must keep that revoke: turning external access on
+      // grants `postgres` only (round-4 finding G). Set the revokes up before registration.
+      const admin = (sql: string) => sh('docker', ['exec', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-v', 'ON_ERROR_STOP=1', '-tAc', sql])
+      const setup = admin(
+        'create table if not exists public.rv_secrets(i int); revoke all on public.rv_secrets from anon, authenticated; ' +
+          'create or replace function public.rv_admin() returns int language sql security definer as $$ select 1 $$; ' +
+          'revoke execute on function public.rv_admin() from public, anon, authenticated'
+      )
+      expect(setup.status).toBe(0)
+      const exposed = () =>
+        admin(
+          "select has_table_privilege('anon', 'public.rv_secrets', 'SELECT') or has_function_privilege('anon', 'public.rv_admin()', 'EXECUTE') " +
+            "or has_function_privilege('authenticated', 'public.rv_admin()', 'EXECUTE')"
+        ).stdout.trim()
+      expect(exposed()).toBe('f')
       // No public-schema grants here on purpose: registration alone must leave `postgres` able to
       // run db push (database CREATE and CREATE on public), whatever deploy's gateway step did.
       const r = await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)
       console.log('REGISTER', JSON.stringify(r))
       expect(r.status).toBe('registered')
+      console.log('REVOKE-SURVIVES', exposed())
+      expect(exposed()).toBe('f')
 
       const psql = (user: string, pw: string, port: string, mode: string, db = DB) =>
         sh('docker', ['run', '--rm', '--network', 'host', '-e', `PGPASSWORD=${pw}`, '-e', `PGSSLMODE=${mode}`, 'postgres:16-alpine',

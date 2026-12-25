@@ -64,7 +64,9 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   database, which the project's `postgres` role may not do on a project created with
   `POSTGRES_DB=supabase_multitenant`. Registration (and every sync) leaves it with `CREATE` on that
   database and on schema `public`, which every ordinary migration needs (idempotent, probed
-  first). Deploy's own `public` grants live inside the shared-gateway step, which can fail or be
+  first). Only the `postgres` role is touched (`grant create` on the database, `grant create, usage`
+  on `public`): the API roles' grants and any revoke the project made on them are left as they are,
+  and no default privileges are changed. Deploy's own `public` grants live inside the shared-gateway step, which can fail or be
   skipped, so the endpoint does not rely on them.
 - **Delete owns the project.** Registration (deploy, sync) runs under the project's lifecycle lock
   and is refused while a delete runs, or when the folder is already gone, so a relay is never

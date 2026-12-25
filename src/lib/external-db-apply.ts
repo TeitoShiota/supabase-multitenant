@@ -31,7 +31,6 @@ import {
 } from './external-db'
 import { DEFAULT_DATA_DIR, ENV_DATA_PATH, getMode } from './paths'
 import { databaseFromEnvLines, inspectEnvArgs } from './tenant-database'
-import { PUBLIC_SCHEMA_GRANTS } from './tenant-schema-grants'
 
 export const POOLER_CONTAINER = 'smbt-shared-pooler'
 export const POOLER_DB_CONTAINER = 'smbt-shared-pooler-db'
@@ -599,6 +598,8 @@ async function projectDatabase(slug: string, deps: PoolerDeps): Promise<string> 
  * denied for schema public". Deploy also reconciles the `public` grants, but only inside the
  * shared-gateway step, which can fail or be skipped; an endpoint that is shown must not depend on
  * it. Both are repaired here, in the database the URL names, on every registration and sync.
+ * Only the `postgres` role is touched: the API roles' grants (anon, authenticated, service_role)
+ * and any revoke the project made on them are never changed by turning external access on.
  * Idempotent; statements travel on stdin and the name is already restricted to `[A-Za-z0-9_]+`.
  */
 async function ensureDatabaseCreate(slug: string, database: string, port: number, deps: PoolerDeps): Promise<void> {
@@ -610,7 +611,7 @@ async function ensureDatabaseCreate(slug: string, database: string, port: number
   const have = await deps.run('docker', [...base, '-tA', '-f', '-'], { input: probe, timeoutMs: 30_000 })
   if (have.code === 0 && have.stdout.trim() === 't') return
   const fix = await deps.run('docker', [...base, '-f', '-'], {
-    input: `grant create on database "${database}" to postgres;\n${PUBLIC_SCHEMA_GRANTS}`,
+    input: `grant create on database "${database}" to postgres;\ngrant create, usage on schema public to postgres;`,
     timeoutMs: 30_000,
   })
   if (fix.code !== 0) {

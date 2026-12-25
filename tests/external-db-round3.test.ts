@@ -162,6 +162,9 @@ class FakeHost {
     let body = ''
     if (method === 'PUT') {
       this.puts++
+      if (this.apiStatusOverride !== null) {
+        return { code: 0, stdout: `{"error":"boom"}\n${this.apiStatusOverride}`, stderr: '' }
+      }
       const raw = /data-raw = "(.*)"$/m.exec(config)?.[1] ?? ''
       this.tenants.set(slug, JSON.parse(raw.replace(/\\"/g, '"').replace(/\\\\/g, '\\')))
       status = 201
@@ -209,7 +212,7 @@ describe('external database access: round 2 review fixes (#164)', () => {
       const fix = host.psql.find((c) => c.input.startsWith('grant create'))!
       expect(fix.input.startsWith('grant create on database "supabase_multitenant" to postgres;\n')).toBe(true)
       // ... and CREATE on `public`, which every ordinary migration needs.
-      expect(fix.input).toContain('grant all on schema public to postgres')
+      expect(fix.input).toContain('grant create, usage on schema public to postgres')
       expect(fix.args).toContain('supabase_multitenant')
       // The statement travels on stdin, never in argv (where `ps` would show it).
       expect(fix.args.join(' ')).not.toContain('grant')
@@ -481,6 +484,67 @@ describe('external database access: round 2 review fixes (#164)', () => {
       await registerTenantOnPooler(tenant('a-1'), deps())
       for (const [name, c] of host.containers) {
         expect(c.args.join(' '), name).toMatch(/@sha256:[0-9a-f]{64}/)
+      }
+    })
+  })
+
+  describe('E. registration is all-or-nothing per step: never "registered" while db push is refused', () => {
+    // Steps: 1 read the database name, 2 probe, 3 grant, 4 relay, 5 PUT. A tenant is `registered`
+    // only after all five; a failure at step k leaves it unregistered (and a rerun completes it).
+    const registeredAndUsable = (slug: string) => host.tenants.has(slug) && host.canCreate.has(`${slug}-db`)
+
+    const injections: Array<[string, () => void, (c: string, a: string[]) => boolean]> = [
+      ['database name unreadable', () => host.dbMissing.add('a-1-db'), () => false],
+      ['grant fails', () => undefined, (_c, a) => a.includes('psql') && !a.includes('-tA')],
+      ['relay cannot join the project network', () => host.failJoinFor.add('a-1_default'), () => false],
+      ['pooler refuses the PUT', () => (host.apiStatusOverride = 500), () => false],
+    ]
+
+    it.each(injections)('%s: tenant not reported registered, nothing half-usable, rerun completes', async (_n, inject, failCall) => {
+      inject()
+      let failing = true
+      const faulty: PoolerDeps = {
+        ...deps(),
+        run: async (c, a, o) => {
+          if (failing && failCall(c, a)) return { code: 1, stdout: '', stderr: 'injected failure' }
+          return host.run(c, a, o)
+        },
+      }
+      const first = await registerTenantOnPooler(tenant('a-1'), faulty)
+      expect(first.status).not.toBe('registered')
+      expect(host.tenants.has('a-1')).toBe(false)
+      // heal and rerun
+      failing = false
+      host.dbMissing.delete('a-1-db')
+      host.failJoinFor.clear()
+      host.apiStatusOverride = null
+      const second = await registerTenantOnPooler(tenant('a-1'), faulty)
+      expect(second.status).toBe('registered')
+      expect(registeredAndUsable('a-1')).toBe(true)
+    })
+
+    it('a failing probe falls through to the grant: registered only once postgres can create', async () => {
+      const probeDown: PoolerDeps = {
+        ...deps(),
+        run: async (c, a, o) =>
+          a.includes('psql') && a.includes('-tA') ? { code: 1, stdout: '', stderr: 'injected' } : host.run(c, a, o),
+      }
+      expect((await registerTenantOnPooler(tenant('a-1'), probeDown)).status).toBe('registered')
+      expect(registeredAndUsable('a-1')).toBe(true)
+    })
+
+    it('a registered tenant always has postgres able to create (grant is a prerequisite, not a side effect)', async () => {
+      await registerTenantOnPooler(tenant('a-1'), deps())
+      await registerTenantOnPooler(tenant('b-2'), deps())
+      for (const s of host.tenants.keys()) expect(host.canCreate.has(`${s}-db`)).toBe(true)
+    })
+
+    it('registration never touches the API roles: no grant to anon/authenticated/service_role, no default privileges', async () => {
+      host.dbEnv.set('a-1-db', ['POSTGRES_DB=supabase_multitenant'])
+      await registerTenantOnPooler(tenant('a-1'), deps())
+      await syncExternalDb([tenant('a-1')], deps())
+      for (const c of host.psql) {
+        expect(c.input).not.toMatch(/anon|authenticated|service_role|default privileges|all tables|all functions|all sequences/i)
       }
     })
   })
