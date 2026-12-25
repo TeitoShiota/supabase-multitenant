@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 
-import { apiTokenErrorResponse, requirePlatformAccess } from '@/lib/api-tokens'
+import { requirePlatformAccess } from '@/lib/api-tokens'
 import { readMfa, saveMfa } from '@/lib/auth-provider-settings'
 import { prisma } from '@/lib/db'
+import { platformRouteError } from '@/lib/platform-route-error'
 
 /**
  * MFA settings of a project, for a platform token. The same operation as the panel's
@@ -19,7 +20,7 @@ export async function GET(request: NextRequest, ctx: { params: Promise<{ id: str
     if (!project) return NextResponse.json({ error: 'No such project' }, { status: 404 })
     return NextResponse.json({ mfa: await readMfa(project.id) })
   } catch (error) {
-    return apiTokenErrorResponse(error)
+    return platformRouteError(error)
   }
 }
 
@@ -68,6 +69,6 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
 
     return NextResponse.json({ mfa: result.mfa, recreated: result.recreated })
   } catch (error) {
-    return apiTokenErrorResponse(error)
+    return platformRouteError(error)
   }
 }

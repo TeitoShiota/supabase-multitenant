@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 
-import { apiTokenErrorResponse, requirePlatformAccess } from '@/lib/api-tokens'
+import { requirePlatformAccess } from '@/lib/api-tokens'
 import { readProviders, saveProvider } from '@/lib/auth-provider-settings'
 import { prisma } from '@/lib/db'
+import { platformRouteError } from '@/lib/platform-route-error'
 
 /**
  * Social sign-in providers of a project, for a platform token. The same operation as the panel's
@@ -20,7 +21,7 @@ export async function GET(request: NextRequest, ctx: { params: Promise<{ id: str
     if (!project) return NextResponse.json({ error: 'No such project' }, { status: 404 })
     return NextResponse.json({ providers: await readProviders(project.id) })
   } catch (error) {
-    return apiTokenErrorResponse(error)
+    return platformRouteError(error)
   }
 }
 
@@ -89,6 +90,6 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
 
     return NextResponse.json({ providers: result.providers, recreated: result.recreated })
   } catch (error) {
-    return apiTokenErrorResponse(error)
+    return platformRouteError(error)
   }
 }

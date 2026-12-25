@@ -30,12 +30,13 @@ vi.mock('@/lib/db', () => ({
 }))
 vi.mock('@/lib/paths', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.dir }))
 vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate, projectIsUp: async () => true, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }))
-vi.mock('@/lib/api-tokens', () => ({
+vi.mock('@/lib/api-tokens', async (importOriginal) => ({
+  // The real error class and mapping: the routes tell an ApiTokenError from any other error.
+  ...(await importOriginal<typeof import('@/lib/api-tokens')>()),
   requirePlatformAccess: mocks.platformAccess,
-  apiTokenErrorResponse: (e: { message?: string; status?: number }) =>
-    Response.json({ error: e.message }, { status: e.status ?? 500 }),
 }))
 
+import { ApiTokenError } from '@/lib/api-tokens'
 import { saveMfa } from '@/lib/auth-provider-settings'
 import { ensureAuthMfaEnv, mfaView } from '@/lib/auth-providers'
 
@@ -203,7 +204,7 @@ describe('platform route /api/platform/projects/<id>/auth/mfa', () => {
   it('a read-scope token can read but not write, and the refusal never reaches docker', async () => {
     const { GET, POST } = await import('@/app/api/platform/projects/[id]/auth/mfa/route')
     mocks.platformAccess.mockImplementation(async (_req: unknown, required: string) => {
-      if (required !== 'read') throw Object.assign(new Error('scope "read"; "admin" is required'), { status: 403 })
+      if (required !== 'read') throw new ApiTokenError('scope "read"; "admin" is required', 403)
       return { userId: 'u1', kind: 'token', scope: 'read' }
     })
     expect((await GET(new NextRequest('http://x/'), ctx())).status).toBe(200)
