@@ -24,7 +24,7 @@ import {
 import { effectiveServiceEnv } from '@/lib/compose-config'
 import { prisma } from '@/lib/db'
 import { mergeEnvFile } from '@/lib/env-file'
-import { resolveProjectFile, writeFileAtomic, writeSecretFile } from '@/lib/secret-file'
+import { assertDistinctProjectFiles, resolveProjectFile, writeFileAtomic, writeSecretFile } from '@/lib/secret-file'
 import { getProjectsBasePath } from '@/lib/paths'
 import { ServiceGroupError, projectIsUp, recreateServices, runUnlessDeleting } from '@/lib/service-groups'
 
@@ -166,6 +166,7 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
   try {
     originalCompose = await readOptional(composePath)
     await readOptional(envPath)
+    await assertDistinctProjectFiles(composePath, envPath)
   } catch (err) {
     console.error('Provider save: cannot read the project files', (err as NodeJS.ErrnoException)?.code ?? 'error')
     return { ok: false, status: 500, error: "Could not read the project's files. Nothing was changed." }
@@ -461,6 +462,7 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
     let vars: Record<string, string>
     try {
       const rawCompose = await readOptional(composePath)
+      await assertDistinctProjectFiles(composePath, path.join(dockerDir, '.env'))
       crlf = rawCompose !== null && rawCompose.includes('\r\n')
       compose = rawCompose === null ? null : normaliseEol(rawCompose)
       vars = await projectVars(dockerDir)

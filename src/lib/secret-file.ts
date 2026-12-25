@@ -83,7 +83,7 @@ async function realpathOrAbsent(target: string): Promise<string> {
  * The lexical and the resolved form are both used: a dir that is itself a link is fine.
  */
 export async function resolveProjectFile(file: string): Promise<string | null> {
-  const root = await fs.realpath(path.dirname(file))
+  const root = await assertProjectRoots(path.dirname(file), file)
   let real: string
   try {
     real = await fs.realpath(file)
@@ -98,6 +98,43 @@ export async function resolveProjectFile(file: string): Promise<string | null> {
     throw new UnresolvedProjectFileError(file, 'resolves outside the project directory')
   }
   return real
+}
+
+/**
+ * The project's roots, judged in lexical AND resolved form: the docker dir `<base>/<slug>/docker`.
+ * Its realpath must lie inside the realpath of the slug dir (a docker dir linked to another tenant, or
+ * up to the projects root, leaves it). If the slug dir resolves inside the realpath of the projects
+ * base, it must be exactly `<realbase>/<slug>` (a slug dir linked to another tenant's dir is not
+ * this project); a slug dir linked to another disk outside the base is allowed.
+ * Returns the realpath of the docker dir.
+ */
+async function assertProjectRoots(dockerDir: string, file: string): Promise<string> {
+  const realDocker = await fs.realpath(dockerDir)
+  const slugDir = path.dirname(dockerDir)
+  const realSlug = await fs.realpath(slugDir)
+  if (!realDocker.startsWith(realSlug + path.sep)) {
+    throw new UnresolvedProjectFileError(file, 'the project docker directory resolves outside the project directory')
+  }
+  const realBase = await fs.realpath(path.dirname(slugDir))
+  // The slug dir may not be the projects root or one of its ancestors (`acme -> .`, `acme -> ../..`).
+  if (realSlug === realBase || realBase.startsWith(realSlug + path.sep)) {
+    throw new UnresolvedProjectFileError(file, 'the project directory resolves to the projects root or above')
+  }
+  if (realSlug.startsWith(realBase + path.sep) && realSlug !== path.join(realBase, path.basename(slugDir))) {
+    throw new UnresolvedProjectFileError(file, 'the project directory resolves to another project directory')
+  }
+  return realDocker
+}
+
+/**
+ * A project's two managed files must be two files: a `.env` linked to the compose file (or the other
+ * way round, or a hard link) would get env lines merged into YAML, or compose text over the secrets.
+ */
+export async function assertDistinctProjectFiles(a: string, b: string): Promise<void> {
+  const [sa, sb] = await Promise.all([fs.stat(a).catch(() => null), fs.stat(b).catch(() => null)])
+  if (sa && sb && sa.dev === sb.dev && sa.ino === sb.ino) {
+    throw new UnresolvedProjectFileError(a, `and ${path.basename(b)} are the same file`)
+  }
 }
 
 export async function writeSecretFile(filePath: string, content: string): Promise<void> {
