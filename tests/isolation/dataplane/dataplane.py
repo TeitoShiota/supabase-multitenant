@@ -209,6 +209,13 @@ def _host_fs_location(real_dir: str, host_rows: list[dict]) -> tuple[str, str] |
     return best['dev'], ((best['root'].rstrip('/') + rel) or '/')
 
 
+def _anchor_mount_problems(host_rows: list[dict], anchor: str, what: str) -> list[str]:
+    """Findings for every host mount whose mount point is `anchor` or below it (whole-segment compare)."""
+    return [f"host mount {r['dev']}:{r['root']} at {r['point']} sits at or below {anchor} ({what}); "
+            'the reference location of that tree cannot be trusted'
+            for r in host_rows if _under(r['point'], anchor)]
+
+
 # Rows the container runtime puts into every container (runc defaults). Anything else in the container's
 # mount table must be explained by a declared mount of the tenant, otherwise it is a finding.
 RUNTIME_FS_ROWS = {'/proc': {'proc'}, '/dev': {'tmpfs'}, '/dev/pts': {'devpts'}, '/dev/console': {'devpts'},
@@ -254,6 +261,25 @@ def mountinfo_problems(inspect: dict, real_root: str | None, container_mountinfo
     loc = _host_fs_location(real_root, host_rows) if real_root else None
     rows = parse_mountinfo(container_mountinfo)
     bad: list[str] = []
+    # The reference (device + fs-relative path) of a tenant path is read from the host's CURRENT mount table.
+    # A host mount whose mount point sits at or below the tenant's own dir (`projects/<slug>`) or a volume's
+    # own dir moves that reference together with the container's row, so both agree and a foreign tree
+    # passes. No such mount may exist. Mounts ABOVE those dirs (own disk for DATA_PATH, projects/ or the
+    # docker data-root) are a normal deployment and stay allowed.
+    if real_root:
+        bad.extend(_anchor_mount_problems(host_rows, os.path.dirname(real_root), "the tenant's own dir"))
+    seen_vol_dirs: set[str] = set()
+    for m in inspect.get('Mounts') or []:
+        if (m.get('Type') or '') != 'volume':
+            continue
+        vi = (volume_info or {}).get(m.get('Name') or '') or {}
+        point = _norm(vi.get('Mountpoint') or m.get('Source') or '')
+        if not point:
+            continue
+        vol_dir = os.path.dirname(point) if os.path.basename(point) == '_data' else point
+        if vol_dir not in seen_vol_dirs:
+            seen_vol_dirs.add(vol_dir)
+            bad.extend(_anchor_mount_problems(host_rows, vol_dir, f"volume {m.get('Name') or point}"))
     if loc is None:
         bad.append('cannot locate the project dir in the host mount table')
     dev, fsroot = loc if loc else ('', '')
@@ -676,8 +702,8 @@ def selftest() -> int:
         # the kernel's view (mountinfo): the container's mount table decides, whatever the path looks like
         real1 = os.path.join(pdir, 'p1', 'docker')
         host_mi = ('22 1 8:1 / / rw - ext4 /dev/sda1 rw\n'
-                   '30 22 0:25 / /run rw - tmpfs tmpfs rw\n'
-                   f'31 22 8:2 / {pdir}/p1/docker/volumes/other rw - ext4 /dev/sda2 rw\n')
+                   '30 22 0:25 / /run rw - tmpfs tmpfs rw\n')
+        host_mi_other = host_mi + f'31 22 8:2 / {pdir}/p1/docker/volumes/other rw - ext4 /dev/sda2 rw\n'
         def cont(dev: str, root: str, dst: str = '/x') -> str:
             return f'100 99 {dev} {root} {dst} rw - ext4 /dev/x rw\n'
         data = os.path.join(real1, 'volumes', 'data')
@@ -700,8 +726,20 @@ def selftest() -> int:
         # a different filesystem mounted below the project dir is refused even when it is "the tenant's":
         # a host mount below the project dir is exactly how a socket gets in (conservative, loud)
         other = os.path.join(real1, 'volumes', 'other')
-        assert mounts_docker_sock(own('p1', other), project_dir=real1, mountinfo=cont('8:2', '/'), host_mountinfo=host_mi)
-        assert mounts_docker_sock(own('p1', other), project_dir=real1, mountinfo=cont('8:1', '/'), host_mountinfo=host_mi)
+        assert mounts_docker_sock(own('p1', other), project_dir=real1, mountinfo=cont('8:2', '/'), host_mountinfo=host_mi_other)
+        assert mounts_docker_sock(own('p1', other), project_dir=real1, mountinfo=cont('8:1', '/'), host_mountinfo=host_mi_other)
+        # a host mount AT the project dir, at projects/<slug> or below moves the reference: refused; a
+        # separate disk for DATA_PATH, projects/ or an ancestor of it is a normal deployment: contained
+        for at in (real1, os.path.dirname(real1), os.path.join(real1, 'volumes'), data):
+            assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('0:25', '/'),
+                                      host_mountinfo=host_mi + f'60 22 0:25 / {at} rw - tmpfs tmpfs rw\n'), at
+        for at in (pdir, os.path.dirname(pdir)):
+            disk = host_mi + f'61 22 8:9 / {at} rw - ext4 /dev/sdz rw\n'
+            assert not mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:9', data[len(at.rstrip('/')):] or '/'),
+                                          host_mountinfo=disk), at
+        # a sibling path that only shares a prefix with the tenant dir is not below it
+        assert not mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', data),
+                                      host_mountinfo=host_mi + f'62 22 0:25 / {os.path.dirname(real1)}x rw - tmpfs tmpfs rw\n')
         # unreadable host table: cannot be judged, refused
         assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', data), host_mountinfo='')
         # octal escapes in mountinfo paths ("a b" = a\040b)
