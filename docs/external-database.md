@@ -14,8 +14,17 @@ itself never joins a project network, so nothing running in a project can reach 
 distribution port, management API, plaintext proxy ports or routing table.
 
 Nothing is started and no port is published while `EXTERNAL_DB_HOST` is unset. Unsetting it again
-and running the sync (or deploying/deleting any project) removes the pooler, its metadata database
-and every relay and un-publishes the ports; data, certificates and secrets are kept.
+and then deploying or deleting any project, or running the sync, removes the pooler, its metadata
+database and every relay and un-publishes the ports; data, certificates and secrets are kept, so
+setting it again registers every project afresh. A malformed value is not "unset": nothing is removed
+and the error is reported.
+
+`supabase db push` works through the endpoint: on registration the panel gives the project's
+`postgres` role `CREATE` on the project's database (the role needs it to create
+`supabase_migrations`), as it already reconciles the `public` schema grants at deploy.
+
+All three images (Supavisor, the metadata Postgres, the relay) are pinned by digest. The relay sits
+on every project network, so it is never pulled by a movable tag. Bump the tag and digest together.
 
 ## Connect
 

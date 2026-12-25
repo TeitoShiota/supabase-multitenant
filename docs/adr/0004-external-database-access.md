@@ -57,7 +57,15 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   (`<slug>-xr`, `alpine/socat`) that is on the private network and on that project's network, listens on
   one port and forwards to `<slug>-db` only. A random per-install `RELEASE_COOKIE` is kept in
   `pooler.env`, and every container created here runs with `net.ipv4.ip_forward=0` and
-  `no-new-privileges`.
+  `no-new-privileges`. The metadata database gets its own `pooler-db.env` with its one password, not
+  the pooler's secrets, and all three images are pinned by digest (the relay is on every tenant
+  network and sees the plaintext between pooler and database).
+- **`db push` and the grants.** `supabase db push` creates `supabase_migrations` in the project
+  database, which the project's `postgres` role may not do on a project created with
+  `POSTGRES_DB=supabase_multitenant`. Registration grants it `CREATE` on that database (idempotent).
+- **Delete owns the project.** Registration (deploy, sync) runs under the project's lifecycle lock
+  and is refused while a delete runs, or when the folder is already gone, so a relay is never
+  created on a network a delete is removing.
 - **Database name.** The URL names the project's real database, read from its running db container
   (the same source backups use), not an assumed `postgres`.
 - **Lifecycle.** The panel owns the containers the way it owns the shared gateway: the relay is
