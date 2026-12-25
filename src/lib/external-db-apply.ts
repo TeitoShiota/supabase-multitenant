@@ -14,7 +14,9 @@
  * that cannot be registered is reported and skipped, and `syncExternalDb` carries on with the next.
  */
 import { X509Certificate, createHash, createHmac, createPrivateKey, randomBytes } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import { promises as fs } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 import { runWithStdin } from './exec-stdin'
@@ -299,8 +301,8 @@ const SAFE_SIGNATURE_OIDS = new Set([
   '1.2.840.10045.4.3.3', // ecdsa-with-SHA384
   '1.2.840.10045.4.3.4', // ecdsa-with-SHA512
 ])
-// EdDSA is left off on purpose: the supabase CLI (Go crypto/tls) refuses an Ed25519 or Ed448 server
-// certificate, so a pooler serving one would break `supabase db push`.
+// EdDSA is left off on purpose: the supabase CLI 2.122.1 refuses every connection to a server with an
+// Ed25519 or Ed448 certificate (observed), so a pooler serving one would break `supabase db push`.
 
 /** Extensions a server certificate may mark critical: keyUsage, subjectAltName, basicConstraints, extKeyUsage. */
 const KNOWN_CRITICAL_EXTENSIONS = new Set(['2.5.29.15', '2.5.29.17', '2.5.29.19', '2.5.29.37'])
@@ -437,171 +439,97 @@ function dnsNameMatches(pattern: string, host: string): boolean {
   return !pattern.includes('*') && p.length === h.length && p.every((l, i) => l === h[i])
 }
 
-const OID_BASIC_CONSTRAINTS = '2.5.29.19'
-const OID_NAME_CONSTRAINTS = '2.5.29.30'
 const OID_NS_CERT_TYPE = '2.16.840.1.113730.1.1'
-/** nsCertType bit numbers: 1 = SSL server, 5 = SSL CA (OpenSSL applies them when the extension is present). */
+/** nsCertType bit numbers: 1 = SSL server (OpenSSL applies it when the extension is present). */
 const NS_SSL_SERVER = 1
-const NS_SSL_CA = 5
-const KU_KEY_CERT_SIGN = 5
-
-/** `basicConstraints` value: whether CA is set and the optional path length. */
-function basicConstraints(value: Buffer): { ca: boolean; pathLen?: number } {
-  const seq = derElement(value, 0)
-  let pos = seq.start
-  let ca = false
-  let pathLen: number | undefined
-  while (pos < seq.end) {
-    const el = derElement(value, pos)
-    if (el.tag === 0x01) ca = value[el.start] !== 0
-    else if (el.tag === 0x02) {
-      pathLen = 0
-      for (let i = el.start; i < el.end; i++) pathLen = pathLen * 256 + value[i]
-    }
-    pos = el.end
-  }
-  return { ca, pathLen }
-}
-
-/** `nameConstraints` value reduced to dNSName subtrees; any other name type, minimum or maximum cannot be judged here. */
-function dnsNameConstraints(value: Buffer): { permitted: string[]; excluded: string[] } {
-  const out = { permitted: [] as string[], excluded: [] as string[] }
-  const seq = derElement(value, 0)
-  let pos = seq.start
-  while (pos < seq.end) {
-    const group = derElement(value, pos)
-    pos = group.end
-    const list = group.tag === 0xa0 ? out.permitted : group.tag === 0xa1 ? out.excluded : null
-    if (!list) throw new Error('unknown group')
-    let at = group.start
-    while (at < group.end) {
-      const subtree = derElement(value, at)
-      at = subtree.end
-      const base = derElement(value, subtree.start)
-      if (base.tag !== 0x82 || base.end !== subtree.end) throw new Error('constraint that is not a plain dNSName')
-      list.push(value.toString('latin1', base.start, base.end).toLowerCase())
-    }
-  }
-  return out
-}
-
-/** RFC 5280 dNSName constraint: the name itself or a name below it (a leading dot means below only). */
-function dnsConstraintCovers(constraint: string, name: string): boolean {
-  const n = name.toLowerCase()
-  if (constraint === '') return true
-  if (constraint.startsWith('.')) return n.endsWith(constraint)
-  return n === constraint || n.endsWith(`.${constraint}`)
-}
 
 /**
- * The served chain is leaf, then each certificate that issued the one before it, ending at the first
- * self-signed certificate (a public CA's fullchain.pem may stop at an intermediate, whose root the
- * client already trusts). A leaf with no issuer is allowed only when it is self-signed. Every link a
- * verify-full client walks is checked with the rules that client applies: the issuer's signature,
- * CA:TRUE, keyCertSign, serverAuth, nsCertType, path length, name constraints, critical extensions,
- * a signature and key from the allow-list, and validity. Nothing after a self-signed certificate.
+ * The served chain is judged by OpenSSL itself, the library libpq uses for `sslmode=verify-full`,
+ * not by a hand-written copy of its path rules (review rounds 7 to 10: such a copy was wrong in both
+ * directions). The leaf rules above stay in this file; only the path is delegated.
+ *
+ * The trust anchors for the call are the top certificates of the file: every self-signed block, and
+ * every block whose issuer is not in the file (a public CA's fullchain.pem stops at an intermediate).
+ * Order, repeated blocks and cross-signed copies therefore do not matter, as they do not to a client.
+ * Blocks that are neither the leaf nor self-signed must also pass the signature and key allow-list.
+ * A certificate that is not self-signed and has no issuer after it is refused: the panel cannot tell
+ * a missing intermediate from a leaf issued by a root the client already trusts, and appending the
+ * issuer is a one-line remedy.
  */
-function checkServedChain(certPath: string, certs: X509Certificate[], leafNames: string[], now: Date): void {
+async function checkServedChain(certPath: string, certs: X509Certificate[], host: string, now: Date): Promise<void> {
   const refuse = (index: number, why: string): never => {
     throw new ExternalDbConfigError(`The certificate file ${certPath}: certificate ${index + 1} of the chain ${why}`)
   }
-  const selfSigned = (c: X509Certificate) => c.subject === c.issuer && c.verify(c.publicKey)
+  const selfSigned = (c: X509Certificate) => {
+    try {
+      return c.subject === c.issuer && c.verify(c.publicKey)
+    } catch {
+      return false
+    }
+  }
   const keyAllowed = (c: X509Certificate) => {
     const type = c.publicKey.asymmetricKeyType
     const d = c.publicKey.asymmetricKeyDetails
     return (type === 'rsa' && (d?.modulusLength ?? 0) >= MIN_RSA_BITS) || (type === 'ec' && SAFE_CURVES.has(d?.namedCurve ?? ''))
   }
-  let current = certs[0]
-  if (selfSigned(current)) {
+  const leaf = certs[0]
+  if (selfSigned(leaf)) {
     if (certs.length > 1) refuse(1, 'follows a self-signed certificate: a client never uses it')
     return
   }
-  for (let i = 1; i < certs.length; i++) {
-    const issuer = certs[i]
-    let issued = false
-    try {
-      issued = current.checkIssued(issuer) && current.verify(issuer.publicKey)
-    } catch {
-      issued = false
-    }
-    if (!issued) refuse(i, i === 1 ? 'did not issue the server certificate (name, key id or signature do not match)' : `did not issue certificate ${i}`)
-    // a root's own signature is never checked by a client, so only a non-root needs a safe one
-    const root = selfSigned(issuer)
-    let extensions: CertExtension[]
-    try {
-      extensions = certificateExtensions(issuer.raw)
-    } catch {
-      return refuse(i, 'has extensions that cannot be read')
-    }
-    const ext = (oid: string) => extensions.find((e) => e.oid === oid)
-    const unknown = extensions.find((e) => e.critical && !KNOWN_CRITICAL_EXTENSIONS.has(e.oid) && e.oid !== OID_NAME_CONSTRAINTS)
-    if (unknown) refuse(i, `has a critical extension (${unknown.oid}) that clients do not understand`)
-    if (!keyAllowed(issuer) && !root) refuse(i, 'has a key that clients refuse (use RSA 2048 or larger, or EC P-256 / P-384)')
-    if (!root) {
-      let oid = ''
-      try {
-        oid = signatureAlgorithmOid(issuer.raw)
-      } catch {
-        // not on the allow-list
-      }
-      if (!SAFE_SIGNATURE_OIDS.has(oid)) refuse(i, `uses a signature algorithm that clients refuse (${oid || 'unknown'}): use SHA-256 or stronger`)
-    }
-    if (now < new Date(issuer.validFrom) || now >= new Date(issuer.validTo)) refuse(i, 'is outside its validity period')
-    const constraints = ext(OID_BASIC_CONSTRAINTS)
-    let bc: { ca: boolean; pathLen?: number } = { ca: false }
-    try {
-      if (constraints) bc = basicConstraints(constraints.value)
-    } catch {
-      refuse(i, 'has basicConstraints that cannot be read')
-    }
-    if (!bc.ca) refuse(i, 'is not a CA (basicConstraints CA:TRUE is missing)')
-    if (bc.pathLen !== undefined && i - 1 > bc.pathLen) refuse(i, `allows a path length of ${bc.pathLen}, but ${i - 1} intermediate certificate(s) sit below it`)
-    const usage = ext(OID_KEY_USAGE)
-    if (usage) {
-      let bits: Set<number> = new Set()
-      try {
-        bits = keyUsageBits(usage.value)
-      } catch {
-        refuse(i, 'has a keyUsage that cannot be read')
-      }
-      if (!bits.has(KU_KEY_CERT_SIGN)) refuse(i, 'has a keyUsage without keyCertSign')
-    }
-    if (issuer.keyUsage !== undefined && !issuer.keyUsage.includes(OID_SERVER_AUTH)) {
-      refuse(i, 'has an extended key usage without serverAuth')
-    }
-    const ns = ext(OID_NS_CERT_TYPE)
-    if (ns) {
-      let bits: Set<number> = new Set()
-      try {
-        bits = keyUsageBits(ns.value)
-      } catch {
-        refuse(i, 'has an nsCertType that cannot be read')
-      }
-      if (!bits.has(NS_SSL_CA)) refuse(i, 'has an nsCertType without SSL CA')
-    }
-    const names = ext(OID_NAME_CONSTRAINTS)
-    if (names) {
-      let parsed: { permitted: string[]; excluded: string[] }
-      try {
-        parsed = dnsNameConstraints(names.value)
-      } catch {
-        return refuse(i, 'has name constraints that this check cannot judge (only plain dNSName constraints are accepted)')
-      }
-      for (const name of leafNames) {
-        if (parsed.excluded.some((c) => dnsConstraintCovers(c, name))) refuse(i, `excludes the name ${name} through its name constraints`)
-        if (parsed.permitted.length > 0 && !parsed.permitted.some((c) => dnsConstraintCovers(c, name))) {
-          refuse(i, `does not permit the name ${name} through its name constraints`)
-        }
-      }
-    }
-    if (root) {
-      if (i + 1 < certs.length) refuse(i + 1, 'follows a self-signed certificate: a client never uses it')
+  if (certs.length === 1) refuse(0, 'is not self-signed and no issuing certificate follows it (use the full chain file, e.g. fullchain.pem)')
+  const anchors: X509Certificate[] = []
+  certs.forEach((c, i) => {
+    if (i === 0) return
+    if (selfSigned(c)) {
+      anchors.push(c)
       return
     }
-    current = issuer
+    // a root's own signature and key are never checked by a client, any other block's are
+    if (!keyAllowed(c)) refuse(i, 'has a key that clients refuse (use RSA 2048 or larger, or EC P-256 / P-384)')
+    let oid = ''
+    try {
+      oid = signatureAlgorithmOid(c.raw)
+    } catch {
+      // not on the allow-list
+    }
+    if (!SAFE_SIGNATURE_OIDS.has(oid)) refuse(i, `uses a signature algorithm that clients refuse (${oid || 'unknown'}): use SHA-256 or stronger`)
+    if (!certs.some((o) => o !== c && o.subject === c.issuer)) anchors.push(c)
+  })
+  if (anchors.length === 0) refuse(certs.length - 1, 'has no top certificate: the issuers in the file form a loop')
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'smbt-chain-'))
+  try {
+    const pem = (items: X509Certificate[]) => items.map((c) => `${c.toString().trim()}\n`).join('')
+    await fs.writeFile(path.join(tmp, 'anchors.pem'), pem(anchors))
+    await fs.writeFile(path.join(tmp, 'file.pem'), pem(certs))
+    await fs.writeFile(path.join(tmp, 'leaf.pem'), pem([leaf]))
+    const name = /^[0-9.]+$/.test(host) ? ['-verify_ip', host] : ['-verify_hostname', host]
+    const args = [
+      'verify', '-purpose', 'sslserver', ...name, '-auth_level', '2', '-partial_chain',
+      '-attime', String(Math.floor(now.getTime() / 1000)),
+      '-trusted', path.join(tmp, 'anchors.pem'), '-untrusted', path.join(tmp, 'file.pem'), path.join(tmp, 'leaf.pem'),
+    ]
+    const result = await new Promise<{ code: number | string | null; output: string }>((resolve) => {
+      execFile('openssl', args, { timeout: 15_000, encoding: 'utf8' }, (err, stdout, stderr) => {
+        const code = err ? ((err as { code?: number | string }).code ?? 1) : 0
+        resolve({ code, output: `${stdout}\n${stderr}` })
+      })
+    })
+    if (typeof result.code !== 'number') {
+      throw new ExternalDbConfigError(`The certificate file ${certPath} could not be checked: the openssl command is not available to the panel`)
+    }
+    if (result.code !== 0) {
+      // only OpenSSL's own reason and depth, never certificate content
+      const reason = result.output.match(/error \d+ at (\d+) depth lookup: ([^\n]*)/)
+      throw new ExternalDbConfigError(
+        `The certificate file ${certPath}: the chain does not verify for ${host}` +
+          (reason ? ` (${reason[2].trim()} at depth ${reason[1]})` : '') +
+          ': serve the full chain, leaf first'
+      )
+    }
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true })
   }
-  // the last certificate is not a root: its issuer is whatever the client trusts; the leaf alone is not enough
-  if (certs.length === 1) refuse(0, 'is not self-signed and no issuing certificate follows it (use the full chain file, e.g. fullchain.pem)')
 }
 
 /** Bytes that may stand before the first PEM marker: printable ASCII and white space, nothing else. */
@@ -756,12 +684,7 @@ export async function readOperatorTls(certPath: string, keyPath: string, host: s
   }
   // The rest of the file is served as the chain: check every link, as a verify-full client does.
   const served = blocks.map((block) => new X509Certificate(block))
-  checkServedChain(
-    certPath,
-    served,
-    entries.filter((e) => e.type === 'DNS').map((e) => e.value),
-    now
-  )
+  await checkServedChain(certPath, served, host, now)
   const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex')
   const certHash = sha(certData)
   const keyHash = sha(keyData)

@@ -151,6 +151,10 @@ describe('operator certificate chain: every link is checked before the pooler is
   const accepted = [
     'okint', 'okroot', 'oksha1root', 'okpathlen1', 'okpathlen0', 'okcanoku', 'okcaeku', 'okp384', 'okncpermitted', 'okncdot', 'okncexcluded',
     'oknsca', 'oknsboth', 'oksha384', 'ncsecondlevel',
+    // Round 10: the verdict on the path is OpenSSL's own (each cell is cross-checked with it below), so
+    // shapes it accepts are accepted: blocks in another order, the leaf repeated, a block after the
+    // root, an intermediate whose nsCertType lacks sslCA and an email name constraint.
+    'reversed', 'dup', 'afterroot', 'cansnoca', 'ncemail',
   ]
   it.each(accepted)('accepts %s', async (name) => {
     await expect(check(name)).resolves.toBeTruthy()
@@ -159,18 +163,13 @@ describe('operator certificate chain: every link is checked before the pooler is
 
   const refused: Array<[string, string]> = [
     ['a leaf alone that is not self-signed', 'leafonly'],
-    ['blocks in the wrong order (root before the intermediate)', 'reversed'],
-    ['the leaf repeated', 'dup'],
     ['a second certificate that did not issue the leaf', 'strangers'],
     ['an intermediate missing between the leaf and the root', 'skipint'],
-    ['a block after the root', 'afterroot'],
     ['an intermediate whose EKU is anyExtendedKeyUsage only', 'caanyeku'],
-    ['an intermediate with nsCertType but without sslCA', 'cansnoca'],
     ['an intermediate that is not yet valid', 'cafuture'],
     ['name constraints excluding the host exactly', 'ncexcluded'],
     ['name constraints excluding the host as a subdomain of its domain', 'ncexcludeddot'],
     ['name constraints permitting only subdomains of the host itself', 'ncpermitteddot'],
-    ['a constraint of a type the check cannot judge (email)', 'ncemail'],
     ['an outer intermediate whose name constraints exclude the host', 'ncouterblocks'],
     ['a path length constraint exceeded by the intermediates below', 'pathlenexceeded'],
     ['a P-521 intermediate', 'cap521'],
