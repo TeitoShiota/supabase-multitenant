@@ -116,6 +116,19 @@ class FakeHost {
         c.running = true
         return ok()
       }
+      case 'stop': {
+        const c = this.containers.get(rest[rest.length - 1])
+        if (!c) return fail('No such container')
+        c.running = false
+        return ok()
+      }
+      case 'rename': {
+        const c = this.containers.get(rest[0])
+        if (!c || this.containers.has(rest[1])) return fail('rename failed')
+        this.containers.delete(rest[0])
+        this.containers.set(rest[1], c)
+        return ok()
+      }
       case 'rm': {
         const gone = rest[rest.length - 1]
         if (!this.containers.has(gone)) return fail(`No such container: ${gone}`)
@@ -242,7 +255,9 @@ describe('external-db-apply', () => {
       const d = make({ EXTERNAL_DB_TLS_CERT_PATH: path.join(dir, 'ops-full.pem'), EXTERNAL_DB_TLS_KEY_PATH: path.join(dir, 'ops-key.pem') })
       await ensureSharedPooler(loadExternalDbConfig(d.env)!, d)
       expect(host.calls.some((c) => c.command === 'openssl')).toBe(false)
-      expect(host.containers.get(POOLER_CONTAINER)!.args.join(' ')).toContain(`${dir}/ops-key.pem:/etc/pooler-tls/key.pem:ro`)
+      const keySrc = host.containers.get(POOLER_CONTAINER)!.args.find((a) => a.endsWith(":/etc/pooler-tls/key.pem:ro"))!.split(":")[0]
+      expect(keySrc.startsWith(`${dir}/`)).toBe(true) // a panel-owned copy beside the pooler state
+      expect(await fs.readFile(keySrc)).toEqual(await fs.readFile(ops.key))
     })
 
     it('generates a self-signed certificate for the configured host, with a private key (0600) and a SAN', async () => {

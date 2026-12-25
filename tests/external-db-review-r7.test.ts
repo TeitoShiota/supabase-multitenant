@@ -152,6 +152,19 @@ class FakeHost {
         if (target === POOLER_CONTAINER) await this.poolerStarted()
         return ok()
       }
+      case 'stop': {
+        const c = this.containers.get(rest[rest.length - 1])
+        if (!c) return fail('No such container')
+        c.running = false
+        return ok()
+      }
+      case 'rename': {
+        const c = this.containers.get(rest[0])
+        if (!c || this.containers.has(rest[1])) return fail('rename failed')
+        this.containers.delete(rest[0])
+        this.containers.set(rest[1], c)
+        return ok()
+      }
       case 'rm': {
         const gone = rest[rest.length - 1]
         return this.containers.delete(gone) ? ok() : fail(`No such container: ${gone}`)

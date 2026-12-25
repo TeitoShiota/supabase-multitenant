@@ -153,6 +153,19 @@ class FakeHost {
         if (target === POOLER_CONTAINER) await this.poolerStarted()
         return ok()
       }
+      case 'stop': {
+        const c = this.containers.get(rest[rest.length - 1])
+        if (!c) return fail('No such container')
+        c.running = false
+        return ok()
+      }
+      case 'rename': {
+        const c = this.containers.get(rest[0])
+        if (!c || this.containers.has(rest[1])) return fail('rename failed')
+        this.containers.delete(rest[0])
+        this.containers.set(rest[1], c)
+        return ok()
+      }
       case 'rm': {
         const gone = rest[rest.length - 1]
         return this.containers.delete(gone) ? ok() : fail(`No such container: ${gone}`)
@@ -286,7 +299,7 @@ describe('external database access: operator TLS files are checked before the ru
   const deps = (env: Record<string, string>): PoolerDeps => ({ run: host.run, sleep: async () => undefined, env, dir: path.join(root, 'pooler') })
   const envFor = (cert: string, key: string) => ({ ...ON, EXTERNAL_DB_TLS_CERT_PATH: cert, EXTERNAL_DB_TLS_KEY_PATH: key })
   const gen = (name: string) => {
-    const r = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=db.example.test',
+    const r = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=db.example.test', '-addext', 'subjectAltName=DNS:db.example.test',
       '-keyout', path.join(tls, `${name}.key`), '-out', path.join(tls, `${name}.crt`)], { encoding: 'utf8' })
     if (r.status !== 0) throw new Error(r.stderr)
   }

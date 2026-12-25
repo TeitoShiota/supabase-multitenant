@@ -299,6 +299,50 @@ describe.skipIf(!live)('live pooler', () => {
       expect(dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')).toBe(idBefore)
       expect(psql(`postgres.${slug}`, PW, '15432', 'require').status).toBe(0)
 
+      // Finding T: the check is an allow-list. Refused shapes leave the working pooler alone; a good
+      // pair is served from panel-owned copies and verifies under verify-full; a replacement that
+      // cannot start (session port taken) leaves the working pooler serving.
+      const mk = (n: string, extra: string[], san = 'DNS:localhost') =>
+        sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-addext', `subjectAltName=${san}`,
+          '-keyout', path.join(tlsDir, `${n}.key`), '-out', path.join(tlsDir, `${n}.crt`), ...extra])
+      mk('good', [])
+      mk('sha1', ['-sha1'])
+      mk('foreign', [], 'DNS:other.example')
+      sh('openssl', ['x509', '-in', path.join(tlsDir, 'good.crt'), '-outform', 'DER', '-out', path.join(tlsDir, 'der.crt')])
+      const withTls = (n: string, cert = `${n}.crt`): PoolerDeps => ({
+        ...deps, env: { ...deps.env, EXTERNAL_DB_TLS_CERT_PATH: path.join(tlsDir, cert), EXTERNAL_DB_TLS_KEY_PATH: path.join(tlsDir, `${n}.key`) },
+      })
+      const tenantArgs = { slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }
+      for (const [label, d] of [['DER', withTls('good', 'der.crt')], ['SHA-1', withTls('sha1')], ['OTHER-HOST', withTls('foreign')]] as const) {
+        const r = await registerTenantOnPooler(tenantArgs, d)
+        console.log('TLS-REFUSED', label, r.status)
+        expect(r.status).toBe('error')
+        expect(dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')).toBe(idBefore)
+        expect(psql(`postgres.${slug}`, PW, '15432', 'require').status).toBe(0)
+      }
+      const goodRegister = await registerTenantOnPooler(tenantArgs, withTls('good'))
+      console.log('TLS-GOOD', goodRegister.status)
+      expect(goodRegister.status).not.toBe('error')
+      const verified = sh('docker', ['run', '--rm', '--network', 'host', '-v', `${path.join(tlsDir, 'good.crt')}:/root.crt:ro`, '-e', `PGPASSWORD=${PW}`,
+        '-e', 'PGSSLMODE=verify-full', '-e', 'PGSSLROOTCERT=/root.crt', 'postgres:16-alpine',
+        'psql', '-h', 'localhost', '-p', '15432', '-U', `postgres.${slug}`, '-d', DB, '-tAc', 'select 1'])
+      console.log('VERIFY-FULL', verified.status, verified.stderr.trim().slice(0, 200))
+      expect(verified.status).toBe(0)
+      const goodId = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
+      sh('docker', ['rm', '-f', 'live-port-blocker'])
+      execFileSync('docker', ['run', '-d', '--name', 'live-port-blocker', '-p', '127.0.0.1:17777:7777', 'postgres:16-alpine', 'nc', '-lk', '-p', '7777'])
+      try {
+        mk('next', [])
+        const taken: PoolerDeps = { ...withTls('next'), env: { ...withTls('next').env, EXTERNAL_DB_SESSION_PORT: '17777' } }
+        const failed = await registerTenantOnPooler(tenantArgs, taken)
+        console.log('PORT-TAKEN', failed.status)
+        expect(failed.status).toBe('error')
+        expect(dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')).toBe(goodId)
+        expect(dockerOut('ps', '-a', '--filter', 'name=smbt-shared-pooler-previous', '--format', '{{.Names}}')).toBe('')
+        expect(psql(`postgres.${slug}`, PW, '15432', 'require').status).toBe(0)
+      } finally {
+        sh('docker', ['rm', '-f', 'live-port-blocker'])
+      }
       await unregisterTenantFromPooler(slugB, deps)
       sh('docker', ['rm', '-f', `${slugB}-db`])
       sh('docker', ['network', 'rm', `${slugB}_default`])

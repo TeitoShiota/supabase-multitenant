@@ -46,7 +46,7 @@ export function makeTlsPair(dir: string, name: string): { cert: string; key: str
   const key = path.join(dir, `${name}.key`)
   const r = spawnSync(
     'openssl',
-    ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=db.example.test', '-keyout', key, '-out', cert],
+    ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=db.example.test', '-addext', 'subjectAltName=DNS:db.example.test', '-keyout', key, '-out', cert],
     { encoding: 'utf8' }
   )
   if (r.status !== 0) throw new Error(`openssl failed: ${r.stderr}`)
@@ -54,7 +54,7 @@ export function makeTlsPair(dir: string, name: string): { cert: string; key: str
 }
 
 /** A new certificate for an existing key (a renewal that keeps the key). */
-export function reissueCert(key: string, certOut: string, cn = 'renewed.example.test'): void {
-  const r = spawnSync('openssl', ['req', '-x509', '-new', '-key', key, '-days', '2', '-subj', `/CN=${cn}`, '-out', certOut], { encoding: 'utf8' })
+export function reissueCert(key: string, certOut: string, cn = 'db.example.test'): void {
+  const r = spawnSync('openssl', ['req', '-x509', '-new', '-key', key, '-days', '2', '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`, '-out', certOut], { encoding: 'utf8' })
   if (r.status !== 0) throw new Error(`openssl failed: ${r.stderr}`)
 }

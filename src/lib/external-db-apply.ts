@@ -33,6 +33,8 @@ import { DEFAULT_DATA_DIR, ENV_DATA_PATH, getMode } from './paths'
 import { databaseFromEnvLines, inspectEnvArgs } from './tenant-database'
 
 export const POOLER_CONTAINER = 'smbt-shared-pooler'
+/** The working pooler while its replacement starts; renamed back if the replacement fails. */
+export const POOLER_PREVIOUS = 'smbt-shared-pooler-previous'
 export const POOLER_DB_CONTAINER = 'smbt-shared-pooler-db'
 export const POOLER_NETWORK = 'smbt-shared-pooler-net'
 export const POOLER_DB_VOLUME = 'smbt-shared-pooler-pgdata'
@@ -278,51 +280,197 @@ async function contentHash(file: string): Promise<string> {
 }
 
 interface OperatorTls {
-  /** Resolved (real) paths: what is validated, hashed and mounted is one and the same file. */
+  /** Panel-owned copies of the checked bytes: these, and only these, are mounted into the pooler. */
   cert: string
   key: string
   certHash: string
   keyHash: string
+  /** The checked bytes, written to the copies by `storeOperatorTls` once nothing else can refuse. */
+  certData: Buffer
+  keyData: Buffer
+}
+
+/** Signature algorithms a TLS 1.2/1.3 client still accepts: SHA-2 with RSA or ECDSA, and EdDSA. */
+const SAFE_SIGNATURE_OIDS = new Set([
+  '1.2.840.113549.1.1.11', // sha256WithRSAEncryption
+  '1.2.840.113549.1.1.12', // sha384WithRSAEncryption
+  '1.2.840.113549.1.1.13', // sha512WithRSAEncryption
+  '1.2.840.10045.4.3.2', // ecdsa-with-SHA256
+  '1.2.840.10045.4.3.3', // ecdsa-with-SHA384
+  '1.2.840.10045.4.3.4', // ecdsa-with-SHA512
+  '1.3.101.112', // Ed25519
+  '1.3.101.113', // Ed448
+])
+
+/** One DER element: its tag, where its content starts and where it ends. */
+function derElement(buf: Buffer, pos: number): { tag: number; start: number; end: number } {
+  if (pos + 2 > buf.length) throw new Error('truncated')
+  const tag = buf[pos]
+  let length = buf[pos + 1]
+  let start = pos + 2
+  if (length & 0x80) {
+    const count = length & 0x7f
+    if (count < 1 || count > 4 || start + count > buf.length) throw new Error('bad length')
+    length = 0
+    for (let i = 0; i < count; i++) length = length * 256 + buf[start + i]
+    start += count
+  }
+  if (start + length > buf.length) throw new Error('truncated')
+  return { tag, start, end: start + length }
+}
+
+/** The signature algorithm OID (dotted) of a DER certificate: Certificate = { tbs, algorithm, signature }. */
+function signatureAlgorithmOid(der: Buffer): string {
+  const outer = derElement(der, 0)
+  const tbs = derElement(der, outer.start)
+  const algorithm = derElement(der, tbs.end)
+  const oid = derElement(der, algorithm.start)
+  if (oid.tag !== 0x06 || oid.end === oid.start) throw new Error('no algorithm')
+  const parts: number[] = []
+  let value = 0
+  for (let i = oid.start; i < oid.end; i++) {
+    value = value * 128 + (der[i] & 0x7f)
+    if (!(der[i] & 0x80)) {
+      parts.push(value)
+      value = 0
+    }
+  }
+  const first = parts.shift() as number
+  const head = first < 80 ? [Math.floor(first / 40), first % 40] : [2, first - 80]
+  return [...head, ...parts].join('.')
+}
+
+/** Bytes that may stand before the first PEM marker: printable ASCII and white space, nothing else. */
+function textBeforeMarker(data: Buffer, marker: string): boolean {
+  const at = data.indexOf(marker, 0, 'latin1')
+  if (at < 0) return false
+  for (let i = 0; i < at; i++) {
+    const b = data[i]
+    if (!(b === 0x09 || b === 0x0a || b === 0x0d || (b >= 0x20 && b <= 0x7e))) return false
+  }
+  return true
 }
 
 /**
- * Read and check the operator's certificate and key BEFORE anything is replaced: the running pooler
- * must never be swapped for one that cannot serve TLS (a renewal read between two link flips gives a
- * certificate with another certificate's key; a typo gives a file that is no certificate at all).
+ * Read and check the operator's certificate and key BEFORE anything is replaced. This is an
+ * allow-list: the files are used only when every property below is known to work, anything else is
+ * refused with the path named and the running pooler is left alone.
+ *  - PEM text (no byte order mark, no DER, nothing binary before the first marker),
+ *  - the key is unencrypted and belongs to the certificate,
+ *  - a SHA-2 or EdDSA signature (a SHA-1 certificate fails every handshake),
+ *  - the certificate is valid for EXTERNAL_DB_HOST (`sslmode=verify-full` is what the dialog shows),
+ *  - it is inside its validity period now.
  * Each path is resolved once (links, intermediate directories, `..` are followed; a dangling link, a
- * loop or a directory is refused) and the resolved path is the one mounted, so the pair that was
- * checked is the pair the container gets, whichever link is flipped a moment later.
+ * loop or a directory is refused). The checked bytes are then what is mounted, from panel-owned
+ * copies (`storeOperatorTls`): the Docker host resolves an operator path itself and could see another
+ * file than the panel did (a renewal between two link flips, a bind that pins an old inode).
  */
-async function readOperatorTls(certPath: string, keyPath: string): Promise<OperatorTls> {
+export async function readOperatorTls(certPath: string, keyPath: string, host: string, dir: string, now = new Date()): Promise<OperatorTls> {
   const load = async (file: string, what: string) => {
     try {
-      const real = await fs.realpath(file)
-      return { real, data: await fs.readFile(real) }
+      return await fs.readFile(await fs.realpath(file))
     } catch {
       throw new ExternalDbConfigError(
-        `Cannot read the ${what} ${file} from inside the panel as a file: mount the certificate and key into the panel at the same absolute path (a dangling link, a link loop or a directory is refused)`
+        `Cannot read the ${what} ${file} from inside the panel as a file: mount the certificate and key into the panel (a dangling link, a link loop or a directory is refused)`
       )
     }
   }
-  const cert = await load(certPath, 'certificate')
-  const key = await load(keyPath, 'key')
+  const certData = await load(certPath, 'certificate')
+  const keyData = await load(keyPath, 'key')
+  if (!textBeforeMarker(certData, '-----BEGIN CERTIFICATE-----')) {
+    throw new ExternalDbConfigError(`The certificate ${certPath} is not a PEM certificate (DER files and a byte order mark are refused)`)
+  }
+  if (!textBeforeMarker(keyData, '-----BEGIN ')) {
+    throw new ExternalDbConfigError(`The key ${keyPath} is not a PEM private key (DER files and a byte order mark are refused)`)
+  }
   let x509: X509Certificate
   try {
-    x509 = new X509Certificate(cert.data)
+    x509 = new X509Certificate(certData)
   } catch {
     throw new ExternalDbConfigError(`The certificate ${certPath} is not a PEM certificate`)
   }
   let privateKey
   try {
-    privateKey = createPrivateKey(key.data)
+    privateKey = createPrivateKey(keyData)
   } catch {
     throw new ExternalDbConfigError(`The key ${keyPath} is not a usable private key (an encrypted key is not supported)`)
   }
   if (!x509.checkPrivateKey(privateKey)) {
     throw new ExternalDbConfigError(`The certificate ${certPath} and the key ${keyPath} do not belong together`)
   }
+  let oid = ''
+  try {
+    oid = signatureAlgorithmOid(x509.raw)
+  } catch {
+    // an unreadable algorithm is not on the allow-list
+  }
+  if (!SAFE_SIGNATURE_OIDS.has(oid)) {
+    throw new ExternalDbConfigError(
+      `The certificate ${certPath} uses a signature algorithm that clients refuse (${oid || 'unknown'}): use SHA-256 or stronger`
+    )
+  }
+  const forHost = /^[0-9.]+$/.test(host) ? x509.checkIP(host) : x509.checkHost(host)
+  if (forHost === undefined) {
+    throw new ExternalDbConfigError(`The certificate ${certPath} is not valid for ${host} (EXTERNAL_DB_HOST): verify-full clients would refuse it`)
+  }
+  if (now < new Date(x509.validFrom) || now >= new Date(x509.validTo)) {
+    throw new ExternalDbConfigError(
+      `The certificate ${certPath} is outside its validity period (${x509.validFrom} to ${x509.validTo})`
+    )
+  }
   const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex')
-  return { cert: cert.real, key: key.real, certHash: sha(cert.data), keyHash: sha(key.data) }
+  const certHash = sha(certData)
+  const keyHash = sha(keyData)
+  const name = sha(Buffer.from(`${certHash}:${keyHash}`)).slice(0, 16)
+  const copies = path.join(dir, OPERATOR_TLS_DIR)
+  return { cert: path.join(copies, `${name}.crt`), key: path.join(copies, `${name}.key`), certHash, keyHash, certData, keyData }
+}
+
+const OPERATOR_TLS_DIR = 'tls-operator'
+const OPERATOR_COPY = /^[0-9a-f]{16}\.(crt|key)$/
+
+/** Write the checked bytes beside the pooler's other state (key 0600), through a temp file and a rename. */
+async function storeOperatorTls(operator: OperatorTls): Promise<void> {
+  const copies = path.dirname(operator.cert)
+  await fs.mkdir(copies, { recursive: true, mode: 0o700 })
+  await fs.chmod(copies, 0o700)
+  const put = async (file: string, data: Buffer, mode: number) => {
+    const have = await fs.readFile(file).catch(() => null)
+    if (have && have.equals(data)) return
+    const tmp = `${file}.${randomBytes(6).toString('hex')}.tmp`
+    try {
+      await fs.writeFile(tmp, data, { flag: 'wx', mode })
+      await fs.chmod(tmp, mode)
+      await fs.rename(tmp, file)
+    } catch (error) {
+      await fs.unlink(tmp).catch(() => undefined)
+      throw error
+    }
+  }
+  await put(operator.key, operator.keyData, 0o600)
+  await put(operator.cert, operator.certData, 0o644)
+}
+
+/**
+ * `docker run -v src:dst:opts` splits on `:` and `,`; a source outside this alphabet would make the
+ * run fail after the working pooler was already taken down. Refuse it first.
+ */
+function assertMountable(file: string): void {
+  if (!/^\/[A-Za-z0-9._/-]+$/.test(file)) {
+    throw new ExternalDbConfigError(
+      `${file} cannot be mounted into the pooler: the data directory path may contain only letters, digits and . _ - /`
+    )
+  }
+}
+
+/** Remove copies of certificates that are no longer the one in use (renewals leave one pair each). */
+async function pruneOperatorTls(dir: string, keep: string[]): Promise<void> {
+  const copies = path.join(dir, OPERATOR_TLS_DIR)
+  const names = await fs.readdir(copies).catch(() => [] as string[])
+  const kept = new Set(keep.map((file) => path.basename(file)))
+  for (const name of names) {
+    if (OPERATOR_COPY.test(name) && !kept.has(name)) await fs.unlink(path.join(copies, name)).catch(() => undefined)
+  }
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -555,13 +703,18 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
   // nothing replaced; the self-signed pair is generated by this function and only hashed.
   let files: { cert: string; key: string }
   let fileHashes: [string, string]
+  let operatorCopies: string[] = []
   if (config.selfSigned) {
     files = await ensureSelfSigned(dir, config.host, deps)
     fileHashes = [await contentHash(files.cert), await contentHash(files.key)]
   } else {
-    const operator = await readOperatorTls(config.tlsCertPath as string, config.tlsKeyPath as string)
+    const operator = await readOperatorTls(config.tlsCertPath as string, config.tlsKeyPath as string, config.host, dir)
+    assertMountable(operator.cert)
+    assertMountable(operator.key)
+    await storeOperatorTls(operator)
     files = { cert: operator.cert, key: operator.key }
     fileHashes = [operator.certHash, operator.keyHash]
+    operatorCopies = [operator.cert, operator.key]
   }
   const envFile = path.join(dir, 'pooler.env')
   const dbEnvFile = await ensureDbEnvFile(dir, secrets.POSTGRES_PASSWORD)
@@ -608,49 +761,88 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
   // therefore replaces the container instead of reporting "unchanged" while serving the old one.
   const built = buildPoolerRunArgs(config, files, envFile)
   const fingerprint = fingerprintOf([built, ...fileHashes, await contentHash(envFile)])
+  // A crash between "keep the working pooler under another name" and "start the replacement" leaves
+  // that name behind: put it back when nothing runs under the real name, otherwise drop it.
+  const leftover = await inspect(POOLER_PREVIOUS, 'pooler', deps)
+  if (leftover?.managed) {
+    if ((await inspect(POOLER_CONTAINER, 'pooler', deps)) !== null) await deps.run('docker', ['rm', '-f', POOLER_PREVIOUS])
+    else await mustDocker(deps, ['rename', POOLER_PREVIOUS, POOLER_CONTAINER], 'restore of the previous pooler')
+  }
   const existing = await inspect(POOLER_CONTAINER, 'pooler', deps)
   if (existing && !existing.managed) {
     throw new Error(`A container named ${POOLER_CONTAINER} exists that this panel did not create; refusing to touch it`)
   }
   let recreated = false
   let startedNow = false
+  // The working pooler is kept (stopped, under another name) until its replacement is healthy: a
+  // replacement that cannot start (port taken, bad mount) or never becomes healthy must not leave
+  // the endpoint with no pooler at all.
+  let previous = false
   if (existing && existing.config !== fingerprint) {
-    await mustDocker(deps, ['rm', '-f', POOLER_CONTAINER], 'removal of the outdated pooler')
+    await mustDocker(deps, ['stop', POOLER_CONTAINER], 'stop of the outdated pooler')
+    const renamed = await deps.run('docker', ['rename', POOLER_CONTAINER, POOLER_PREVIOUS])
+    if (renamed.code !== 0) {
+      await deps.run('docker', ['start', POOLER_CONTAINER])
+      throw new Error(`rename of the outdated pooler failed: ${renamed.stderr.trim().slice(0, 300)}`)
+    }
+    previous = true
     recreated = true
   } else if (existing && !existing.running) {
     await mustDocker(deps, ['start', POOLER_CONTAINER], 'start of the pooler')
     startedNow = true
   }
-  if (!existing || recreated) {
-    await ensureImage(POOLER_IMAGE, deps)
-    await mustDocker(
-      deps,
-      [...built.options, '--label', `${CONFIG_LABEL}=${fingerprint}`, ...built.image],
-      'start of the pooler'
-    )
-    recreated = true
-    startedNow = true
-  }
-  // The pooler runs its migrations only when it starts. A metadata volume that was emptied under a
-  // running pooler has no tables, so every registration would answer 500 until someone restarts it.
-  if (needsMigrate && !startedNow) {
-    await mustDocker(deps, ['restart', POOLER_CONTAINER], 'restart of the pooler to migrate its metadata database')
-  }
-  try {
+  const rollBack = async () => {
+    if (!previous) return
+    await deps.run('docker', ['rm', '-f', POOLER_CONTAINER])
+    await deps.run('docker', ['rename', POOLER_PREVIOUS, POOLER_CONTAINER])
+    await deps.run('docker', ['start', POOLER_CONTAINER])
+    // Best effort: report the original failure, but do not hand back a pooler that is still booting.
     await waitFor(
       async () => {
         const r = await deps.run('docker', ['inspect', '-f', '{{.State.Health.Status}}', POOLER_CONTAINER])
         return r.code === 0 && r.stdout.trim() === 'healthy'
       },
-      'The pooler',
+      'The previous pooler',
       deps
-    )
-  } catch (error) {
-    throw new Error(
-      `${error instanceof Error ? error.message : String(error)}: see \`docker logs ${POOLER_CONTAINER}\`. ` +
-        `Its metadata lives in the Docker volume ${POOLER_DB_VOLUME}.`
-    )
+    ).catch(() => undefined)
   }
+  try {
+    if (!existing || recreated) {
+      await ensureImage(POOLER_IMAGE, deps)
+      await mustDocker(
+        deps,
+        [...built.options, '--label', `${CONFIG_LABEL}=${fingerprint}`, ...built.image],
+        'start of the pooler'
+      )
+      recreated = true
+      startedNow = true
+    }
+    // The pooler runs its migrations only when it starts. A metadata volume that was emptied under a
+    // running pooler has no tables, so every registration would answer 500 until someone restarts it.
+    if (needsMigrate && !startedNow) {
+      await mustDocker(deps, ['restart', POOLER_CONTAINER], 'restart of the pooler to migrate its metadata database')
+    }
+    try {
+      await waitFor(
+        async () => {
+          const r = await deps.run('docker', ['inspect', '-f', '{{.State.Health.Status}}', POOLER_CONTAINER])
+          return r.code === 0 && r.stdout.trim() === 'healthy'
+        },
+        'The pooler',
+        deps
+      )
+    } catch (error) {
+      throw new Error(
+        `${error instanceof Error ? error.message : String(error)}: see \`docker logs ${POOLER_CONTAINER}\`. ` +
+          `Its metadata lives in the Docker volume ${POOLER_DB_VOLUME}.`
+      )
+    }
+  } catch (error) {
+    await rollBack()
+    throw error
+  }
+  if (previous) await deps.run('docker', ['rm', '-f', POOLER_PREVIOUS])
+  await pruneOperatorTls(dir, operatorCopies)
   // Written last: a step that failed above leaves the old record, so the next call sees the same
   // difference and repairs it again.
   if (identity.kind !== 'same') await storeIdentity(identity, deps)
@@ -991,6 +1183,7 @@ async function disableExternalDb(
   const targets: Array<[string, Kind]> = [
     ...relays.map((n): [string, Kind] => [n, 'relay']),
     [POOLER_CONTAINER, 'pooler'],
+    [POOLER_PREVIOUS, 'pooler'],
     [POOLER_DB_CONTAINER, 'pooler-db'],
   ]
   for (const [name, kind] of targets) {

@@ -9,6 +9,7 @@ import {
   POOLER_CONTAINER,
   POOLER_DB_CONTAINER,
   ensureSharedPooler,
+  readOperatorTls,
   syncExternalDb,
   type CommandResult,
   type PoolerDeps,
@@ -82,6 +83,19 @@ class Host {
         if (!c) return fail('No such container')
         c.running = true
         if (rest[rest.length - 1] === POOLER_CONTAINER) this.meta.migrated = true // the pooler migrates at start
+        return ok()
+      }
+      case 'stop': {
+        const c = this.containers.get(rest[rest.length - 1])
+        if (!c) return fail('No such container')
+        c.running = false
+        return ok()
+      }
+      case 'rename': {
+        const c = this.containers.get(rest[0])
+        if (!c || this.containers.has(rest[1])) return fail('rename failed')
+        this.containers.delete(rest[0])
+        this.containers.set(rest[1], c)
         return ok()
       }
       case 'rm':
@@ -197,20 +211,25 @@ describe('external database access: stored-state identity (#164, round 6 finding
       const env = envFor(cert, key)
       return ensureSharedPooler(loadExternalDbConfig(env)!, deps(env))
     }
-    const mounted = () => host.containers.get(POOLER_CONTAINER)!.args.filter((a) => a.endsWith(':ro') && a.includes('/etc/pooler-tls/'))
+    /** What the pooler really gets: the bytes of the files mounted at the two TLS destinations. */
+    const mountedBytes = async () => {
+      const args = host.containers.get(POOLER_CONTAINER)!.args
+      const src = (dest: string) => args.find((a) => a.endsWith(`:${dest}:ro`))!.split(':')[0]
+      return { cert: await fs.readFile(src('/etc/pooler-tls/cert.pem')), key: await fs.readFile(src('/etc/pooler-tls/key.pem')) }
+    }
 
     beforeEach(async () => {
       tls = await fs.realpath(await fs.mkdtemp(path.join(root, 'tls-')))
     })
 
-    it('a link leaf is mounted as its resolved path, so a later link flip cannot swap the checked pair', async () => {
+    it('a link leaf is checked as its resolved file and mounted as a panel-owned copy of those bytes', async () => {
       const a = makeTlsPair(tls, 'a')
       const b = makeTlsPair(tls, 'b')
       await fs.symlink(a.cert, path.join(tls, 'live.crt'))
       await fs.symlink(a.key, path.join(tls, 'live.key'))
       await ensure(path.join(tls, 'live.crt'), path.join(tls, 'live.key'))
-      expect(mounted().join(' ')).toContain(`${a.cert}:/etc/pooler-tls/cert.pem:ro`)
-      expect(mounted().join(' ')).toContain(`${a.key}:/etc/pooler-tls/key.pem:ro`)
+      expect((await mountedBytes()).cert).toEqual(await fs.readFile(a.cert))
+      expect((await mountedBytes()).key).toEqual(await fs.readFile(a.key))
       // renewal by flipping both links to the new pair: the pooler is replaced by the new pair
       await fs.rm(path.join(tls, 'live.crt'))
       await fs.rm(path.join(tls, 'live.key'))
@@ -218,7 +237,7 @@ describe('external database access: stored-state identity (#164, round 6 finding
       await fs.symlink(b.key, path.join(tls, 'live.key'))
       const r = await ensure(path.join(tls, 'live.crt'), path.join(tls, 'live.key'))
       expect(r.recreated).toBe(true)
-      expect(mounted().join(' ')).toContain(`${b.cert}:/etc/pooler-tls/cert.pem:ro`)
+      expect((await mountedBytes()).cert).toEqual(await fs.readFile(b.cert))
     })
 
     it('an intermediate directory link and a link to a link are resolved the same way', async () => {
@@ -227,8 +246,8 @@ describe('external database access: stored-state identity (#164, round 6 finding
       await fs.symlink(a.cert, path.join(tls, 'hop1.crt'))
       await fs.symlink(path.join(tls, 'hop1.crt'), path.join(tls, 'hop2.crt'))
       await ensure(path.join(root, 'dirlink', 'hop2.crt'), path.join(root, 'dirlink', 'a.key'))
-      expect(mounted().join(' ')).toContain(`${a.cert}:/etc/pooler-tls/cert.pem:ro`)
-      expect(mounted().join(' ')).toContain(`${a.key}:/etc/pooler-tls/key.pem:ro`)
+      expect((await mountedBytes()).cert).toEqual(await fs.readFile(a.cert))
+      expect((await mountedBytes()).key).toEqual(await fs.readFile(a.key))
     })
 
     it('a mismatched pair: the same cell with a symlinked leaf is refused and the working pooler stays', async () => {
@@ -317,5 +336,287 @@ describe('external database access: hostile identity records (#164, round 6 self
     for (const key of ['VAULT_ENC_KEY', 'API_JWT_SECRET', 'POSTGRES_PASSWORD']) {
       expect((err as Error).message).not.toContain(new RegExp(`^${key}=(.*)$`, 'm').exec(env)![1])
     }
+  })
+})
+
+/**
+ * Card H (#164), round 7 finding T, builder side. Class: "the check before the working pooler is
+ * replaced is a deny-list". It is now an allow-list (PEM text, unencrypted key that belongs to the
+ * certificate, SHA-2/EdDSA signature, valid for EXTERNAL_DB_HOST, inside its validity period), the
+ * checked bytes are what is mounted (panel-owned copies), and the old pooler stays until the new one
+ * is healthy. The reviewer's tests (external-db-review-r7) pin the outcomes; these list the sets.
+ */
+describe('external database access: allow-listed operator certificate (#164, round 7 finding T)', () => {
+  let root: string
+  let dir: string
+  let tls: string
+  let host: Host
+  const deps = (env: Record<string, string>, over: Partial<PoolerDeps> = {}): PoolerDeps => ({ run: host.run, sleep: async () => undefined, env, dir, ...over })
+  const envFor = (cert: string, key: string) => ({ ...ON, EXTERNAL_DB_TLS_CERT_PATH: cert, EXTERNAL_DB_TLS_KEY_PATH: key })
+  const ensure = (cert: string, key: string, over: Partial<PoolerDeps> = {}) => {
+    const env = envFor(cert, key)
+    return ensureSharedPooler(loadExternalDbConfig(env)!, deps(env, over))
+  }
+  const ossl = (args: string[]) => {
+    const r = spawnSync('openssl', args, { encoding: 'utf8' })
+    if (r.status !== 0) throw new Error(r.stderr)
+  }
+  /** One generated pair; `extra` goes to `openssl req`, `keyArgs` picks the key type. */
+  const gen = (name: string, o: { cn?: string; san?: string; extra?: string[]; key?: string[] } = {}) => {
+    ossl([
+      'req', '-x509', '-nodes', '-days', '30', '-subj', `/CN=${o.cn ?? 'db.example.test'}`,
+      '-addext', `subjectAltName=${o.san ?? 'DNS:db.example.test'}`,
+      ...(o.key ?? ['-newkey', 'rsa:2048']),
+      '-keyout', path.join(tls, `${name}.key`), '-out', path.join(tls, `${name}.crt`), ...(o.extra ?? []),
+    ])
+    return { cert: path.join(tls, `${name}.crt`), key: path.join(tls, `${name}.key`) }
+  }
+  const poolerState = () => {
+    const c = host.containers.get(POOLER_CONTAINER)
+    return c ? { running: c.running, config: c.labels['smbt.config'] } : null
+  }
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'ext-db-t-'))
+    dir = path.join(root, 'pooler')
+    tls = path.join(root, 'tls')
+    await fs.mkdir(tls)
+    host = new Host()
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  })
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await fs.rm(root, { recursive: true, force: true })
+  })
+
+  describe('the check: every shape on the allow-list passes, everything else is refused with the path named', () => {
+    const accepted: Array<[string, () => { cert: string; key: string } | Promise<{ cert: string; key: string }>]> = [
+      ['RSA 2048, SHA-256', () => gen('a')],
+      ['RSA 1024 (weak but served)', () => gen('rsa1024', { key: ['-newkey', 'rsa:1024'] })],
+      ['RSA, SHA-384', () => gen('sha384', { extra: ['-sha384'] })],
+      ['RSA, SHA-512', () => gen('sha512', { extra: ['-sha512'] })],
+      ['EC P-256', () => gen('p256', { key: ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256'] })],
+      ['EC P-384', () => gen('p384', { key: ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-384'] })],
+      ['Ed25519', () => gen('ed', { key: ['-newkey', 'ed25519'] })],
+      ['a wildcard for the host', () => gen('wild', { cn: '*.example.test', san: 'DNS:*.example.test' })],
+      ['text before the marker (openssl "Bag Attributes")', async () => {
+        const p = gen('bag')
+        await fs.writeFile(p.cert, `Bag Attributes\n    friendlyName: x\nsubject=/CN=db.example.test\n${await fs.readFile(p.cert, 'utf8')}`)
+        return p
+      }],
+      ['CRLF line ends', async () => {
+        const p = gen('crlf')
+        await fs.writeFile(p.cert, (await fs.readFile(p.cert, 'utf8')).replace(/\n/g, '\r\n'))
+        return p
+      }],
+      ['trailing text after the certificate', async () => {
+        const p = gen('trail')
+        await fs.appendFile(p.cert, '\nnotes\n')
+        return p
+      }],
+    ]
+    it.each(accepted)('accepts %s', async (_n, make) => {
+      const p = await make()
+      const r = await readOperatorTls(p.cert, p.key, 'db.example.test', dir)
+      expect(r.cert.startsWith(`${dir}${path.sep}`)).toBe(true)
+      expect(r.key.startsWith(`${dir}${path.sep}`)).toBe(true)
+    })
+
+    it('accepts an IP certificate for an IP host, and refuses a DNS-only certificate for an IP host', async () => {
+      const ip = gen('ip', { cn: '203.0.113.7', san: 'IP:203.0.113.7' })
+      await expect(readOperatorTls(ip.cert, ip.key, '203.0.113.7', dir)).resolves.toBeTruthy()
+      const dns = gen('dns')
+      await expect(readOperatorTls(dns.cert, dns.key, '203.0.113.7', dir)).rejects.toThrow(dns.cert)
+    })
+
+    it('accepts a chain whose leaf comes first', async () => {
+      const leaf = gen('leaf')
+      const other = gen('other', { cn: 'ca.example', san: 'DNS:ca.example' })
+      await fs.writeFile(leaf.cert, Buffer.concat([await fs.readFile(leaf.cert), await fs.readFile(other.cert)]))
+      await expect(readOperatorTls(leaf.cert, leaf.key, 'db.example.test', dir)).resolves.toBeTruthy()
+    })
+
+    const refused: Array<[string, () => { cert: string; key: string } | Promise<{ cert: string; key: string }>]> = [
+      ['a DER certificate', async () => {
+        const p = gen('der')
+        ossl(['x509', '-in', p.cert, '-outform', 'DER', '-out', `${p.cert}.der`])
+        return { cert: `${p.cert}.der`, key: p.key }
+      }],
+      ['a certificate with a byte order mark', async () => {
+        const p = gen('bom')
+        await fs.writeFile(p.cert, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), await fs.readFile(p.cert)]))
+        return p
+      }],
+      ['a certificate with binary bytes before the marker', async () => {
+        const p = gen('bin')
+        await fs.writeFile(p.cert, Buffer.concat([Buffer.from([0x00, 0x01, 0xff]), await fs.readFile(p.cert)]))
+        return p
+      }],
+      ['a UTF-16 certificate', async () => {
+        const p = gen('u16')
+        await fs.writeFile(p.cert, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(await fs.readFile(p.cert, 'utf8'), 'utf16le')]))
+        return p
+      }],
+      ['an empty certificate file', async () => {
+        const p = gen('empty')
+        await fs.writeFile(p.cert, '')
+        return p
+      }],
+      ['a key with a byte order mark', async () => {
+        const p = gen('kbom')
+        await fs.writeFile(p.key, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), await fs.readFile(p.key)]))
+        return p
+      }],
+      ['a DER key', async () => {
+        const p = gen('kder')
+        ossl(['pkey', '-in', p.key, '-outform', 'DER', '-out', `${p.key}.der`])
+        return { cert: p.cert, key: `${p.key}.der` }
+      }],
+      ['an encrypted key', async () => {
+        const p = gen('enc')
+        ossl(['pkey', '-in', p.key, '-aes256', '-passout', 'pass:x', '-out', `${p.key}.enc`])
+        return { cert: p.cert, key: `${p.key}.enc` }
+      }],
+      ['a key of another certificate', async () => {
+        const a = gen('ka')
+        const b = gen('kb')
+        return { cert: a.cert, key: b.key }
+      }],
+      ['a SHA-1 signature', () => gen('sha1', { extra: ['-sha1'] })],
+      ['a certificate for another host', () => gen('foreign', { cn: 'other.example', san: 'DNS:other.example' })],
+      ['a wildcard that covers another level only', () => gen('deep', { cn: '*.example.test', san: 'DNS:*.deep.example.test' })],
+      ['a certificate with the host only in the CN', () => gen('cnonly', { cn: 'db.example.test', san: 'DNS:other.example' })],
+      ['an expired certificate', () => gen('exp', { extra: ['-not_before', '20230101000000Z', '-not_after', '20240201000000Z'] })],
+      ['a certificate that is not valid yet', () => gen('fut', { extra: ['-not_before', '20380101000000Z', '-not_after', '20390101000000Z'] })],
+    ]
+    it.each(refused)('refuses %s, names the path and never echoes content', async (_n, make) => {
+      const p = await make()
+      const err = (await readOperatorTls(p.cert, p.key, 'db.example.test', dir).catch((e: Error) => e)) as Error
+      expect(err).toBeInstanceOf(Error)
+      expect(err.message.includes(p.cert) || err.message.includes(p.key)).toBe(true)
+      expect(err.message).not.toContain('BEGIN')
+      expect(err.message).not.toContain('PRIVATE')
+    })
+
+    it('the validity period is judged at the time of the call (boundary cells)', async () => {
+      const p = gen('bound')
+      const ok = await readOperatorTls(p.cert, p.key, 'db.example.test', dir)
+      expect(ok).toBeTruthy()
+      const later = new Date(Date.now() + 40 * 24 * 3600 * 1000)
+      await expect(readOperatorTls(p.cert, p.key, 'db.example.test', dir, later)).rejects.toThrow(/validity period/)
+      const earlier = new Date(Date.now() - 24 * 3600 * 1000)
+      await expect(readOperatorTls(p.cert, p.key, 'db.example.test', dir, earlier)).rejects.toThrow(/validity period/)
+    })
+  })
+
+  describe('mounted bytes are the checked bytes', () => {
+    it('the pooler mounts panel-owned copies (key 0600, directory 0700) and a later change of the operator file is not seen', async () => {
+      const a = gen('a')
+      await ensure(a.cert, a.key)
+      const args = host.containers.get(POOLER_CONTAINER)!.args
+      const src = (dest: string) => args.find((x) => x.endsWith(`:${dest}:ro`))!.split(':')[0]
+      const certSrc = src('/etc/pooler-tls/cert.pem')
+      const keySrc = src('/etc/pooler-tls/key.pem')
+      expect(path.dirname(certSrc).startsWith(dir)).toBe(true)
+      expect((await fs.stat(keySrc)).mode & 0o777).toBe(0o600)
+      expect((await fs.stat(path.dirname(keySrc))).mode & 0o777).toBe(0o700)
+      const before = await fs.readFile(certSrc)
+      await fs.writeFile(a.cert, 'garbage after the check')
+      expect(await fs.readFile(certSrc)).toEqual(before)
+    })
+
+    it('a renewal gets a new copy and the pooler is replaced; the old copies go once the new pooler is healthy', async () => {
+      const a = gen('a')
+      const b = gen('b')
+      await ensure(a.cert, a.key)
+      const copies = async () => (await fs.readdir(path.join(dir, 'tls-operator'))).sort()
+      expect(await copies()).toHaveLength(2)
+      const r = await ensure(b.cert, b.key)
+      expect(r.recreated).toBe(true)
+      expect(await copies()).toHaveLength(2)
+      expect((await ensure(b.cert, b.key)).recreated).toBe(false)
+    })
+
+    it('an unchanged pair is not copied again and replaces nothing', async () => {
+      const a = gen('a')
+      await ensure(a.cert, a.key)
+      const runs = host.poolerRuns().length
+      const r = await ensure(a.cert, a.key)
+      expect(r.recreated).toBe(false)
+      expect(host.poolerRuns().length).toBe(runs)
+    })
+
+    it('a data directory that docker cannot mount (":" in the path) is refused before anything is replaced', async () => {
+      const a = gen('a')
+      await ensure(a.cert, a.key)
+      const before = poolerState()
+      const b = gen('b')
+      const colon = path.join(root, 'a:b')
+      const env = envFor(b.cert, b.key)
+      await expect(ensureSharedPooler(loadExternalDbConfig(env)!, deps(env, { dir: colon }))).rejects.toThrow(/cannot be mounted/)
+      expect(poolerState()).toEqual(before)
+    })
+  })
+
+  describe('the working pooler stays until the new one is healthy', () => {
+    it.each([
+      ['docker run fails (port taken)', (c: string, a: string[]) => c === 'docker' && a[0] === 'run' && a.includes(POOLER_CONTAINER)],
+      ['the new pooler never becomes healthy', (c: string, a: string[]) => c === 'docker' && a[0] === 'inspect' && a.includes('{{.State.Health.Status}}')],
+    ])('%s -> the old pooler is back under its name, running, with its old config', async (_n, when) => {
+      const a = gen('a')
+      const b = gen('b')
+      await ensure(a.cert, a.key)
+      const before = poolerState()
+      host.failWhen = when
+      await expect(ensure(b.cert, b.key)).rejects.toThrow()
+      host.failWhen = () => false
+      expect(poolerState()).toEqual(before)
+      expect(host.containers.has('smbt-shared-pooler-previous')).toBe(false)
+      // a rerun with the same new pair then succeeds
+      const r = await ensure(b.cert, b.key)
+      expect(r.recreated).toBe(true)
+      expect(host.containers.has('smbt-shared-pooler-previous')).toBe(false)
+    })
+
+    it('a rename that fails starts the old pooler again and fails the call', async () => {
+      const a = gen('a')
+      const b = gen('b')
+      await ensure(a.cert, a.key)
+      const before = poolerState()
+      host.failWhen = (c, args) => c === 'docker' && args[0] === 'rename'
+      await expect(ensure(b.cert, b.key)).rejects.toThrow(/rename/)
+      host.failWhen = () => false
+      expect(poolerState()).toEqual(before)
+    })
+
+    it('a crash after the rename (only the "previous" container exists) is repaired by the next call', async () => {
+      const a = gen('a')
+      await ensure(a.cert, a.key)
+      const c = host.containers.get(POOLER_CONTAINER)!
+      host.containers.delete(POOLER_CONTAINER)
+      c.running = false
+      host.containers.set('smbt-shared-pooler-previous', c)
+      const r = await ensure(a.cert, a.key)
+      expect(host.containers.has('smbt-shared-pooler-previous')).toBe(false)
+      expect(poolerState()?.running).toBe(true)
+      expect(r.recreated).toBe(false)
+    })
+
+    it('a leftover "previous" next to a working pooler is dropped', async () => {
+      const a = gen('a')
+      await ensure(a.cert, a.key)
+      host.containers.set('smbt-shared-pooler-previous', { ...host.containers.get(POOLER_CONTAINER)! })
+      await ensure(a.cert, a.key)
+      expect(host.containers.has('smbt-shared-pooler-previous')).toBe(false)
+      expect(poolerState()?.running).toBe(true)
+    })
+
+    it('a "previous" container this panel did not label is never touched', async () => {
+      const a = gen('a')
+      await ensure(a.cert, a.key)
+      host.containers.set('smbt-shared-pooler-previous', { running: true, labels: {}, args: [] })
+      await ensure(a.cert, a.key)
+      expect(host.containers.has('smbt-shared-pooler-previous')).toBe(true)
+    })
   })
 })
