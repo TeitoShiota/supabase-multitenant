@@ -5,7 +5,6 @@ import path from 'node:path'
 
 import { describe, expect, it } from 'vitest'
 
-import { ensurePublicSchemaGrants } from '../src/lib/tenant-schema-grants'
 import { defaultDeps, registerTenantOnPooler, syncExternalDb, unregisterTenantFromPooler, type PoolerDeps } from '../src/lib/external-db-apply'
 
 const live = process.env.SMT_LIVE === '1'
@@ -47,8 +46,8 @@ describe.skipIf(!live)('live pooler', () => {
       const createBefore = sh('docker', ['exec', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-tAc', "select has_database_privilege('postgres', current_database(), 'CREATE')"])
       console.log('CREATE-BEFORE', createBefore.stdout.trim())
       expect(createBefore.stdout.trim()).toBe('f')
-      // What the panel's deploy does before it registers the tenant (project.ts): the `public` grants.
-      console.log('PUBLIC-GRANTS', JSON.stringify(await ensurePublicSchemaGrants(slug)))
+      // No public-schema grants here on purpose: registration alone must leave `postgres` able to
+      // run db push (database CREATE and CREATE on public), whatever deploy's gateway step did.
       const r = await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)
       console.log('REGISTER', JSON.stringify(r))
       expect(r.status).toBe('registered')
@@ -67,9 +66,25 @@ describe.skipIf(!live)('live pooler', () => {
       for (const [port, n] of [['15432', 1], ['16543', 2]] as const) {
         const ddl = sh('docker', ['run', '--rm', '--network', 'host', '-e', `PGPASSWORD=${PW}`, '-e', 'PGSSLMODE=require', 'postgres:16-alpine',
           'psql', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', port, '-U', `postgres.${slug}`, '-d', DB, '-tAc',
-          `create schema if not exists supabase_migrations; create table if not exists supabase_migrations.schema_migrations(version text primary key); create table public.push_${n}(i int); insert into supabase_migrations.schema_migrations values ('2026122400000${n}')`])
+          `create schema if not exists ddl_check; create table public.push_${n}(i int)`])
         console.log('DDL', port, ddl.status, ddl.stderr.trim().slice(0, 200))
         expect(ddl.status).toBe(0)
+      }
+      // The real client, when asked for (needs network for npx): `supabase db push` with the URL the
+      // Connect dialog shows, in both modes, in a throwaway project directory.
+      if (process.env.SMT_LIVE_CLI === '1') {
+        const proj = await fs.mkdtemp(path.join(os.tmpdir(), 'live-sbproj-'))
+        await fs.mkdir(path.join(proj, 'supabase', 'migrations'), { recursive: true })
+        for (const [port, n] of [['15432', 1], ['16543', 2]] as const) {
+          await fs.writeFile(path.join(proj, 'supabase', 'migrations', `2026122500000${n}_cli${n}.sql`), `create table if not exists public.cli_push_${n}(i int);\ninsert into public.cli_push_${n} values (1);\n`)
+          const url = `postgresql://postgres.${slug}:${encodeURIComponent(PW)}@localhost:${port}/${DB}?sslmode=require`
+          const push = spawnSync('npx', ['-y', 'supabase@2.122.1', 'db', 'push', '--db-url', url], { cwd: proj, input: 'y\n', encoding: 'utf8', timeout: 240_000 })
+          const out = `${push.stdout}${push.stderr}`.split(PW).join('<PW>')
+          console.log('CLI-DB-PUSH', port, push.status, out.slice(-400))
+          expect(push.status).toBe(0)
+          expect(out).not.toContain('permission denied')
+        }
+        await fs.rm(proj, { recursive: true, force: true })
       }
       // The old default: `postgres` is a different, empty database. Writing a table into the real
       // one and reading it through the pooler proves the shown name reaches the project's data.

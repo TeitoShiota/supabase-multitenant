@@ -31,6 +31,7 @@ import {
 } from './external-db'
 import { DEFAULT_DATA_DIR, ENV_DATA_PATH, getMode } from './paths'
 import { databaseFromEnvLines, inspectEnvArgs } from './tenant-database'
+import { PUBLIC_SCHEMA_GRANTS } from './tenant-schema-grants'
 
 export const POOLER_CONTAINER = 'smbt-shared-pooler'
 export const POOLER_DB_CONTAINER = 'smbt-shared-pooler-db'
@@ -590,25 +591,30 @@ async function projectDatabase(slug: string, deps: PoolerDeps): Promise<string> 
 }
 
 /**
- * Let the `postgres` role create schemas in the project's database. A project born with
+ * Leave the `postgres` role able to do what `supabase db push` does in the project's database:
+ * create schemas (it creates `supabase_migrations`, which needs CREATE on the database) and create
+ * tables in `public` (every ordinary migration). A project born with
  * `POSTGRES_DB=supabase_multitenant` has that database created by an init script that gives
- * `postgres` no CREATE on it, so `supabase db push` (which creates `supabase_migrations`) is
- * refused with "permission denied for database". Reconciled here, like the other deploy-time
- * grants, because this endpoint is what makes the client usable. Idempotent; the statement travels
- * on stdin and the name is already restricted to `[A-Za-z0-9_]+`.
+ * `postgres` neither, so db push is refused with "permission denied for database" or "permission
+ * denied for schema public". Deploy also reconciles the `public` grants, but only inside the
+ * shared-gateway step, which can fail or be skipped; an endpoint that is shown must not depend on
+ * it. Both are repaired here, in the database the URL names, on every registration and sync.
+ * Idempotent; statements travel on stdin and the name is already restricted to `[A-Za-z0-9_]+`.
  */
 async function ensureDatabaseCreate(slug: string, database: string, port: number, deps: PoolerDeps): Promise<void> {
   if (!/^[A-Za-z0-9_]+$/.test(database)) throw new ExternalDbConfigError('Invalid database name')
-  const probe = `select has_database_privilege('postgres', '${database}', 'CREATE')`
+  const probe =
+    `select has_database_privilege('postgres', '${database}', 'CREATE') ` +
+    `and has_schema_privilege('postgres', 'public', 'CREATE')`
   const base = ['exec', '-i', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-p', String(port), '-d', database, '-v', 'ON_ERROR_STOP=1']
   const have = await deps.run('docker', [...base, '-tA', '-f', '-'], { input: probe, timeoutMs: 30_000 })
   if (have.code === 0 && have.stdout.trim() === 't') return
   const fix = await deps.run('docker', [...base, '-f', '-'], {
-    input: `grant create on database "${database}" to postgres;\n`,
+    input: `grant create on database "${database}" to postgres;\n${PUBLIC_SCHEMA_GRANTS}`,
     timeoutMs: 30_000,
   })
   if (fix.code !== 0) {
-    throw new Error(`could not let postgres create schemas in ${database}: ${fix.stderr.trim().slice(0, 160)}`)
+    throw new Error(`could not let postgres create in ${database}: ${fix.stderr.trim().slice(0, 160)}`)
   }
 }
 

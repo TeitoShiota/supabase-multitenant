@@ -207,7 +207,9 @@ describe('external database access: round 2 review fixes (#164)', () => {
       expect((await registerTenantOnPooler(tenant('a-1'), deps())).status).toBe('registered')
       expect(host.canCreate.has('a-1-db')).toBe(true)
       const fix = host.psql.find((c) => c.input.startsWith('grant create'))!
-      expect(fix.input).toBe('grant create on database "supabase_multitenant" to postgres;\n')
+      expect(fix.input.startsWith('grant create on database "supabase_multitenant" to postgres;\n')).toBe(true)
+      // ... and CREATE on `public`, which every ordinary migration needs.
+      expect(fix.input).toContain('grant all on schema public to postgres')
       expect(fix.args).toContain('supabase_multitenant')
       // The statement travels on stdin, never in argv (where `ps` would show it).
       expect(fix.args.join(' ')).not.toContain('grant')

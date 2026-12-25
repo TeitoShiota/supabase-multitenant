@@ -264,8 +264,8 @@ def main() -> int:
             code, out = ext_psql(f'postgres.{project_slug}')
             record('external endpoint: psql over TLS reads the row', code == 0 and out == '1', out[:80] if code else '')
             # What `supabase db push` does: create its bookkeeping schema and apply a migration, as the
-            # project's own `postgres` role. Refused with "permission denied for database" without the
-            # CREATE grant the panel gives at deploy.
+            # project's own `postgres` role. Refused with "permission denied for database" / "for schema
+            # public" unless registration left the role CREATE on both.
             code, out = ext_psql(
                 f'postgres.{project_slug}',
                 sql='create schema if not exists supabase_migrations; '

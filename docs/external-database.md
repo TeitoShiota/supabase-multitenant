@@ -19,9 +19,10 @@ database and every relay and un-publishes the ports; data, certificates and secr
 setting it again registers every project afresh. A malformed value is not "unset": nothing is removed
 and the error is reported.
 
-`supabase db push` works through the endpoint: on registration the panel gives the project's
-`postgres` role `CREATE` on the project's database (the role needs it to create
-`supabase_migrations`), as it already reconciles the `public` schema grants at deploy.
+`supabase db push` works through the endpoint: on every registration and sync the panel makes sure
+the project's `postgres` role has `CREATE` on the project's database (to create
+`supabase_migrations`) and on schema `public` (every ordinary migration), so the endpoint does not
+depend on deploy's shared-gateway step having run.
 
 All three images (Supavisor, the metadata Postgres, the relay) are pinned by digest. The relay sits
 on every project network, so it is never pulled by a movable tag. Bump the tag and digest together.

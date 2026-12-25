@@ -937,9 +937,9 @@ export async function deleteProject(
     return await runExclusiveChange(
       dockerDir,
       async () => {
-        // Step 0: take the tenant off the shared pooler first. The pooler is attached to the
-        // project's network, and `compose down` cannot remove a network that still has an
-        // endpoint on it.
+        // Step 0: take the tenant off the shared pooler first. The project's relay (the only
+        // external-access container on its network) must go before `compose down`, which cannot
+        // remove a network that still has an endpoint on it.
         try {
           const pooled = await unregisterTenantFromPooler(project.slug)
           if (pooled.status === 'error') {

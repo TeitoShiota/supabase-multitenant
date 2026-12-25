@@ -62,7 +62,10 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   network and sees the plaintext between pooler and database).
 - **`db push` and the grants.** `supabase db push` creates `supabase_migrations` in the project
   database, which the project's `postgres` role may not do on a project created with
-  `POSTGRES_DB=supabase_multitenant`. Registration grants it `CREATE` on that database (idempotent).
+  `POSTGRES_DB=supabase_multitenant`. Registration (and every sync) leaves it with `CREATE` on that
+  database and on schema `public`, which every ordinary migration needs (idempotent, probed
+  first). Deploy's own `public` grants live inside the shared-gateway step, which can fail or be
+  skipped, so the endpoint does not rely on them.
 - **Delete owns the project.** Registration (deploy, sync) runs under the project's lifecycle lock
   and is refused while a delete runs, or when the folder is already gone, so a relay is never
   created on a network a delete is removing.
