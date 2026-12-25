@@ -15,6 +15,7 @@ import {
 } from '../src/lib/external-db-apply'
 import { loadExternalDbConfig } from '../src/lib/external-db'
 import { MetadataModel } from './helpers/pooler-metadata'
+import { writeIssuedChainSync } from './helpers/cert-chain'
 
 
 class FakeHost {
@@ -294,10 +295,8 @@ describe('external database access: the certificate allow-list covers every prop
     ['keyUsage digitalSignature,keyEncipherment + EKU serverAuth', () =>
       gen('leaf', { ext: ['keyUsage=critical,digitalSignature,keyEncipherment', 'extendedKeyUsage=serverAuth'] })],
     ['a chain of two valid certificates, leaf first', () => {
-      const [cert, key] = gen('chain')
-      gen('other', { cn: 'ca.example', san: 'DNS:ca.example' })
-      spawnSync('sh', ['-c', 'cat "$1" >> "$2"', 'sh', path.join(tls, 'other.crt'), cert])
-      return [cert, key] as const
+      const made = writeIssuedChainSync(tls, 'chain')
+      return [made.cert, made.key] as const
     }],
   ]
 

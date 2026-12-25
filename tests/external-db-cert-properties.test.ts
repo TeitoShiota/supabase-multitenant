@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { writeIssuedChain } from './helpers/cert-chain'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { readOperatorTls } from '../src/lib/external-db-apply'
@@ -60,23 +61,19 @@ describe('operator certificate: every property a client checks (#164, round 8)',
     { label: 'full-label wildcard', make: () => gen('a7', { san: 'DNS:*.example.test' }) },
     { label: 'EKU serverAuth', make: () => gen('a8', { ext: ['extendedKeyUsage=serverAuth'] }) },
     { label: 'EKU serverAuth + clientAuth', make: () => gen('a9', { ext: ['extendedKeyUsage=serverAuth,clientAuth'] }) },
-    { label: 'EKU anyExtendedKeyUsage', make: () => gen('a10', { ext: ['extendedKeyUsage=anyExtendedKeyUsage'] }) },
     { label: 'keyUsage digitalSignature only (critical)', make: () => gen('a11', { ext: ['keyUsage=critical,digitalSignature'] }) },
     { label: 'keyUsage digitalSignature + keyEncipherment + keyAgreement', make: () => gen('a12', { ext: ['keyUsage=digitalSignature,keyEncipherment,keyAgreement'] }) },
     { label: 'critical basicConstraints CA:false', make: () => gen('a13', { ext: ['basicConstraints=critical,CA:false'] }) },
     { label: 'an unknown NON-critical extension', make: () => gen('a14', { ext: ['1.2.3.4.5.6.7=DER:05:00'] }) },
     {
       label: 'a chain of two valid certificates, leaf first',
-      make: async () => {
-        const p = gen('a15')
-        const o = gen('a15o', { san: 'DNS:ca.example' })
-        await fs.appendFile(p.cert, await fs.readFile(o.cert))
-        return p
-      },
+      make: () => writeIssuedChain(root, 'a15'),
     },
   ]
 
   const refused: Cell[] = [
+    // OpenSSL (libpq) judges a server by the SSL server purpose: anyExtendedKeyUsage alone fails it
+    { label: 'EKU anyExtendedKeyUsage only', make: () => gen('a10', { ext: ['extendedKeyUsage=anyExtendedKeyUsage'] }), hint: 'serverAuth' },
     { label: 'no subjectAltName, host in the CN', make: () => gen('r1', { san: null }), hint: 'subjectAltName' },
     { label: 'SAN for another name only', make: () => gen('r2', { san: 'DNS:other.example.test' }), hint: 'not valid for' },
     { label: 'SAN email entry equal to the host', make: () => gen('r3', { san: `email:root@${HOST}` }), hint: 'not valid for' },

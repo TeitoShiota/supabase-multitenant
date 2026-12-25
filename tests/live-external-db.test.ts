@@ -6,6 +6,7 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import { defaultDeps, registerTenantOnPooler, syncExternalDb, unregisterTenantFromPooler, type PoolerDeps } from '../src/lib/external-db-apply'
+import { writeIssuedChainSync } from './helpers/cert-chain'
 
 const live = process.env.SMT_LIVE === '1'
 const slug = 'live-1700000000001'
@@ -318,11 +319,13 @@ describe.skipIf(!live)('live pooler', () => {
       sh('openssl', ['req', '-x509', '-newkey', 'ed25519', '-nodes', '-days', '2', '-subj', '/CN=localhost',
         '-addext', 'subjectAltName=DNS:localhost', '-keyout', path.join(tlsDir, 'ed.key'), '-out', path.join(tlsDir, 'ed.crt')])
       mk('eku', ['-addext', 'extendedKeyUsage=clientAuth'])
+      // Round 9 (T''): a CA-issued leaf. Alone (cert.pem instead of fullchain.pem) it is refused; with its CA it serves.
+      writeIssuedChainSync(tlsDir, 'chn', 'localhost')
       const withTls = (n: string, cert = `${n}.crt`): PoolerDeps => ({
         ...deps, env: { ...deps.env, EXTERNAL_DB_TLS_CERT_PATH: path.join(tlsDir, cert), EXTERNAL_DB_TLS_KEY_PATH: path.join(tlsDir, `${n}.key`) },
       })
       const tenantArgs = { slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }
-      for (const [label, d] of [['DER', withTls('good', 'der.crt')], ['SHA-1', withTls('sha1')], ['OTHER-HOST', withTls('foreign')], ['CN-ONLY', withTls('cnonly')], ['SECP256K1', withTls('k1')], ['ED25519', withTls('ed')], ['EKU-CLIENT', withTls('eku')]] as const) {
+      for (const [label, d] of [['DER', withTls('good', 'der.crt')], ['SHA-1', withTls('sha1')], ['OTHER-HOST', withTls('foreign')], ['CN-ONLY', withTls('cnonly')], ['SECP256K1', withTls('k1')], ['ED25519', withTls('ed')], ['EKU-CLIENT', withTls('eku')], ['LEAF-ONLY', withTls('chn', 'chn-leaf.pem')]] as const) {
         const r = await registerTenantOnPooler(tenantArgs, d)
         console.log('TLS-REFUSED', label, r.status)
         expect(r.status).toBe('error')
@@ -347,6 +350,25 @@ describe.skipIf(!live)('live pooler', () => {
         })
         console.log('CLI-VERIFY-FULL', vf.status, `${vf.stdout}${vf.stderr}`.split(PW).join('<PW>').slice(-300))
         expect(vf.status).toBe(0)
+      }
+      // Round 9: the full chain (leaf + its CA) is accepted and verifies under verify-full with the CA as root.
+      const chainRegister = await registerTenantOnPooler(tenantArgs, withTls('chn', 'chn.crt'))
+      console.log('TLS-CHAIN', chainRegister.status)
+      expect(chainRegister.status).not.toBe('error')
+      const chainVerified = sh('docker', ['run', '--rm', '--network', 'host', '-v', `${path.join(tlsDir, 'chn-ca.pem')}:/root.crt:ro`, '-e', `PGPASSWORD=${PW}`,
+        '-e', 'PGSSLMODE=verify-full', '-e', 'PGSSLROOTCERT=/root.crt', 'postgres:16-alpine',
+        'psql', '-h', 'localhost', '-p', '15432', '-U', `postgres.${slug}`, '-d', DB, '-tAc', 'select 1'])
+      console.log('CHAIN-VERIFY-FULL', chainVerified.status, chainVerified.stderr.trim().slice(0, 200))
+      expect(chainVerified.status).toBe(0)
+      if (process.env.SMT_LIVE_CLI === '1') {
+        const proj3 = await fs.mkdtemp(path.join(os.tmpdir(), 'live-sbchain-'))
+        await fs.mkdir(path.join(proj3, 'supabase'), { recursive: true })
+        const cf = spawnSync('npx', ['-y', 'supabase@2.122.1', 'migration', 'list', '--db-url',
+          `postgresql://postgres.${slug}:${encodeURIComponent(PW)}@localhost:15432/${DB}?sslmode=verify-full&sslrootcert=${path.join(tlsDir, 'chn-ca.pem')}`], {
+          cwd: proj3, encoding: 'utf8', timeout: 240_000, env: { ...process.env, SUPABASE_TELEMETRY_DISABLED: '1' },
+        })
+        console.log('CLI-CHAIN-VERIFY-FULL', cf.status, `${cf.stdout}${cf.stderr}`.split(PW).join('<PW>').slice(-300))
+        expect(cf.status).toBe(0)
       }
       const goodId = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
       sh('docker', ['rm', '-f', 'live-port-blocker'])

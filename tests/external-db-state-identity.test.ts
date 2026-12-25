@@ -16,6 +16,7 @@ import {
 } from '../src/lib/external-db-apply'
 import { loadExternalDbConfig } from '../src/lib/external-db'
 import { MetadataModel, makeTlsPair } from './helpers/pooler-metadata'
+import { writeIssuedChain } from './helpers/cert-chain'
 
 /**
  * Card H (#164), round 6 finding L, builder side. Class: "the panel's view of the pooler (pooler.env,
@@ -428,9 +429,7 @@ describe('external database access: allow-listed operator certificate (#164, rou
     })
 
     it('accepts a chain whose leaf comes first', async () => {
-      const leaf = gen('leaf')
-      const other = gen('other', { cn: 'ca.example', san: 'DNS:ca.example' })
-      await fs.writeFile(leaf.cert, Buffer.concat([await fs.readFile(leaf.cert), await fs.readFile(other.cert)]))
+      const leaf = await writeIssuedChain(tls, 'leaf')
       await expect(readOperatorTls(leaf.cert, leaf.key, 'db.example.test', dir)).resolves.toBeTruthy()
     })
 
