@@ -34,6 +34,7 @@ vi.mock("node:child_process", async () => {
     const args = cmd.replace(/^docker compose /, "");
     mocks.calls.push(args);
     if (args.startsWith("config")) return { stdout: "db\nauth\nrest\n", stderr: "" };
+    if (args.startsWith("ps ")) return { stdout: "db\nauth\nrest\n", stderr: "" };
     return { stdout: "", stderr: "" };
   };
   return { exec };

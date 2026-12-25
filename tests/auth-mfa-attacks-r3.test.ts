@@ -28,7 +28,7 @@ vi.mock('@/lib/db', () => ({
   },
 }))
 vi.mock('@/lib/paths', () => ({ getProjectsBasePath: () => mocks.dir }))
-vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }))
+vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate, projectIsUp: async () => true, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }))
 
 import { saveMfa } from '@/lib/auth-provider-settings'
 

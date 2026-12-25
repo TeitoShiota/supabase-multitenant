@@ -43,6 +43,7 @@ vi.mock("@/lib/db", () => ({
 vi.mock("@/lib/paths", () => ({ getProjectsBasePath: () => mocks.dir }));
 vi.mock("@/lib/service-groups", () => ({
   recreateServices: mocks.recreate,
+  projectIsUp: async () => true,
   runUnlessDeleting: mocks.unlessDeleting,
   runExclusiveChange: mocks.unlessDeleting,
   ServiceGroupError: class ServiceGroupError extends Error {},

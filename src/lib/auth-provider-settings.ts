@@ -26,7 +26,7 @@ import { prisma } from '@/lib/db'
 import { mergeEnvFile } from '@/lib/env-file'
 import { writeSecretFile } from '@/lib/secret-file'
 import { getProjectsBasePath } from '@/lib/paths'
-import { ServiceGroupError, recreateServices, runUnlessDeleting } from '@/lib/service-groups'
+import { ServiceGroupError, projectIsUp, recreateServices, runUnlessDeleting } from '@/lib/service-groups'
 
 /**
  * A project's social sign-in providers: read from, and applied to, the project's own environment.
@@ -66,13 +66,49 @@ function lifecycleRefusal(status: string | undefined): Refused | null {
   }
 }
 
-/** Run a save in the project's lifecycle slot; a delete in progress turns it into a refusal. */
-async function inLifecycle<T extends { ok: boolean }>(dockerDir: string, task: () => Promise<T>): Promise<T | Refused> {
+/**
+ * A save recreates auth only on a project whose containers are up. `status` is the panel's record,
+ * not Docker's state (see projectIsUp), so Docker is asked inside the lifecycle slot, where no pause,
+ * resume or delete can change the answer before the save is done. Returns the refusal, or null.
+ */
+async function notRunningRefusal(dockerDir: string): Promise<Refused | null> {
   try {
-    return await runUnlessDeleting(dockerDir, task)
+    if (await projectIsUp(dockerDir)) return null
   } catch (err) {
-    if (err instanceof ServiceGroupError) {
+    // Docker gave no answer. Nothing has been written yet, so say that rather than guess "up".
+    console.error('Auth settings save: cannot ask docker for the project state:', err instanceof Error ? err.message : 'error')
+    return { ok: false, status: 503, error: 'Docker did not answer, so the project state is unknown. Nothing was changed.' }
+  }
+  return {
+    ok: false,
+    status: 409,
+    error: "This project's containers are not running; deploy or resume it before changing auth settings. Nothing was changed.",
+  }
+}
+
+/**
+ * Run a save in the project's lifecycle slot. Only the refusal to enter the slot because a delete owns
+ * the project means "nothing was changed"; an error from inside the save (a failed recreate) happens
+ * after files were written and is reported as the failure it is.
+ */
+async function inLifecycle<T extends { ok: boolean }>(dockerDir: string, task: () => Promise<T>): Promise<T | Refused> {
+  let started = false
+  try {
+    return await runUnlessDeleting(dockerDir, () => {
+      started = true
+      return task()
+    })
+  } catch (err) {
+    if (!started && err instanceof ServiceGroupError) {
       return { ok: false, status: 409, error: 'The project is being deleted; nothing was changed.' }
+    }
+    if (started && err instanceof ServiceGroupError) {
+      console.error('Auth settings save failed after the files were written:', err.message)
+      return {
+        ok: false,
+        status: 502,
+        error: `The settings were written but auth could not be recreated: ${err.message}. Save again to retry.`,
+      }
     }
     throw err
   }
@@ -101,7 +137,7 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
   // Read again inside the project's lifecycle slot: a pause queued ahead of this save has run by now.
   const found = await projectEnv(projectId)
   if (!found) return { ok: false, error: 'No such project', status: 404 }
-  const refused = lifecycleRefusal(found.status)
+  const refused = lifecycleRefusal(found.status) ?? (await notRunningRefusal(dockerDir))
   if (refused) return refused
 
   const keys = providerKeys(input.provider)
@@ -320,7 +356,7 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
     // Read again inside the project's lifecycle slot: a pause queued ahead of this save has run by now.
     const found = await projectEnv(projectId)
     if (!found) return { ok: false, error: 'No such project', status: 404 } as const
-    const refused = lifecycleRefusal(found.status)
+    const refused = lifecycleRefusal(found.status) ?? (await notRunningRefusal(dockerDir))
     if (refused) return refused
 
     const composePath = path.join(dockerDir, 'docker-compose.yml')
@@ -484,12 +520,20 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
     }
 
     // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
-    for (const [key, value] of Object.entries(entries)) {
-      await prisma.projectEnvVar.upsert({
-        where: { projectId_key: { projectId, key } },
-        update: { value },
-        create: { projectId, key, value },
-      })
+    try {
+      for (const [key, value] of Object.entries(entries)) {
+        await prisma.projectEnvVar.upsert({
+          where: { projectId_key: { projectId, key } },
+          update: { value },
+          create: { projectId, key, value },
+        })
+      }
+    } catch (err) {
+      // The files are written and auth is not recreated from them: put them back, so the project is
+      // not left with settings on disk that nothing runs.
+      console.error('MFA save: cannot write the settings record', err instanceof Error ? err.name : 'error')
+      await restore()
+      return { ok: false, status: 500, error: "Could not record the settings; the project's files were put back." } as const
     }
 
     const recreated = await recreateServices(dockerDir, ['auth'], undefined, { alreadyLocked: true })

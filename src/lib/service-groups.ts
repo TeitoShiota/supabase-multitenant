@@ -613,6 +613,19 @@ function downloadTimeoutError(services: string[], detail: string[]): ServiceGrou
   )
 }
 
+/**
+ * Is the project's database container running? `status = active` in the panel's table does not say
+ * so: a project is `active` before its first deploy, stays `active` when its containers were stopped
+ * outside the panel, and a pause writes `paused` only after it has released the lifecycle slot.
+ * Anything that would start a single service (`up -d --no-deps auth`) asks Docker first, so it never
+ * leaves that service running alone without its database. A Docker failure propagates: no answer is
+ * not a yes.
+ */
+export async function projectIsUp(projectDir: string, timeoutMs = 60000): Promise<boolean> {
+  const { stdout } = await compose(projectDir, ['ps', '--status', 'running', '--services'], timeoutMs)
+  return stdout.split('\n').some((l) => l.trim() === 'db')
+}
+
 /** Compose service names declared in the project's compose file. */
 export async function composeServicesPresent(
   projectDir: string,
