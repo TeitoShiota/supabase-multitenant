@@ -12,6 +12,21 @@ import path from 'node:path'
 export const SECRET_FILE_MODE = 0o600
 
 /**
+ * Whole-segment containment: `candidate` is `root` itself or below it. It compares path segments and
+ * never a string prefix, so `/a/..extra` is inside `/a` and `/ab` is not.
+ */
+export function isInsideDir(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate)
+  if (rel === '') return true
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)
+}
+
+/** Like isInsideDir, but `candidate` must be below `root`, not `root` itself. */
+export function isStrictlyInsideDir(root: string, candidate: string): boolean {
+  return path.relative(root, candidate) !== '' && isInsideDir(root, candidate)
+}
+
+/**
  * Replace a file all at once: the new content goes to a temp file in the same directory (mode set
  * from its first byte, flushed to disk), which is then renamed over the target. `fs.writeFile`
  * truncates the target and writes in place, so a full disk or a crash part-way leaves a cut-off
@@ -94,7 +109,7 @@ export async function resolveProjectFile(file: string): Promise<string | null> {
     if (!(await lstatOrNull(file))) return null
     throw new UnresolvedProjectFileError(file, 'is a link that does not resolve')
   }
-  if (real !== root && !real.startsWith(root + path.sep)) {
+  if (!isInsideDir(root, real)) {
     throw new UnresolvedProjectFileError(file, 'resolves outside the project directory')
   }
   return real
@@ -112,15 +127,15 @@ async function assertProjectRoots(dockerDir: string, file: string): Promise<stri
   const realDocker = await fs.realpath(dockerDir)
   const slugDir = path.dirname(dockerDir)
   const realSlug = await fs.realpath(slugDir)
-  if (!realDocker.startsWith(realSlug + path.sep)) {
+  if (!isStrictlyInsideDir(realSlug, realDocker)) {
     throw new UnresolvedProjectFileError(file, 'the project docker directory resolves outside the project directory')
   }
   const realBase = await fs.realpath(path.dirname(slugDir))
   // The slug dir may not be the projects root or one of its ancestors (`acme -> .`, `acme -> ../..`).
-  if (realSlug === realBase || realBase.startsWith(realSlug + path.sep)) {
+  if (isInsideDir(realSlug, realBase)) {
     throw new UnresolvedProjectFileError(file, 'the project directory resolves to the projects root or above')
   }
-  if (realSlug.startsWith(realBase + path.sep) && realSlug !== path.join(realBase, path.basename(slugDir))) {
+  if (isStrictlyInsideDir(realBase, realSlug) && realSlug !== path.join(realBase, path.basename(slugDir))) {
     throw new UnresolvedProjectFileError(file, 'the project directory resolves to another project directory')
   }
   return realDocker

@@ -24,7 +24,13 @@ import {
 import { effectiveServiceEnv } from '@/lib/compose-config'
 import { prisma } from '@/lib/db'
 import { mergeEnvFile } from '@/lib/env-file'
-import { assertDistinctProjectFiles, resolveProjectFile, writeFileAtomic, writeSecretFile } from '@/lib/secret-file'
+import {
+  assertDistinctProjectFiles,
+  isInsideDir,
+  resolveProjectFile,
+  writeFileAtomic,
+  writeSecretFile,
+} from '@/lib/secret-file'
 import { getProjectsBasePath } from '@/lib/paths'
 import { ServiceGroupError, projectIsUp, recreateServices, runUnlessDeleting } from '@/lib/service-groups'
 
@@ -50,7 +56,8 @@ async function projectEnv(
   }
 }
 
-type Refused = { ok: false; error: string; status: number }
+/** `written`: files and records were changed before the save failed, so the change belongs in the audit log. */
+type Refused = { ok: false; error: string; status: number; written?: boolean }
 
 /**
  * A save recreates auth (`up -d --no-deps auth`), which STARTS a stopped container, and a paused
@@ -103,11 +110,13 @@ async function inLifecycle<T extends { ok: boolean }>(dockerDir: string, task: (
       return { ok: false, status: 409, error: 'The project is being deleted; nothing was changed.' }
     }
     if (started && err instanceof ServiceGroupError) {
+      // Compose's own text names host paths and can quote .env values: the log has it, the caller does not.
       console.error('Auth settings save failed after the files were written:', err.message)
       return {
         ok: false,
         status: 502,
-        error: `The settings were written but auth could not be recreated: ${err.message}. Save again to retry.`,
+        written: true,
+        error: 'The settings were written but auth could not be recreated. Save again to retry.',
       }
     }
     throw err
@@ -122,7 +131,7 @@ export async function readProviders(projectId: string): Promise<ProviderView[] |
 
 export type SaveProviderResult =
   | { ok: true; providers: ProviderView[]; recreated: string[] }
-  | { ok: false; error: string; status: number }
+  | { ok: false; error: string; status: number; written?: boolean }
 
 export function saveProvider(projectId: string, input: ProviderInput): Promise<SaveProviderResult> {
   return serialised(projectId, async () => {
@@ -325,7 +334,7 @@ async function composeFilesProblem(dockerDir: string, vars: Record<string, strin
     const sep = vars.COMPOSE_PATH_SEPARATOR || ':'
     const listed = vars.COMPOSE_FILE.split(sep).filter(Boolean)
     const resolved = listed.map((f) => path.resolve(dockerDir, f))
-    if (resolved.some((f) => path.relative(dockerDir, f).startsWith('..'))) {
+    if (resolved.some((f) => !isInsideDir(dockerDir, f))) {
       return 'sets COMPOSE_FILE to a file outside the project'
     }
     if (!resolved.includes(path.join(dockerDir, 'docker-compose.yml'))) {
@@ -415,7 +424,7 @@ function mfaMismatch(got: MfaView, want: Partial<Record<keyof MfaView, unknown>>
 
 export type SaveMfaResult =
   | { ok: true; mfa: MfaView; recreated: string[] }
-  | { ok: false; error: string; status: number }
+  | { ok: false; error: string; status: number; written?: boolean }
 
 // Saves for one project (provider or MFA) must not interleave their read-merge-write of `.env` and
 // compose, nor their recreate of the auth container.

@@ -36,7 +36,23 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
     })
     // Docker's raw output can carry environment values; the log has it, the caller does not.
     if (!result) return NextResponse.json({ error: 'Could not apply the MFA settings' }, { status: 500 })
-    if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status })
+    if (!result.ok) {
+      // Files and records were written but auth was not recreated: the change is real, so it is logged.
+      if (result.written) {
+        await prisma.auditLog
+          .create({
+            data: {
+              action: 'project.auth_mfa_write',
+              targetType: 'project',
+              targetId: project.id,
+              actorId: actor.userId,
+              metadata: { slug: project.slug, requested: body, recreateFailed: true, via: actor.kind },
+            },
+          })
+          .catch(() => undefined)
+      }
+      return NextResponse.json({ error: result.error }, { status: result.status })
+    }
 
     await prisma.auditLog
       .create({

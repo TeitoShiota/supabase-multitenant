@@ -38,7 +38,21 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
 
     const body = await request.json().catch(() => null)
     const result = await saveMfa(id, body)
-    if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status })
+    if (!result.ok) {
+      // Files and records were written but auth was not recreated: the change is real, so it is logged.
+      if (result.written) {
+        await recordAudit({
+          action: 'project.auth_mfa_write',
+          organizationId: auth.project.organizationId,
+          actorId: auth.session.user.id,
+          actorEmail: auth.session.user.email,
+          targetType: 'project',
+          targetId: id,
+          metadata: { requested: body, recreateFailed: true },
+        })
+      }
+      return NextResponse.json({ error: result.error }, { status: result.status })
+    }
 
     await recordAudit({
       action: 'project.auth_mfa_write',

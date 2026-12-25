@@ -46,7 +46,29 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
       clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
       secret: typeof body.secret === 'string' && body.secret ? body.secret : undefined,
     })
-    if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status })
+    if (!result.ok) {
+      // Files and records were written but auth was not recreated: the change is real, so it is logged.
+      if (result.written) {
+        await prisma.auditLog
+          .create({
+            data: {
+              action: 'project.auth_provider_write',
+              targetType: 'project',
+              targetId: project.id,
+              actorId: actor.userId,
+              metadata: {
+                slug: project.slug,
+                provider: body.provider,
+                enabled: body.enabled,
+                recreateFailed: true,
+                via: actor.kind,
+              },
+            },
+          })
+          .catch(() => undefined)
+      }
+      return NextResponse.json({ error: result.error }, { status: result.status })
+    }
 
     await prisma.auditLog
       .create({

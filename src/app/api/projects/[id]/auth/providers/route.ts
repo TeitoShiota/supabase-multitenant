@@ -52,7 +52,21 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
       secret: typeof body.secret === 'string' && body.secret ? body.secret : undefined,
     })
-    if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status })
+    if (!result.ok) {
+      // Files and records were written but auth was not recreated: the change is real, so it is logged.
+      if (result.written) {
+        await recordAudit({
+          action: 'project.auth_provider_write',
+          organizationId: auth.project.organizationId,
+          actorId: auth.session.user.id,
+          actorEmail: auth.session.user.email,
+          targetType: 'project',
+          targetId: id,
+          metadata: { provider: body.provider, enabled: body.enabled, recreateFailed: true },
+        })
+      }
+      return NextResponse.json({ error: result.error }, { status: result.status })
+    }
 
     await recordAudit({
       action: 'project.auth_provider_write',
@@ -68,7 +82,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
   } catch (error) {
     console.error('Save auth provider error:', error)
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
+      { error: 'Could not apply the provider settings' },
       { status: 500 }
     )
   }
