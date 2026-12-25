@@ -28,7 +28,7 @@ vi.mock('@/lib/db', () => ({
     auditLog: { create: mocks.auditCreate },
   },
 }))
-vi.mock('@/lib/paths', () => ({ getProjectsBasePath: () => mocks.dir }))
+vi.mock('@/lib/paths', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.dir }))
 vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate, projectIsUp: async () => true, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }))
 vi.mock('@/lib/api-tokens', () => ({
   requirePlatformAccess: mocks.platformAccess,
@@ -213,7 +213,7 @@ describe('platform route /api/platform/projects/<id>/auth/mfa', () => {
     expect(mocks.recreate).not.toHaveBeenCalled()
   })
 
-  it('an unknown project is a 404 and a docker failure is a 500 without the shell output', async () => {
+  it('an unknown project is a 404 and a docker failure after the write is a 502 without the shell output', async () => {
     const { POST } = await import('@/app/api/platform/projects/[id]/auth/mfa/route')
     mocks.platformAccess.mockResolvedValue({ userId: 'u1', kind: 'token', scope: 'admin' })
     mocks.projectFindFirst.mockResolvedValueOnce(null)
@@ -221,7 +221,7 @@ describe('platform route /api/platform/projects/<id>/auth/mfa', () => {
 
     mocks.recreate.mockRejectedValueOnce(new Error('Command failed: docker compose up -d auth JWT_SECRET=leak'))
     const res = await POST(post('{"maxEnrolledFactors":2}'), ctx())
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(502)
     expect(JSON.stringify(await res.json())).not.toMatch(/leak|Command failed/)
   })
 })

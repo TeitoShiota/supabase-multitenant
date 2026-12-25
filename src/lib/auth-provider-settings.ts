@@ -94,24 +94,33 @@ async function notRunningRefusal(dockerDir: string): Promise<Refused | null> {
 }
 
 /**
- * Run a save in the project's lifecycle slot. Only the refusal to enter the slot because a delete owns
- * the project means "nothing was changed"; an error from inside the save (a failed recreate) happens
- * after files were written and is reported as the failure it is.
+ * Run a save in the project's lifecycle slot. The task calls `markWritten` right before its FIRST
+ * write. What a save did is a fact the save records, not something to read off the type of the error
+ * that came next: after that mark ANY error (the data-path guard's refusal, a compose failure, a bug)
+ * means files and records may have changed, so it is reported with a fixed text and `written`, which
+ * the routes audit. Before the mark only the refusal to enter the slot because a delete owns the
+ * project means "nothing was changed"; any other error is a plain failure that wrote nothing.
  */
-async function inLifecycle<T extends { ok: boolean }>(dockerDir: string, task: () => Promise<T>): Promise<T | Refused> {
+async function inLifecycle<T extends { ok: boolean }>(
+  dockerDir: string,
+  task: (markWritten: () => void) => Promise<T>
+): Promise<T | Refused> {
   let started = false
+  let written = false
   try {
     return await runUnlessDeleting(dockerDir, () => {
       started = true
-      return task()
+      return task(() => {
+        written = true
+      })
     })
   } catch (err) {
     if (!started && err instanceof ServiceGroupError) {
       return { ok: false, status: 409, error: 'The project is being deleted; nothing was changed.' }
     }
-    if (started && err instanceof ServiceGroupError) {
+    if (written) {
       // Compose's own text names host paths and can quote .env values: the log has it, the caller does not.
-      console.error('Auth settings save failed after the files were written:', err.message)
+      console.error('Auth settings save failed after the files were written:', err instanceof Error ? err.message : 'error')
       return {
         ok: false,
         status: 502,
@@ -138,11 +147,16 @@ export function saveProvider(projectId: string, input: ProviderInput): Promise<S
     const first = await projectEnv(projectId)
     if (!first) return { ok: false, error: 'No such project', status: 404 } as const
     const dockerDir = path.join(getProjectsBasePath(), first.slug, 'docker')
-    return inLifecycle(dockerDir, () => applyProvider(projectId, input, dockerDir))
+    return inLifecycle(dockerDir, (markWritten) => applyProvider(projectId, input, dockerDir, markWritten))
   })
 }
 
-async function applyProvider(projectId: string, input: ProviderInput, dockerDir: string): Promise<SaveProviderResult> {
+async function applyProvider(
+  projectId: string,
+  input: ProviderInput,
+  dockerDir: string,
+  markWritten: () => void
+): Promise<SaveProviderResult> {
   // Read again inside the project's lifecycle slot: a pause queued ahead of this save has run by now.
   const found = await projectEnv(projectId)
   if (!found) return { ok: false, error: 'No such project', status: 404 }
@@ -214,6 +228,7 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
     const ensured = ensureAuthProviderEnv(originalCompose)
     if (ensured !== originalCompose) {
       try {
+        markWritten()
         await writeFileAtomic(composePath, ensured)
         composeWritten = true
       } catch (err) {
@@ -222,6 +237,7 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
     }
   }
   try {
+    markWritten()
     envMerge = await mergeEnvFile(envPath, entries)
   } catch (err) {
     return failed('.env', err)
@@ -451,11 +467,16 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     const first = await projectEnv(projectId)
     if (!first) return { ok: false, error: 'No such project', status: 404 } as const
     const dockerDir = path.join(getProjectsBasePath(), first.slug, 'docker')
-    return inLifecycle(dockerDir, () => applyMfa(projectId, body, dockerDir))
+    return inLifecycle(dockerDir, (markWritten) => applyMfa(projectId, body, dockerDir, markWritten))
   })
 }
 
-async function applyMfa(projectId: string, body: unknown, dockerDir: string): Promise<SaveMfaResult> {
+async function applyMfa(
+  projectId: string,
+  body: unknown,
+  dockerDir: string,
+  markWritten: () => void
+): Promise<SaveMfaResult> {
   {
     // Read again inside the project's lifecycle slot: a pause queued ahead of this save has run by now.
     const found = await projectEnv(projectId)
@@ -555,6 +576,7 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
     const notRestored = " The project's docker-compose.yml and .env may now differ from before; check them."
     if (compose !== null && ensured !== compose) {
       try {
+        markWritten()
         await writeFileAtomic(composePath, crlf ? (ensured as string).replace(/\n/g, '\r\n') : (ensured as string))
       } catch (err) {
         // Permissions or a full disk: auth would still drop the variables, so this is not a success.
@@ -563,6 +585,7 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
       }
     }
     try {
+      markWritten()
       envMerge = await mergeEnvFile(envPath, entries)
     } catch (err) {
       console.error('MFA save: cannot write .env', (err as NodeJS.ErrnoException).code)

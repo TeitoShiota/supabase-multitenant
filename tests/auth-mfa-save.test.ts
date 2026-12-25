@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/db', () => ({
   prisma: { project: { findUnique: mocks.projectFind }, projectEnvVar: { upsert: mocks.upsert }, $transaction: (ops: Promise<unknown>[]) => Promise.all(ops) },
 }))
-vi.mock('@/lib/paths', () => ({ getProjectsBasePath: () => mocks.dir }))
+vi.mock('@/lib/paths', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.dir }))
 vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate, projectIsUp: async () => true, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }))
 vi.mock('@/lib/access', () => ({
   requireProjectPermission: mocks.requirePerm,
@@ -112,9 +112,9 @@ describe('saveMfa', () => {
     expect(mocks.recreate.mock.calls[0][0]).toBe(docker())
   })
 
-  it('propagates a docker failure (the route turns it into a 500) after the settings are stored', async () => {
+  it('reports a docker failure after the settings are stored as a written 502, not a throw', async () => {
     mocks.recreate.mockRejectedValueOnce(new Error('docker down'))
-    await expect(saveMfa('p1', { maxEnrolledFactors: 2 })).rejects.toThrow('docker down')
+    expect(await saveMfa('p1', { maxEnrolledFactors: 2 })).toMatchObject({ ok: false, status: 502, written: true })
     // the stored settings are kept so a retry (or the next restart) applies them
     expect(await readMfa('p1')).toMatchObject({ maxEnrolledFactors: 2 })
     // and the queue is not poisoned: the next save runs
@@ -196,7 +196,7 @@ describe('MFA route authorisation', () => {
     )
   })
 
-  it('a docker failure is a 500 that does not echo the raw shell output', async () => {
+  it('a docker failure after the write is a 502 that does not echo the raw shell output', async () => {
     const { POST } = await import('@/app/api/projects/[id]/auth/mfa/route')
     mocks.requirePerm.mockResolvedValue({
       project: { organizationId: 'o1' },
@@ -207,7 +207,7 @@ describe('MFA route authorisation', () => {
       new NextRequest('http://x/', { method: 'POST', body: '{"maxEnrolledFactors":5}' }),
       { params: Promise.resolve({ id: 'p1' }) }
     )
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(502)
     expect(JSON.stringify(await res.json())).not.toContain('hunter2')
   })
 })

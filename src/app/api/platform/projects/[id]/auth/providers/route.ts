@@ -45,7 +45,12 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
       enabled: body.enabled,
       clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
       secret: typeof body.secret === 'string' && body.secret ? body.secret : undefined,
+    }).catch((error) => {
+      console.error('Save auth provider (platform) error:', error)
+      return null
     })
+    // An error thrown inside the save can carry host paths or values; the log has it, the caller does not.
+    if (!result) return NextResponse.json({ error: 'Could not apply the provider settings' }, { status: 500 })
     if (!result.ok) {
       // Files and records were written but auth was not recreated: the change is real, so it is logged.
       if (result.written) {
