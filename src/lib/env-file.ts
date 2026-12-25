@@ -14,13 +14,17 @@ import { writeSecretFile } from './secret-file'
 export async function mergeEnvFile(
   envFilePath: string,
   entries: Record<string, string | null>
-): Promise<void> {
-  let existing = ''
+): Promise<{ before: string | null; after: string }> {
+  // Only a missing file counts as an empty one. Any other read error (EMFILE, EIO, EACCES) must not
+  // turn into "there was no .env": the write below would replace the project's secrets with only the
+  // lines handed in here.
+  let before: string | null = null
   try {
-    existing = await fs.readFile(envFilePath, 'utf8')
-  } catch {
-    existing = ''
+    before = await fs.readFile(envFilePath, 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
   }
+  const existing = before ?? ''
 
   const seen = new Set<string>()
   const lines: string[] = []
@@ -44,5 +48,8 @@ export async function mergeEnvFile(
   }
 
   const content = lines.join('\n').replace(/\n{3,}/g, '\n\n')
-  await writeSecretFile(envFilePath, content.endsWith('\n') ? content : `${content}\n`)
+  const after = content.endsWith('\n') ? content : `${content}\n`
+  await writeSecretFile(envFilePath, after)
+  // What was read and what was written, so an undo can tell its own write from a later one.
+  return { before, after }
 }

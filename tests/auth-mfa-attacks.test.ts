@@ -24,7 +24,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/db', () => ({
   prisma: {
     project: { findUnique: mocks.projectFind, findFirst: mocks.projectFindFirst },
-    projectEnvVar: { upsert: mocks.upsert },
+    projectEnvVar: { upsert: mocks.upsert }, $transaction: (ops: Promise<unknown>[]) => Promise.all(ops),
     auditLog: { create: mocks.auditCreate },
   },
 }))

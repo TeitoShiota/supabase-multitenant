@@ -159,10 +159,20 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
   // never reported, or auth recreated, from files that did not land.
   const composePath = path.join(dockerDir, 'docker-compose.yml')
   const envPath = path.join(dockerDir, '.env')
-  const originalCompose = await readOptional(composePath).catch(() => null)
-  const originalEnv = await readOptional(envPath).catch(() => null)
+  // Only a missing file is "absent". A read that fails (EMFILE, EIO, EACCES) refuses the save before
+  // anything is written: treating it as absent would make the undo delete the file, or the merge
+  // replace the project's .env with only this save's keys.
+  let originalCompose: string | null
+  try {
+    originalCompose = await readOptional(composePath)
+    await readOptional(envPath)
+  } catch (err) {
+    console.error('Provider save: cannot read the project files', (err as NodeJS.ErrnoException)?.code ?? 'error')
+    return { ok: false, status: 500, error: "Could not read the project's files. Nothing was changed." }
+  }
   let composeWritten = false
-  let envWritten = false
+  // What the merge read and wrote, so the undo can tell this save's lines from a later change.
+  let envMerge: { before: string | null; after: string } | null = null
   const restoreFiles = async (): Promise<boolean> => {
     let ok = true
     if (composeWritten && originalCompose !== null) {
@@ -170,10 +180,8 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
         ok = false
       })
     }
-    if (envWritten) {
-      const back =
-        originalEnv === null ? fs.rm(envPath, { force: true }) : writeSecretFile(envPath, originalEnv)
-      await back.catch(() => {
+    if (envMerge) {
+      await undoEnvKeys(envPath, envMerge, Object.keys(entries)).catch(() => {
         ok = false
       })
     }
@@ -204,22 +212,14 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
     }
   }
   try {
-    await mergeEnvFile(envPath, entries)
-    envWritten = true
+    envMerge = await mergeEnvFile(envPath, entries)
   } catch (err) {
     return failed('.env', err)
   }
 
   // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
   try {
-    for (const [key, value] of Object.entries(entries)) {
-      if (value === null) continue
-      await prisma.projectEnvVar.upsert({
-        where: { projectId_key: { projectId, key } },
-        update: { value },
-        create: { projectId, key, value },
-      })
-    }
+    await writeRecords(projectId, entries)
   } catch (err) {
     return failed('settings record', err)
   }
@@ -244,12 +244,55 @@ async function readOptional(file: string): Promise<string | null> {
 }
 
 /**
+ * The records of a save, all or nothing: one transaction, so a failure part-way leaves none of them
+ * (otherwise the provider view, read from the records, shows a setting auth does not run).
+ */
+async function writeRecords(projectId: string, entries: Record<string, string | null>): Promise<void> {
+  const ops = Object.entries(entries)
+    .filter((e): e is [string, string] => e[1] !== null)
+    .map(([key, value]) =>
+      prisma.projectEnvVar.upsert({
+        where: { projectId_key: { projectId, key } },
+        update: { value },
+        create: { projectId, key, value },
+      })
+    )
+  await prisma.$transaction(ops)
+}
+
+/**
+ * Undo a `mergeEnvFile` of this save. If nobody touched `.env` since the merge, put the file back
+ * byte for byte. Otherwise (a key rotation landed meanwhile) put back only the keys this save
+ * wrote, into the current file. A read that fails throws: it is not "the file is gone".
+ */
+async function undoEnvKeys(
+  envPath: string,
+  merge: { before: string | null; after: string },
+  keys: string[]
+): Promise<void> {
+  const current = await readOptional(envPath)
+  if (current === null) return
+  if (current === merge.after) {
+    if (merge.before === null) await fs.rm(envPath, { force: true })
+    else await writeSecretFile(envPath, merge.before)
+    return
+  }
+  const lines = (merge.before ?? '').split('\n')
+  const back: Record<string, string | null> = {}
+  for (const k of keys) {
+    const line = lines.find((l) => l.startsWith(`${k}=`))
+    back[k] = line === undefined ? null : line.slice(k.length + 1)
+  }
+  await mergeEnvFile(envPath, back)
+}
+
+/**
  * The variables compose interpolates with: the panel process environment, and the project's `.env`
  * over it, read the way compose reads that file (inline comments, quotes, `${VAR}` inside it). The
  * panel's database records are NOT here: compose never sees them, only what is written to `.env`.
  */
 async function projectVars(dockerDir: string): Promise<Record<string, string>> {
-  const text = await readOptional(path.join(dockerDir, '.env')).catch(() => null)
+  const text = await readOptional(path.join(dockerDir, '.env'))
   const panel = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined))
   return { ...panel, ...(text === null ? {} : parseComposeEnvFile(text, panel)) }
 }
@@ -480,31 +523,15 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
 
     // Compose first: if it cannot be written nothing else has changed, and the save is refused.
     const envPath = path.join(dockerDir, '.env')
-    const originalEnv = await readOptional(envPath).catch(() => null)
     const originalCompose = compose === null ? null : crlf ? compose.replace(/\n/g, '\r\n') : compose
-    // What this save wrote into .env, so a restore can tell its own lines from a concurrent change.
-    let writtenEnv: string | null = null
-    let envFailed = false
+    // What the merge read and wrote, so a restore can tell its own lines from a concurrent change.
+    let envMerge: { before: string | null; after: string } | null = null
     const restore = async (): Promise<boolean> => {
       try {
         if (originalCompose !== null && ensured !== compose) await writeFileAtomic(composePath, originalCompose)
-        if (envFailed) return true // the atomic .env write did not land: .env is as it was
-        const current = await readOptional(envPath)
-        if (current === writtenEnv) {
-          // Nobody touched .env since this save: put it back byte for byte.
-          if (originalEnv === null) await fs.rm(envPath, { force: true })
-          else await writeSecretFile(envPath, originalEnv)
-        } else if (current !== null) {
-          // Something else changed .env meanwhile (a key rotation): undo only the keys this save wrote.
-          const was = parseComposeEnvFile(originalEnv ?? '', {})
-          const lineOf = (k: string) => (originalEnv ?? '').split('\n').find((l) => l.startsWith(`${k}=`))
-          const back: Record<string, string | null> = {}
-          for (const k of Object.keys(entries)) {
-            const line = lineOf(k)
-            back[k] = line === undefined || !(k in was) ? null : line.slice(k.length + 1)
-          }
-          await mergeEnvFile(envPath, back)
-        }
+        // No merge landed: .env is as it was. Otherwise undo only this save's keys (or, if nobody
+        // touched the file since, put it back byte for byte).
+        if (envMerge) await undoEnvKeys(envPath, envMerge, Object.keys(entries))
         return true
       } catch (err) {
         console.error('MFA save: cannot restore the project files', (err as NodeJS.ErrnoException).code)
@@ -522,11 +549,9 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
       }
     }
     try {
-      await mergeEnvFile(envPath, entries)
-      writtenEnv = await readOptional(envPath)
+      envMerge = await mergeEnvFile(envPath, entries)
     } catch (err) {
       console.error('MFA save: cannot write .env', (err as NodeJS.ErrnoException).code)
-      envFailed = true
       const back = await restore()
       return {
         ok: false,
@@ -556,7 +581,17 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
     } else {
       // Compose cannot be asked (docker missing, timeout): fail closed on the panel's own reading of the
       // files it just wrote, so a save is never reported on the strength of nothing.
-      got = mfaViewFromCompose(ensured, await projectVars(dockerDir)).view
+      try {
+        got = mfaViewFromCompose(ensured, await projectVars(dockerDir)).view
+      } catch (err) {
+        console.error('MFA save: cannot read .env to check the save', (err as NodeJS.ErrnoException).code)
+        const back = await restore()
+        return {
+          ok: false,
+          status: 500,
+          error: `Could not check the saved settings${back ? '; the project\'s files were put back' : `.${notRestored}`}`,
+        } as const
+      }
     }
     const bad = mfaMismatch(got, want)
     if (rendered) {
@@ -579,13 +614,7 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
 
     // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
     try {
-      for (const [key, value] of Object.entries(entries)) {
-        await prisma.projectEnvVar.upsert({
-          where: { projectId_key: { projectId, key } },
-          update: { value },
-          create: { projectId, key, value },
-        })
-      }
+      await writeRecords(projectId, entries)
     } catch (err) {
       // The files are written and auth is not recreated from them: put them back, so the project is
       // not left with settings on disk that nothing runs.
