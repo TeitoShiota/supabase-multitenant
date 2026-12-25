@@ -179,9 +179,16 @@ def mounts_docker_sock(inspect: dict, project_dir: str | None = None, volume_inf
     slug = _slug_of(inspect, project_dir)
     root = _project_root(inspect, project_dir, slug)
 
+    real_root = os.path.realpath(root) if root else None
+
     def check_bind(src: str, label: str) -> None:
-        if not _under(_norm(src), root):
-            bad.append(f'{label} {src}')
+        # The daemon follows symlinks on the host, so judge the path as written (normalised) AND as
+        # resolved there (symlinked ancestors, file links, relative links), both against the resolved
+        # project dir. realpath is not strict: a source that does not exist resolves lexically.
+        written = _norm(src)
+        resolved = os.path.realpath(src) if written else None
+        if not (_under(written, root) and _under(resolved, real_root)):
+            bad.append(f'{label} {src}' + (f' (resolves to {resolved})' if resolved and resolved != written else ''))
 
     for m in inspect.get('Mounts') or []:
         typ = m.get('Type') or 'bind'
@@ -227,6 +234,12 @@ def mounts_docker_sock(inspect: dict, project_dir: str | None = None, volume_inf
     net = host.get('NetworkMode') or ''
     if net and net not in ('host',) and not net.startswith('container:') and not (slug and net.startswith(slug + '_')):
         bad.append(f'network {net} is not the tenant network')
+    # Every attached network, not only the one the container was created with: `docker network connect`
+    # adds another one that HostConfig.NetworkMode never shows.
+    attached = (inspect.get('NetworkSettings') or {}).get('Networks') or {}
+    for name in sorted(attached):
+        if not (slug and name.startswith(slug + '_')):
+            bad.append(f'attached to network {name}, not the tenant network')
     for cap in host.get('CapAdd') or []:
         # Adding one of Docker's default capabilities changes nothing; everything else is a finding.
         if str(cap).upper().removeprefix('CAP_') not in DEFAULT_CAPS:
@@ -324,6 +337,34 @@ def selftest() -> int:
     assert not still_contained, f'allowlist misses: {still_contained}'
     flagged = {n: mounts_docker_sock(i) for n, i in ordinary.items() if mounts_docker_sock(i)}
     assert not flagged, f'ordinary tenant config flagged: {flagged}'
+    # bind sources are judged as the host resolves them (real symlinks in a scratch tree)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = os.path.join(os.path.realpath(tmp), 'projects', 'p1', 'docker')
+        os.makedirs(os.path.join(proj, 'volumes', 'data'))
+        os.makedirs(os.path.join(proj, 'links'))
+        os.symlink('/var/run', os.path.join(proj, 'volumes', 'run'))
+        os.symlink('/var', os.path.join(proj, 'links', 'v'))
+        os.symlink('/var/run/docker.sock', os.path.join(proj, 'volumes', 'sock'))
+        os.symlink('../' * 12 + 'etc', os.path.join(proj, 'volumes', 'rel'))
+        os.symlink(os.path.join(proj, 'volumes', 'data'), os.path.join(proj, 'volumes', 'inner'))
+
+        def bind(src: str, nets=('p1_default',)) -> dict:
+            return {'Name': '/p1-x', 'Config': {'Labels': {'com.docker.compose.project': 'p1'}},
+                    'Mounts': [{'Type': 'bind', 'Source': src, 'Destination': '/x'}],
+                    'HostConfig': {'NetworkMode': 'p1_default'}, 'NetworkSettings': {'Networks': {n: {} for n in nets}}}
+        for name, src in (('symlink to /var/run', 'volumes/run'), ('symlinked ancestor', 'links/v/run'),
+                          ('file link to the socket', 'volumes/sock'), ('relative climbing link', 'volumes/rel')):
+            assert mounts_docker_sock(bind(os.path.join(proj, src)), project_dir=proj), f'symlink escape missed: {name}'
+        for name, src in (('plain bind', 'volumes/data'), ('link that stays inside', 'volumes/inner')):
+            assert not mounts_docker_sock(bind(os.path.join(proj, src)), project_dir=proj), f'false positive: {name}'
+        assert not mounts_docker_sock(bind(os.path.join(proj, 'volumes', 'not-yet-created')), project_dir=proj)
+    # every attached network must be the tenant's own, not only HostConfig.NetworkMode
+    assert mounts_docker_sock(bind('/x', nets=('p1_default', 'p2_default')), project_dir='/x')
+    assert mounts_docker_sock({'Name': '/p1-x', 'HostConfig': {'NetworkMode': 'p1_default'},
+                               'NetworkSettings': {'Networks': {'p1_default': {}, 'bridge': {}}}})
+    assert not [w for w in mounts_docker_sock({'Name': '/p1-x', 'HostConfig': {'NetworkMode': 'p1_default'},
+                                               'NetworkSettings': {'Networks': {'p1_default': {}}}}) if 'network' in w]
     # exec classifier: 126/127 = the probe could not run, never "absent"
     assert exec_state(0) == 'present' and exec_state(1) == 'absent'
     assert exec_state(126) == 'cannot-run' and exec_state(127) == 'cannot-run' and exec_state(-1) == 'cannot-run'
