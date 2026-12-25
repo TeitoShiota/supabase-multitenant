@@ -83,6 +83,15 @@ export function middleware(request: NextRequest) {
   return finish(NextResponse.next())
 }
 
+// The function-upload route is left out of the middleware: Next clones the body of every request
+// the middleware matches (and cuts the clone at `middlewareClientMaxBodySize`, 10 MiB by default),
+// which would truncate a function archive. That route checks the session itself and caps the body
+// itself, so skipping it loses nothing and keeps the default clone limit for every other route.
+// On a Studio host (header set by the reverse proxy) the route must still be rewritten, so the
+// second entry matches it again when the header is present.
 export const config = {
-  matcher: ['/((?!favicon.ico).*)'],
+  matcher: [
+    '/((?!favicon.ico|api/projects/[^/]+/functions/?$).*)',
+    { source: '/api/projects/:id/functions', has: [{ type: 'header', key: 'x-studio-gateway' }] },
+  ],
 }

@@ -6,6 +6,13 @@ interface Fn {
   name: string
   updatedAt: string
   sizeBytes: number
+  files?: number
+}
+
+interface Shared {
+  files: number
+  sizeBytes: number
+  updatedAt: string
 }
 
 const STARTER = `Deno.serve(async (req) => {
@@ -19,6 +26,9 @@ const STARTER = `Deno.serve(async (req) => {
 /** Edge functions: list, deploy (create or replace), view source and recent logs, delete (#149). */
 export function ProjectFunctions({ projectId, apiUrl }: { projectId: string; apiUrl: string | null }) {
   const [fns, setFns] = useState<Fn[]>([])
+  const [shared, setShared] = useState<Shared | null>(null)
+  const [maxUpload, setMaxUpload] = useState<number | null>(null)
+  const [replaceShared, setReplaceShared] = useState(false)
   const [name, setName] = useState('')
   const [source, setSource] = useState(STARTER)
   const [logs, setLogs] = useState<string[] | null>(null)
@@ -31,11 +41,39 @@ export function ProjectFunctions({ projectId, apiUrl }: { projectId: string; api
     const j = await r.json().catch(() => ({}))
     if (!r.ok) return setError(j.error ?? 'Could not list functions')
     setFns(j.functions)
+    setShared(j.shared ?? null)
+    setMaxUpload(typeof j.maxUploadBytes === 'number' ? j.maxUploadBytes : null)
   }, [projectId])
 
   useEffect(() => {
     void load()
   }, [load])
+
+  /** Upload a `.tar.gz` made with `tar czf x.tgz -C supabase/functions/<name> .` (ADR-0004). */
+  async function uploadArchive(file: File | undefined, query: string, label: string) {
+    if (!file) return
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+    try {
+      if (maxUpload !== null && file.size > maxUpload) {
+        return setError(`${file.name} is ${file.size} bytes; the upload limit is ${maxUpload} bytes`)
+      }
+      const r = await fetch(`/api/projects/${projectId}/functions?${query}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/gzip' },
+        body: file,
+      })
+      const j = await r.json().catch(() => ({}))
+      if (!r.ok) return setError(j.error ?? 'Upload failed')
+      setNotice(`Uploaded ${label}`)
+      await load()
+    } catch {
+      setError('Upload failed: could not reach the panel')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function deploy() {
     setBusy(true)
@@ -92,7 +130,8 @@ export function ProjectFunctions({ projectId, apiUrl }: { projectId: string; api
                   {f.name}
                 </button>
                 <span className="text-xs text-muted-foreground">
-                  {new Date(f.updatedAt).toLocaleString()} · {f.sizeBytes} B
+                  {new Date(f.updatedAt).toLocaleString()} · {f.files && f.files > 1 ? `${f.files} files · ` : ''}
+                  {f.sizeBytes} B
                 </span>
                 <button className="text-xs text-red-400 hover:underline" onClick={() => void remove(f.name)}>
                   Delete
@@ -101,6 +140,69 @@ export function ProjectFunctions({ projectId, apiUrl }: { projectId: string; api
             ))}
           </ul>
         )}
+
+        <div className="space-y-2 rounded-md border border-border px-3 py-3">
+          <h3 className="text-xs font-semibold text-muted-foreground">Upload a function folder or _shared (.tar.gz)</h3>
+          <p className="text-xs text-muted-foreground">
+            Create the archive from the folder&apos;s content, e.g.{' '}
+            <code>tar czf hello.tgz -C supabase/functions/hello .</code> (needs <code>index.ts</code> at its root) and{' '}
+            <code>tar czf shared.tgz -C supabase/functions/_shared .</code>. Functions import it as{' '}
+            <code>../_shared/x.ts</code>. A function upload replaces that function&apos;s whole folder.
+            {maxUpload !== null && <> Limit: {Math.round(maxUpload / 1024 / 1024)} MiB.</>}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              className="w-48 rounded-md border border-border bg-background px-3 py-1.5 font-mono text-sm"
+              placeholder="function-name"
+              aria-label="Function name for the archive"
+              value={name}
+              onChange={(e) => setName(e.target.value.trim())}
+            />
+            <label className="cursor-pointer rounded-md border border-border px-3 py-1.5 text-sm hover:bg-muted">
+              Upload function archive
+              <input
+                type="file"
+                accept=".tgz,.tar.gz,application/gzip"
+                className="hidden"
+                disabled={busy || !name}
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  e.target.value = ''
+                  void uploadArchive(file, `name=${encodeURIComponent(name)}`, name)
+                }}
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="cursor-pointer rounded-md border border-border px-3 py-1.5 text-sm hover:bg-muted">
+              Upload _shared archive
+              <input
+                type="file"
+                accept=".tgz,.tar.gz,application/gzip"
+                className="hidden"
+                disabled={busy}
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  e.target.value = ''
+                  if (
+                    replaceShared &&
+                    !window.confirm('Replace _shared? Files that are not in the archive are deleted and functions importing them break.')
+                  ) {
+                    return
+                  }
+                  void uploadArchive(file, replaceShared ? 'shared=1&replace=1' : 'shared=1', '_shared')
+                }}
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <input type="checkbox" checked={replaceShared} onChange={(e) => setReplaceShared(e.target.checked)} />
+              Replace instead of merge
+            </label>
+            <span className="text-xs text-muted-foreground">
+              {shared ? `_shared: ${shared.files} files · ${shared.sizeBytes} B` : '_shared: none yet'}
+            </span>
+          </div>
+        </div>
 
         <div className="space-y-2">
           <input
