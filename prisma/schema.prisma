@@ -361,3 +361,19 @@ model ApiToken {
   @@index([createdById])
   @@map("api_tokens")
 }
+
+/**
+ * Failed-login throttle (see src/lib/login-throttle.ts).
+ *
+ * One row per counter. `key` is `email:<hmac>` or `ip:<hmac>`, never the address itself. It lives in
+ * the control-plane database so a restart or a second panel replica shares the same budget.
+ */
+model LoginThrottle {
+  key         String    @id
+  attempts    Int       @default(0)
+  windowStart DateTime  @map("window_start") @db.Timestamptz(3)
+  lockedUntil DateTime? @map("locked_until") @db.Timestamptz(3)
+
+  @@index([windowStart])
+  @@map("login_throttles")
+}

@@ -7,6 +7,8 @@ import bcrypt from 'bcryptjs'
 import { prisma } from '@/lib/db'
 import { evaluateOAuthSignIn, isOAuthProviderConfigured } from '@/lib/oauth'
 import { resolveTrustedRedirect } from '@/lib/trusted-redirect'
+import { authorizeCredentials } from '@/lib/credentials-login'
+import { createPrismaThrottleStore } from '@/lib/login-throttle'
 import { resolveCookieDomain } from '@/lib/cookie-domain'
 import { SESSION_COOKIE_NAME } from '@/lib/session-cookie'
 
@@ -47,25 +49,12 @@ const providers: NextAuthConfig['providers'] = [
       email: { label: 'Email', type: 'email' },
       password: { label: 'Password', type: 'password' },
     },
-    async authorize(credentials) {
-      const email = String(credentials?.email ?? '').toLowerCase().trim()
-      const password = String(credentials?.password ?? '')
-      if (!email || !password) return null
-
-      const user = await prisma.user.findUnique({ where: { email } })
-      if (!user || !user.password) return null
-      if (user.disabled) return null
-
-      const ok = await bcrypt.compare(password, user.password)
-      if (!ok) return null
-
-      return {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        image: user.image,
-        role: user.role,
-      }
+    async authorize(credentials, request) {
+      return authorizeCredentials(credentials, request, {
+        store: createPrismaThrottleStore(prisma),
+        findUser: (email) => prisma.user.findUnique({ where: { email } }),
+        compare: (password, hash) => bcrypt.compare(password, hash),
+      })
     },
   }),
 ]

@@ -13,11 +13,12 @@ import { mergeEnvFile } from './env-file'
 import { removeProjectTraefikConfig } from './traefik'
 import { getCoreBasePath, getProjectsBasePath } from './paths'
 import { composeEnv } from './compose-env'
+import { tenantNetwork } from './tenant-gateway-apply'
 import { ensureCoreSeeded } from './core-seed'
 import { ensureTenantPostgresPassword } from './tenant-db-auth'
 import { ensurePublicSchemaGrants } from './tenant-schema-grants'
 import { slimProjectCompose, PER_PROJECT_OPTIONAL, type OptionalService } from './slim-compose'
-import { serializeEnabledGroups, ENABLED_SERVICES_KEY } from './service-groups'
+import { serializeEnabledGroups, ENABLED_SERVICES_KEY, runExclusiveChange, runUnlessDeleting } from './service-groups'
 import { slotFromEnv, tenantSlot } from './tenant-gateway'
 import {
   RETAINED_SHARED_SERVICES,
@@ -169,6 +170,91 @@ export async function initializeSupabaseCore() {
   }
 }
 
+/** What one `createProject` call has made so far, and therefore what it may remove again. */
+export interface CreatedProjectResources {
+  id: string
+  slug: string
+  projectDir: string
+}
+
+/**
+ * Undo a failed `createProject`: stop and remove whatever compose started, drop the project
+ * network, the router file, the project folder and the database row (its env rows cascade).
+ *
+ * Without it a failed create leaves half a project behind, and since the slug is never reused the
+ * leftovers cannot be retried over: they have to be found and deleted by hand.
+ *
+ * Every step runs even if an earlier one failed, and nothing here throws: a rollback error is
+ * logged and must never replace the error the caller is about to report. Returns the names of the
+ * steps that failed, so a caller or test can tell a clean rollback from a partial one.
+ */
+export async function rollbackFailedCreate(created: CreatedProjectResources): Promise<string[]> {
+  const { id, slug, projectDir } = created
+  const failed: string[] = []
+  const step = async (label: string, run: () => Promise<unknown>) => {
+    try {
+      await run()
+    } catch (error) {
+      failed.push(label)
+      console.error(`Rollback of failed project ${slug}: ${label} failed:`, error)
+    }
+  }
+
+  // The folder is removed recursively below, so refuse anything that is not a folder named after
+  // the slug directly inside the projects directory. The slug is derived from user input.
+  const resolved = path.resolve(projectDir)
+  const safeFolder =
+    // createProject's own alphabet. A leading '-' is possible there (name '../x'), so it is allowed
+    // here too: the folder exists and must go, and every command below passes the slug after `--`.
+    /^[a-z0-9-]+$/.test(slug) &&
+    path.dirname(resolved) === path.resolve(getProjectsBasePath()) &&
+    path.basename(resolved) === slug
+
+  if (!safeFolder) {
+    console.error(`Rollback of failed project ${slug}: refusing to touch unexpected path ${projectDir}`)
+    failed.push('project folder')
+  } else {
+    const dockerDir = path.join(resolved, 'docker')
+
+    await step('compose down', async () => {
+      // No compose file means compose never started anything from this folder.
+      const hasCompose = await fs.access(path.join(dockerDir, 'docker-compose.yml')).then(
+        () => true,
+        () => false,
+      )
+      if (!hasCompose) return
+      // Name the project explicitly. A failure before the compose rewrite leaves the raw template,
+      // whose `name: supabase` would otherwise point `down -v` at someone else's stack. The `=` form
+      // keeps a slug with a leading '-' from being read as an option.
+      await execAsync(`docker compose --project-name=${slug} down --volumes --remove-orphans`, {
+        cwd: dockerDir,
+        env: await composeEnv(dockerDir),
+        timeout: 120000,
+        maxBuffer: 1024 * 1024 * 5,
+      })
+    })
+
+    // `down` removes the network when it works; this covers a failed `down`. Already gone is the
+    // normal case and not an error.
+    await step('network remove', async () => {
+      try {
+        await execAsync(`docker network rm -- ${tenantNetwork(slug)}`, { timeout: 30000 })
+      } catch (error) {
+        const text = error instanceof Error ? error.message : String(error)
+        if (!/no such network|not found/i.test(text)) throw error
+      }
+    })
+
+    await step('router file', () => removeTenantRouterFile(slug))
+    await step('project folder', () => fs.rm(resolved, { recursive: true, force: true }))
+  }
+
+  // The row is dropped even when the folder was refused: it is this call's own.
+  await step('database row', () => prisma.project.delete({ where: { id } }))
+
+  return failed
+}
+
 export async function createProject(
   name: string,
   userId: string,
@@ -190,6 +276,7 @@ export async function createProject(
     enabledServices?: string[]
   } = {},
 ) {
+  let created: CreatedProjectResources | null = null
   try {
     const requestedRaw = [...new Set(options.enabledServices ?? [])]
     const unknownOptional = requestedRaw.filter((s) => !PER_PROJECT_OPTIONAL.includes(s as OptionalService))
@@ -221,8 +308,13 @@ export async function createProject(
       },
     })
 
-    // Create project directory
+    // From here on this call owns the row, the folder and anything compose starts, and a failure
+    // below rolls all of it back. Nothing before this point may be rolled back: a failed `create`
+    // (slug collision) must never delete another project's folder.
     const projectDir = path.join(getProjectsBasePath(), slug)
+    created = { id: project.id, slug, projectDir }
+
+    // Create project directory
     const coreDockerDir = path.join(getCoreBasePath(), 'docker')
 
     // Copy docker folder from supabase-core
@@ -420,7 +512,10 @@ export async function createProject(
     return { success: true, project }
   } catch (error) {
     console.error('Failed to create project:', error)
-    return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
+    // Capture the message first: nothing the rollback does may change what the user is told.
+    const message = error instanceof Error ? error.message : 'Unknown error'
+    if (created) await rollbackFailedCreate(created)
+    return { success: false, error: message }
   }
 }
 
@@ -607,12 +702,15 @@ export async function deployProject(projectId: string) {
 
       // Start the services
       console.log('Starting Supabase services...')
-      await execAsync('docker compose up -d --remove-orphans', {
-        cwd: projectDir,
-        env: await composeEnv(projectDir),
-        timeout: 300000, // 5 minute timeout
-        maxBuffer: 1024 * 1024 * 10 // 10MB buffer
-      })
+      // Not while a delete owns the project: `up -d` would recreate what the delete just removed.
+      await runUnlessDeleting(projectDir, async () =>
+        execAsync('docker compose up -d --remove-orphans', {
+          cwd: projectDir,
+          env: await composeEnv(projectDir),
+          timeout: 300000, // 5 minute timeout
+          maxBuffer: 1024 * 1024 * 10 // 10MB buffer
+        })
+      )
 
     } catch (composeError) {
       // If the main docker compose command fails, provide better error message
@@ -738,8 +836,11 @@ export async function pauseProject(projectId: string) {
 
     const projectDir = path.join(getProjectsBasePath(), project.slug, 'docker')
 
-    // Stop Docker containers
-    await execAsync('docker compose stop', { cwd: projectDir, env: await composeEnv(projectDir) })
+    // Stop Docker containers. Exclusive: an enable still waiting for its image download must not
+    // start the project again after this, and must not run `up -d` at the same time.
+    await runExclusiveChange(projectDir, async () =>
+      execAsync('docker compose stop', { cwd: projectDir, env: await composeEnv(projectDir) })
+    )
 
     // Update project status
     await prisma.project.update({
@@ -770,17 +871,20 @@ export async function resumeProject(projectId: string) {
     // so their volumes, networks and ports) in place, so resuming is a start of existing
     // containers rather than a recreate — seconds instead of a redeploy. If a container was
     // removed while paused, fall back to `up -d`.
-    try {
-      await execAsync('docker compose start', { cwd: projectDir, env: await composeEnv(projectDir) })
-    } catch (startError) {
-      console.warn('compose start failed, falling back to up -d:', startError)
-      await execAsync('docker compose up -d --remove-orphans', {
-        cwd: projectDir,
-        env: await composeEnv(projectDir),
-        timeout: 300000,
-        maxBuffer: 1024 * 1024 * 5,
-      })
-    }
+    // Not while a delete owns the project: starting containers would undo it.
+    await runUnlessDeleting(projectDir, async () => {
+      try {
+        await execAsync('docker compose start', { cwd: projectDir, env: await composeEnv(projectDir) })
+      } catch (startError) {
+        console.warn('compose start failed, falling back to up -d:', startError)
+        await execAsync('docker compose up -d --remove-orphans', {
+          cwd: projectDir,
+          env: await composeEnv(projectDir),
+          timeout: 300000,
+          maxBuffer: 1024 * 1024 * 5,
+        })
+      }
+    })
 
     await prisma.project.update({
       where: { id: projectId },
@@ -794,7 +898,9 @@ export async function resumeProject(projectId: string) {
   }
 }
 
-export async function deleteProject(projectId: string) {
+export async function deleteProject(
+  projectId: string
+): Promise<{ success: boolean; error?: string }> {
   try {
     const project = await prisma.project.findUnique({
       where: { id: projectId },
@@ -807,77 +913,87 @@ export async function deleteProject(projectId: string) {
     const projectDir = path.join(getProjectsBasePath(), project.slug)
     const dockerDir = path.join(projectDir, 'docker')
 
-    // Step 1: Stop and remove Docker containers
-    try {
-      console.log(`Stopping Docker containers for project ${project.slug}...`)
-      await execAsync('docker compose down --volumes --remove-orphans', {
-        cwd: dockerDir,
-        env: await composeEnv(dockerDir),
-        timeout: 120000, // 2 minutes timeout
-        maxBuffer: 1024 * 1024 * 5 // 5MB buffer
-      })
-    } catch (dockerError) {
-      // A refusal by the data-path guard is not "containers not running": nothing was stopped, so
-      // removing the directory and the row now would orphan a live stack. Abort the delete.
-      if (dockerError instanceof DataPathError) throw dockerError
-      console.warn('Failed to stop Docker containers (they may not be running):', dockerError)
-      // Continue with deletion even if Docker cleanup fails
-    }
+    // The delete owns the project until its last step: a Studio load or services call that arrives
+    // after the compose teardown would otherwise `up -d` the tenant again while the folder and the
+    // row are being removed, and leave containers that belong to no project. A stale enable that
+    // is still downloading is cancelled the same way.
+    return await runExclusiveChange(
+      dockerDir,
+      async () => {
+        // Step 1: Stop and remove Docker containers
+        try {
+          console.log(`Stopping Docker containers for project ${project.slug}...`)
+          await execAsync('docker compose down --volumes --remove-orphans', {
+            cwd: dockerDir,
+            env: await composeEnv(dockerDir),
+            timeout: 120000, // 2 minutes timeout
+            maxBuffer: 1024 * 1024 * 5, // 5MB buffer
+          })
+        } catch (dockerError) {
+          // A refusal by the data-path guard is not "containers not running": nothing was stopped,
+          // so removing the directory and the row now would orphan a live stack. Abort the delete.
+          if (dockerError instanceof DataPathError) throw dockerError
+          console.warn('Failed to stop Docker containers (they may not be running):', dockerError)
+          // Continue with deletion even if Docker cleanup fails
+        }
 
-    // Step 1.5: Remove Traefik configuration — both the shared-plane router file and
-    // the legacy per-project one, so a removed project cannot keep answering a host.
-    try {
-      console.log(`Removing Traefik config for project ${project.slug}...`)
-      const env = await projectEnvMap(project.slug).catch(() => ({}) as Record<string, string>)
-      const hosts = [env.GW_API_HOST, env.GW_STUDIO_HOST].filter(Boolean) as string[]
-      await removeTenantRouterFile(project.slug, hosts)
-      await removeProjectTraefikConfig(project.slug)
-    } catch (traefikError) {
-      console.warn('Failed to remove Traefik config:', traefikError)
-    }
+        // Step 1.5: Remove Traefik configuration — both the shared-plane router file and
+        // the legacy per-project one, so a removed project cannot keep answering a host.
+        try {
+          console.log(`Removing Traefik config for project ${project.slug}...`)
+          const env = await projectEnvMap(project.slug).catch(() => ({}) as Record<string, string>)
+          const hosts = [env.GW_API_HOST, env.GW_STUDIO_HOST].filter(Boolean) as string[]
+          await removeTenantRouterFile(project.slug, hosts)
+          await removeProjectTraefikConfig(project.slug)
+        } catch (traefikError) {
+          console.warn('Failed to remove Traefik config:', traefikError)
+        }
 
-    // Step 2: Remove project directory
-    try {
-      console.log(`Removing project directory: ${projectDir}`)
-      const isWindows = process.platform === 'win32'
-      const removeCommand = isWindows
-        ? `rmdir /s /q "${projectDir}"`
-        : `rm -rf "${projectDir}"`
+        // Step 2: Remove project directory
+        try {
+          console.log(`Removing project directory: ${projectDir}`)
+          const isWindows = process.platform === 'win32'
+          const removeCommand = isWindows
+            ? `rmdir /s /q "${projectDir}"`
+            : `rm -rf "${projectDir}"`
 
-      await execAsync(removeCommand, { timeout: 60000 })
-    } catch (fsError) {
-      console.warn('Failed to remove project directory:', fsError)
-      // Continue with database cleanup even if filesystem cleanup fails
-    }
+          await execAsync(removeCommand, { timeout: 60000 })
+        } catch (fsError) {
+          console.warn('Failed to remove project directory:', fsError)
+          // Continue with database cleanup even if filesystem cleanup fails
+        }
 
-    // Step 3: Clean up database records
-    try {
-      // Delete project environment variables
-      await prisma.projectEnvVar.deleteMany({
-        where: { projectId },
-      })
+        // Step 3: Clean up database records
+        try {
+          // Delete project environment variables
+          await prisma.projectEnvVar.deleteMany({
+            where: { projectId },
+          })
 
-      // Delete the project itself
-      await prisma.project.delete({
-        where: { id: projectId },
-      })
-    } catch (dbError) {
-      console.error('Failed to clean up database records:', dbError)
-      throw new Error('Failed to remove project from database')
-    }
+          // Delete the project itself
+          await prisma.project.delete({
+            where: { id: projectId },
+          })
+        } catch (dbError) {
+          console.error('Failed to clean up database records:', dbError)
+          throw new Error('Failed to remove project from database')
+        }
 
-    console.log(`Project ${project.slug} deleted successfully`)
+        console.log(`Project ${project.slug} deleted successfully`)
 
-    // Drop the tenant from the shared gateway. The rewrite is derived from the
-    // database, so it has to happen *after* the row is gone — run it earlier and the
-    // deleted project would be written straight back into the gateway config.
-    try {
-      await unregisterTenantFromGateway(project.slug)
-    } catch (gatewayError) {
-      console.warn('Could not update the shared gateway after deletion:', gatewayError)
-    }
+        // Drop the tenant from the shared gateway. The rewrite is derived from the
+        // database, so it has to happen *after* the row is gone — run it earlier and the
+        // deleted project would be written straight back into the gateway config.
+        try {
+          await unregisterTenantFromGateway(project.slug)
+        } catch (gatewayError) {
+          console.warn('Could not update the shared gateway after deletion:', gatewayError)
+        }
 
-    return { success: true }
+        return { success: true }
+      },
+      { hold: true }
+    )
   } catch (error) {
     console.error('Failed to delete project:', error)
     return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }

@@ -185,7 +185,13 @@ async function handle(request: NextRequest, ctx: RouteContext): Promise<Response
     // the most expensive optional services, so they stay stopped until somebody actually looks at
     // them. Done here rather than on every asset request so it costs one check per Studio open.
     try {
-      const { ENABLED_SERVICES_KEY, applyServiceGroups, parseEnabledGroups, waitForServicesRunning } =
+      const {
+        ENABLED_SERVICES_KEY,
+        STUDIO_PULL_WAIT_MS,
+        applyServiceGroups,
+        parseEnabledGroups,
+        waitForServicesRunning,
+      } =
         await import('@/lib/service-groups')
       const { tenantContainerName } = await import('@/lib/gateway')
       const enabled = parseEnabledGroups(envMap[ENABLED_SERVICES_KEY])
@@ -198,6 +204,8 @@ async function handle(request: NextRequest, ctx: RouteContext): Promise<Response
       await applyServiceGroups({
         projectDir: path.join(getProjectsBasePath(), project.slug, 'docker'),
         groups: [...enabled, 'dashboard'],
+        pullWaitMs: STUDIO_PULL_WAIT_MS,
+        supersede: false,
       })
       // Wait for Studio to answer, otherwise the browser follows the redirect below into a 503 and
       // the user has to reload. Best-effort: a timeout still redirects.
@@ -296,7 +304,13 @@ async function handle(request: NextRequest, ctx: RouteContext): Promise<Response
   // every asset. So: react to the gateway's own verdict, start the group, wait, and retry once.
   if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
     try {
-      const { ENABLED_SERVICES_KEY, applyServiceGroups, parseEnabledGroups, waitForServicesRunning } =
+      const {
+        ENABLED_SERVICES_KEY,
+        STUDIO_PULL_WAIT_MS,
+        applyServiceGroups,
+        parseEnabledGroups,
+        waitForServicesRunning,
+      } =
         await import('@/lib/service-groups')
       const { tenantContainerName } = await import('@/lib/gateway')
       const enabled = parseEnabledGroups(envMap[ENABLED_SERVICES_KEY])
@@ -304,6 +318,8 @@ async function handle(request: NextRequest, ctx: RouteContext): Promise<Response
         await applyServiceGroups({
           projectDir: path.join(getProjectsBasePath(), project.slug, 'docker'),
           groups: [...enabled, 'dashboard'],
+          pullWaitMs: STUDIO_PULL_WAIT_MS,
+          supersede: false,
         })
         await waitForServicesRunning([
           tenantContainerName(slug, 'studio'),

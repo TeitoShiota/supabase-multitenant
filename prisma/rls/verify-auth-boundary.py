@@ -69,13 +69,14 @@ print("=== the sign-in role: credentials yes, tenant data no ===")
 check('smbt_auth reads users', rows('smbt_auth', 'users'))
 check('smbt_auth reads sessions', rows('smbt_auth', 'sessions'))
 check('smbt_auth reads password_reset_tokens', rows('smbt_auth', 'password_reset_tokens'))
+check('smbt_auth reads login_throttles (sign-in counts failures)', rows('smbt_auth', 'login_throttles'))
 for table in ('organizations', 'projects', 'project_env_vars', 'project_function_secrets',
               'invitations', 'audit_logs', 'custom_roles', 'organization_members'):
     check(f'smbt_auth CANNOT read {table}',
           probe('smbt_auth', f'select count(*) from {table}')[0] == 'denied')
 
 print("\n=== the request role: tenant data yes, credentials no ===")
-for table in ('sessions', 'accounts', 'password_reset_tokens', 'verification_tokens', 'team_members'):
+for table in ('sessions', 'accounts', 'password_reset_tokens', 'verification_tokens', 'login_throttles', 'team_members'):
     check(f'smbt_app CANNOT read {table}',
           probe('smbt_app', f'select count(*) from {table}')[0] == 'denied')
 
