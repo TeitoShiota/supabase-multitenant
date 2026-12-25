@@ -135,6 +135,7 @@ class FakeHost {
       }
       case 'exec': {
         if (rest.includes('pg_isready')) return ok()
+        if (rest.includes('psql') && rest.includes('supavisor')) return ok() // metadata role password alignment
         if (rest.includes('psql')) {
           const target = rest[rest.indexOf('-i') + 1]
           this.psql.push({ container: target, args: rest, input: options?.input ?? '' })
@@ -454,7 +455,7 @@ describe('external database access: round 2 review fixes (#164)', () => {
       const args = host.containers.get(POOLER_DB_CONTAINER)!.args.join(' ')
       expect(args).toContain('--security-opt no-new-privileges')
       expect(args).toContain('smbt-shared-pooler-pgdata:/var/lib/postgresql/data')
-      expect(host.calls.some((c) => c.args[0] === 'volume')).toBe(false)
+      expect(host.calls.some((c) => c.args[0] === 'volume' && c.args[1] !== 'inspect')).toBe(false)
     })
 
     it('an unchanged metadata database is not replaced on every deploy or sync', async () => {

@@ -63,4 +63,9 @@ would cut live connections.
 - Each project is capped at 100 client connections and a pool of 10 server connections.
 - `pooler.env` (0600, in `<DATA_PATH>/shared/pooler/`) holds the pooler's secrets. Back it up with
   the data directory: its `VAULT_ENC_KEY` encrypts the stored project passwords.
+- The pooler's metadata database lives in the Docker volume `smbt-shared-pooler-pgdata`, outside the
+  data directory. Switching the feature off keeps it. If `pooler.env` is lost and generated again, the
+  panel realigns the metadata role's password and logs that the other projects must be registered
+  again (their next deploy, or `POST /api/external-db/sync`). To start from nothing, switch the
+  feature off and run `docker volume rm smbt-shared-pooler-pgdata`.
 - A project whose registration fails is skipped and reported by the sync; the others carry on.

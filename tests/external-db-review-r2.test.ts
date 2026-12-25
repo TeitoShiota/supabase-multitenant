@@ -128,6 +128,7 @@ class FakeHost {
       }
       case 'exec': {
         if (rest.includes('pg_isready')) return ok()
+        if (rest.includes('psql') && rest.includes('supavisor')) return ok() // metadata role password alignment
         return this.curl(options?.input ?? '')
       }
     }

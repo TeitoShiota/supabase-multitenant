@@ -91,6 +91,17 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   Rotating a project's database password needs a pooler sync; the sync route does it.
 - Rate and connection limits come from Supavisor's per-tenant `default_max_clients` and
   `default_pool_size`, set conservatively and overridable per install.
+- **State outside `DATA_PATH`.** The pooler's metadata lives in the Docker volume
+  `smbt-shared-pooler-pgdata`, which is not under `DATA_PATH`. Switching the feature off keeps it (so
+  switching on again restores every registration), and so does restoring or reinstalling `DATA_PATH`.
+  Postgres reads `POSTGRES_PASSWORD` only when it first initialises a volume, so `pooler.env` and the
+  volume can disagree after such a restore. On every ensure the panel therefore sets the `supavisor`
+  role's password from `pooler-db.env` over the container's local socket (statement on stdin), and
+  refuses a `pooler.env` whose two copies of that password differ. A `pooler.env` that had to be
+  generated again next to a surviving volume or pooler carries a new `VAULT_ENC_KEY`, so the stored
+  tenant logins are unreadable: the panel logs that once, and the tenant markers are keyed by the
+  vault key, so every tenant is registered again by its next deploy or by the sync route. For a
+  clean reset switch the feature off and `docker volume rm smbt-shared-pooler-pgdata`.
 - One more shared container (~250 MiB idle, see `docs/reference/service-footprint.md`) when the
   feature is on, instead of one per project.
 - The SNI route stays open as a later addition for clients that can use it; nothing here blocks it.

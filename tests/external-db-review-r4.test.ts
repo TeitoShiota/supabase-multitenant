@@ -150,6 +150,7 @@ class FakeHost {
       }
       case 'exec': {
         if (rest.includes('pg_isready')) return ok()
+        if (rest.includes('psql') && rest.includes('supavisor')) return ok() // metadata role password alignment
         if (rest.includes('psql')) {
           const target = rest.find((a) => a.endsWith('-db')) ?? ''
           const database = rest.includes('-d') ? rest[rest.indexOf('-d') + 1] : 'postgres'

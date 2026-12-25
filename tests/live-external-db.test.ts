@@ -219,6 +219,26 @@ describe.skipIf(!live)('live pooler', () => {
       }
       console.log('AFTER-RESTART', back)
       expect(back).toBe(0)
+
+      // Finding K: pooler.env is lost (DATA_PATH restored or reinstalled) while the metadata volume
+      // and the pooler survive. The next registration must not crash-loop; both tenants work again.
+      await fs.rm(path.join(dir, 'pooler.env'))
+      const t0 = Date.now()
+      const lostA = await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)
+      const lostB = await registerTenantOnPooler({ slug: slugB, env: { POSTGRES_PASSWORD: PWB } }, deps)
+      console.log('LOST-POOLER-ENV', JSON.stringify([lostA, lostB]), `${Math.round((Date.now() - t0) / 1000)}s`)
+      expect(lostA.status).toBe('registered')
+      expect(lostB.status).toBe('registered')
+      expect(dockerOut('inspect', '-f', '{{.State.Health.Status}} {{.RestartCount}}', 'smbt-shared-pooler')).toMatch(/^healthy 0$/)
+      for (const [u, p] of [[`postgres.${slug}`, PW], [`postgres.${slugB}`, PWB]]) {
+        let r = psql(u, p, '15432', 'require')
+        for (let i = 0; i < 40 && r.status !== 0; i++) {
+          await new Promise((res) => setTimeout(res, 1500))
+          r = psql(u, p, '15432', 'require')
+        }
+        console.log('LOST-ENV-PSQL', u, r.status)
+        expect(r.status).toBe(0)
+      }
       await unregisterTenantFromPooler(slugB, deps)
       sh('docker', ['rm', '-f', `${slugB}-db`])
       sh('docker', ['network', 'rm', `${slugB}_default`])

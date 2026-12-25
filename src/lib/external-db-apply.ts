@@ -130,8 +130,9 @@ function generateSecretsFile(): string {
  * sees a half-written or world-readable file. A file from before the Erlang cookie existed only
  * gains that one line.
  */
-async function ensureSecrets(dir: string): Promise<Record<string, string>> {
+async function ensureSecrets(dir: string): Promise<{ secrets: Record<string, string>; created: boolean }> {
   const file = path.join(dir, 'pooler.env')
+  let created = false
   const read = async () => {
     let parsed = parseEnvFile(await fs.readFile(file, 'utf8'))
     if (!parsed.RELEASE_COOKIE) {
@@ -141,10 +142,16 @@ async function ensureSecrets(dir: string): Promise<Record<string, string>> {
     for (const key of SECRET_KEYS) {
       if (!parsed[key]) throw new ExternalDbConfigError(`${file} is missing ${key}; restore it or remove the shared pooler`)
     }
+    // Two copies of one password that disagree mean a hand-edited or half-restored file: the pooler
+    // would log in with one and the metadata database would be set to the other.
+    const urlPassword = /^ecto:\/\/supavisor:([^@]*)@/.exec(parsed.DATABASE_URL)?.[1]
+    if (urlPassword !== parsed.POSTGRES_PASSWORD) {
+      throw new ExternalDbConfigError(`${file}: DATABASE_URL and POSTGRES_PASSWORD disagree; restore the file or remove the shared pooler`)
+    }
     return parsed
   }
   try {
-    return await read()
+    return { secrets: await read(), created }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
@@ -152,12 +159,13 @@ async function ensureSecrets(dir: string): Promise<Record<string, string>> {
   await fs.writeFile(tmp, generateSecretsFile(), { flag: 'wx', mode: 0o600 })
   try {
     await fs.link(tmp, file)
+    created = true
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   } finally {
     await fs.unlink(tmp).catch(() => undefined)
   }
-  return read()
+  return { secrets: await read(), created }
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -332,6 +340,17 @@ export interface EnsureResult {
   /** True when the pooler container was (re)created. Tenants live in its metadata database, so none need redoing. */
   recreated: boolean
   jwtSecret: string
+  /**
+   * Keys the per-tenant markers: the API secret and the vault key together, so a regenerated vault
+   * key (which orphans every stored tenant password) can never leave a tenant looking "unchanged".
+   */
+  markerKey: string
+  /**
+   * `pooler.env` was missing and has been generated again while state that depended on the old one
+   * (the metadata volume, a running pooler) survived: tenants registered before are unreadable
+   * until they are registered again.
+   */
+  secretsRegenerated: boolean
 }
 
 /**
@@ -366,6 +385,35 @@ export function buildPoolerDbRunArgs(dir: string, dbEnvFile: string): { options:
   }
 }
 
+/**
+ * Make the metadata database's `supavisor` role use the password in `pooler-db.env`. Postgres only
+ * reads POSTGRES_PASSWORD when it first initialises the volume, and the volume (a named volume
+ * outside DATA_PATH, kept when the feature is switched off) outlives `pooler.env`: without this, a
+ * regenerated password leaves the pooler crash-looping on 28P01. Runs over the container's local
+ * socket with the statement on stdin, so the password is in no argument list. Only the characters
+ * the panel generates are accepted, so the value cannot leave its quoted literal.
+ */
+async function alignMetadataRolePassword(password: string, deps: PoolerDeps): Promise<void> {
+  if (!/^[A-Za-z0-9]+$/.test(password)) {
+    throw new ExternalDbConfigError('POSTGRES_PASSWORD in pooler.env may contain only letters and digits; restore the file or remove the shared pooler')
+  }
+  let last = ''
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const r = await deps.run(
+      'docker',
+      ['exec', '-i', POOLER_DB_CONTAINER, 'psql', '-U', 'supavisor', '-d', '_supabase', '-v', 'ON_ERROR_STOP=1', '-f', '-'],
+      { input: `alter role supavisor password '${password}';\n`, timeoutMs: 30_000 }
+    )
+    if (r.code === 0) return
+    last = redact(r.stderr.trim(), [password]).slice(0, 160)
+    await deps.sleep(1000)
+  }
+  throw new Error(
+    `could not set the password of the pooler's metadata database (${last}). The Docker volume ${POOLER_DB_VOLUME} may belong ` +
+      'to another install: switch the feature off and remove that volume to start clean'
+  )
+}
+
 async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: PoolerDeps): Promise<EnsureResult> {
   const dir = sharedPoolerDir(deps)
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
@@ -374,7 +422,10 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
   await fs.writeFile(path.join(dir, 'init', '01-supavisor.sql'), 'create schema if not exists _supavisor;\n', { mode: 0o644 })
   await fs.chmod(path.join(dir, 'init'), 0o755)
 
-  const secrets = await ensureSecrets(dir)
+  const { secrets, created: secretsCreated } = await ensureSecrets(dir)
+  // A freshly generated pooler.env next to state that belonged to the old one: see below.
+  const volumeSurvived =
+    secretsCreated && (await deps.run('docker', ['volume', 'inspect', POOLER_DB_VOLUME])).code === 0
   const files = config.selfSigned
     ? await ensureSelfSigned(dir, config.host, deps)
     : { cert: config.tlsCertPath as string, key: config.tlsKeyPath as string }
@@ -412,6 +463,7 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
     'The pooler metadata database',
     deps
   )
+  await alignMetadataRolePassword(secrets.POSTGRES_PASSWORD, deps)
 
   // The pooler. Its fingerprint covers every input: the run arguments, the content of the
   // certificate, the key and the environment file. A renewed certificate or a changed host
@@ -443,16 +495,40 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
     )
     recreated = true
   }
-  await waitFor(
-    async () => {
-      const r = await deps.run('docker', ['inspect', '-f', '{{.State.Health.Status}}', POOLER_CONTAINER])
-      return r.code === 0 && r.stdout.trim() === 'healthy'
-    },
-    'The pooler',
-    deps
-  )
+  try {
+    await waitFor(
+      async () => {
+        const r = await deps.run('docker', ['inspect', '-f', '{{.State.Health.Status}}', POOLER_CONTAINER])
+        return r.code === 0 && r.stdout.trim() === 'healthy'
+      },
+      'The pooler',
+      deps
+    )
+  } catch (error) {
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}: see \`docker logs ${POOLER_CONTAINER}\`. ` +
+        `Its metadata lives in the Docker volume ${POOLER_DB_VOLUME}.`
+    )
+  }
 
-  return { recreated, jwtSecret: secrets.API_JWT_SECRET }
+  // A pooler.env that was generated again while the pooler or its metadata volume survived carries
+  // a new vault key: every tenant stored under the old one is unreadable. The pooler had to be
+  // replaced (its API secret changed) and each tenant must be registered again; the markers are
+  // keyed by the vault key, so no tenant is mistaken for "unchanged". Say so, once.
+  const secretsRegenerated = secretsCreated && (volumeSurvived || Boolean(existing))
+  if (secretsRegenerated) {
+    console.warn(
+      `External database: ${envFile} was missing and has been generated again while the pooler or its volume ` +
+        `${POOLER_DB_VOLUME} still existed. Other projects' endpoints stay dead until their next deploy or ` +
+        'POST /api/external-db/sync registers them again.'
+    )
+  }
+  return {
+    recreated,
+    jwtSecret: secrets.API_JWT_SECRET,
+    markerKey: `${secrets.API_JWT_SECRET}:${secrets.VAULT_ENC_KEY}`,
+    secretsRegenerated,
+  }
 }
 
 /** Create or repair the shared pooler. Idempotent: a healthy, unchanged pooler costs a few inspects. */
@@ -621,7 +697,7 @@ async function ensureDatabaseCreate(slug: string, database: string, port: number
 
 async function registerOne(
   tenant: TenantDatabase,
-  ctx: { jwtSecret: string; dir: string },
+  ctx: { jwtSecret: string; markerKey: string; dir: string },
   deps: PoolerDeps
 ): Promise<PoolerTenantResult> {
   const { slug, env } = tenant
@@ -646,7 +722,7 @@ async function registerOne(
 
     // An unchanged tenant is left alone: updating a tenant makes Supavisor terminate its pools,
     // which would cut live client connections on every deploy and every sync.
-    const fingerprint = createHmac('sha256', ctx.jwtSecret).update(JSON.stringify(registration)).digest('hex')
+    const fingerprint = createHmac('sha256', ctx.markerKey).update(JSON.stringify(registration)).digest('hex')
     const marker = tenantMarker(ctx.dir, slug)
     const known = await fs.readFile(marker, 'utf8').catch(() => '')
     if (known === fingerprint) {
@@ -703,7 +779,7 @@ export async function registerTenantOnPooler(
   if (!isValidTenantSlug(tenant.slug)) return { status: 'error', detail: SLUG_RULE }
   try {
     const ensured = await ensureSharedPooler(config, deps)
-    return await registerOne(tenant, { jwtSecret: ensured.jwtSecret, dir: sharedPoolerDir(deps) }, deps)
+    return await registerOne(tenant, { jwtSecret: ensured.jwtSecret, markerKey: ensured.markerKey, dir: sharedPoolerDir(deps) }, deps)
   } catch (error) {
     return describeConfigError(error)
   }
@@ -829,7 +905,7 @@ export async function syncExternalDb(
     // created then would sit on the network the delete is removing and pin it.
     let outcome: PoolerTenantResult
     try {
-      outcome = await guard(project.slug, () => registerOne(project, { jwtSecret: ensured.jwtSecret, dir }, deps))
+      outcome = await guard(project.slug, () => registerOne(project, { jwtSecret: ensured.jwtSecret, markerKey: ensured.markerKey, dir }, deps))
     } catch (error) {
       outcome = { status: 'error', detail: error instanceof Error ? error.message : String(error) }
     }
