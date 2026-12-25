@@ -221,10 +221,12 @@ ETC_ROWS = {'/etc/hostname': 'hostname', '/etc/hosts': 'hosts', '/etc/resolv.con
 SAFE_PROPAGATION = ('', 'private', 'rprivate')
 
 
-def _runtime_row_ok(r: dict, dev_of: dict[str, str]) -> bool:
+def _runtime_row_ok(r: dict, dev_of: dict[str, str], init: bool = False) -> bool:
     """Is this row one of the container runtime's own (proc, dev, sys, masks, cgroup)? Allowlist by
     mount point AND filesystem type AND source, so a host mount placed at a runtime path is still refused."""
     pt, fs = r['point'], r['fstype']
+    if pt in ('/sbin/docker-init', '/usr/sbin/docker-init'):  # the injected init of `init: true`, never otherwise
+        return init and fs != 'tmpfs' and r['root'].rsplit('/', 1)[-1] == 'docker-init'
     if pt in RUNTIME_FS_ROWS:
         return fs in RUNTIME_FS_ROWS[pt] and r['root'] == '/'
     if pt == '/sys/fs/cgroup':
@@ -309,7 +311,7 @@ def mountinfo_problems(inspect: dict, real_root: str | None, container_mountinfo
             continue
         if pt in ETC_ROWS and re.search(rf'/containers/{cid_re}/{re.escape(ETC_ROWS[pt])}$', r['root']):
             continue
-        if pt not in declared and _runtime_row_ok(r, dev_of):
+        if pt not in declared and _runtime_row_ok(r, dev_of, bool((inspect.get('HostConfig') or {}).get('Init'))):
             continue
         below = [d for d in list(declared) + sorted(tmpfs_dests) if d != pt and _under(pt, d)]
         why = f'below {below[0]} (came along with that mount)' if below else 'not explained by any declared mount'
@@ -751,6 +753,18 @@ def selftest() -> int:
         assert whole([r.replace(f'/containers/{cid}/hosts', '/containers/other/hosts') for r in base_rows])  # /etc/hosts from elsewhere
         assert whole([r for r in base_rows if '/etc/hostname' not in r] + ['12 1 0:25 / /etc/hostname rw - tmpfs tmpfs rw'])
         assert whole([r.replace('0:283 / /scratch rw - tmpfs', '0:283 / /scratch rw - ext4') for r in base_rows])  # tmpfs dest, other fs
+        # `init: true` makes the daemon bind its own docker-init in; only then, and only that file
+        init_row = '17 1 8:1 /usr/libexec/docker/docker-init /usr/sbin/docker-init ro - ext4 /dev/sda1 rw'
+        def with_init(rows: list[str], on: bool) -> list[str]:
+            inf = {'Id': cid, 'Name': '/p1-x', 'Config': {'Labels': {'com.docker.compose.project': 'p1'}},
+                   'Mounts': [dict(vmounts[0]), dict(vmounts[1], Propagation='rprivate')],
+                   'HostConfig': {'NetworkMode': 'p1_default', 'Tmpfs': {'/scratch': ''}, 'Init': on},
+                   'NetworkSettings': {'Networks': {'p1_default': {}}}}
+            return mounts_docker_sock(inf, project_dir=real1, volume_info={vol: {'Driver': 'local', 'Mountpoint': vpoint}},
+                                      mountinfo='\n'.join(rows) + '\n', host_mountinfo=host2)
+        assert not with_init(base_rows + [init_row], True)
+        assert with_init(base_rows + [init_row], False)
+        assert with_init(base_rows + [init_row.replace('/usr/libexec/docker/docker-init', '/var/run')], True)
     # every attached network must be the tenant's own, not only HostConfig.NetworkMode
     assert mounts_docker_sock(bind('/x', nets=('p1_default', 'p2_default')), project_dir='/x')
     assert mounts_docker_sock({'Name': '/p1-x', 'HostConfig': {'NetworkMode': 'p1_default'},
