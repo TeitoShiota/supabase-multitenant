@@ -16,7 +16,8 @@
  * Coverage inventory (what the host daemon resolves on its own filesystem, and what is probed):
  *  - `services.*.volumes` with `type: bind`: probed (the source, or its parent when it is a file,
  *    or the nearest existing ancestor when it does not exist yet: Docker would create it).
- *  - top-level `volumes.*` with `driver_opts` `o: bind` and a `device`: probed, same rule.
+ *  - top-level `volumes.*` with `driver_opts` `o` holding a `bind` or `rbind` token and a `device`:
+ *    probed, same rule (a relative device is refused: the daemon resolves it against its own cwd).
  *  - top-level `configs.*.file` and `secrets.*.file`: probed (compose bind-mounts them).
  *  - `type: volume` (named), `tmpfs`, anonymous volumes: not host paths, nothing to probe.
  *  - `env_file`, `build.context`, `include`/`extends`: read by the compose client inside this
@@ -59,6 +60,13 @@ export const dockerComposeConfig: ComposeConfigRunner = async (dockerDir, env, e
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
+/**
+ * Mount options with which the local volume driver bind-mounts `device` from the host: `bind`
+ * (MS_BIND) and `rbind` (MS_BIND|MS_REC). Tokens are trimmed, so a spelling the daemon rejects
+ * is probed too (extra probing is safe; a missed bind source is not).
+ */
+const BIND_FLAGS: ReadonlySet<string> = new Set(['bind', 'rbind'])
+
 /** Every host path the resolved configuration asks the daemon to bind. Pure. */
 export function bindSourcesFromConfig(config: unknown): string[] {
   const found = new Set<string>()
@@ -77,7 +85,7 @@ export function bindSourcesFromConfig(config: unknown): string[] {
     for (const volume of Object.values(config.volumes)) {
       if (!isRecord(volume) || !isRecord(volume.driver_opts)) continue
       const { o, device } = volume.driver_opts
-      if (typeof o === 'string' && o.split(',').map((s) => s.trim()).includes('bind') && typeof device === 'string') found.add(device)
+      if (typeof o === 'string' && o.split(',').some((s) => BIND_FLAGS.has(s.trim())) && typeof device === 'string') found.add(device)
     }
   }
 
