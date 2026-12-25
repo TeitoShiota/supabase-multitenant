@@ -178,12 +178,20 @@ def _unescape_mi(field: str) -> str:
 
 
 def parse_mountinfo(text: str) -> list[dict]:
-    """Rows of a /proc/<pid>/mountinfo: dev (major:minor), root (path inside that filesystem), mount point."""
+    """Rows of a /proc/<pid>/mountinfo: dev (major:minor), root (path inside that filesystem), mount point,
+    per-mount options, optional propagation fields (`shared:N`, `master:N`) and the filesystem type."""
     rows = []
     for line in (text or '').splitlines():
         f = line.split(' ')
         if len(f) >= 5 and re.fullmatch(r'\d+:\d+', f[2]):
-            rows.append({'dev': f[2], 'root': _unescape_mi(f[3]), 'point': _unescape_mi(f[4])})
+            optional: list[str] = []
+            fstype = ''
+            if '-' in f[6:]:
+                k = f.index('-', 6)
+                optional = f[6:k]
+                fstype = f[k + 1] if len(f) > k + 1 else ''
+            rows.append({'dev': f[2], 'root': _unescape_mi(f[3]), 'point': _unescape_mi(f[4]),
+                         'opts': f[5].split(',') if len(f) > 5 else [], 'optional': optional, 'fstype': fstype})
     return rows
 
 
@@ -201,27 +209,111 @@ def _host_fs_location(real_dir: str, host_rows: list[dict]) -> tuple[str, str] |
     return best['dev'], ((best['root'].rstrip('/') + rel) or '/')
 
 
-def mountinfo_problems(inspect: dict, real_root: str | None, container_mountinfo: str, host_mountinfo: str) -> list[str]:
-    """What the kernel actually mounted for each bind (links, bind mounts and retargets all included): the
-    same filesystem as the project dir, at a path inside it. The container's own mount table is the
-    ground truth; `docker inspect` and the host path as it looks now are not."""
-    loc = _host_fs_location(real_root, parse_mountinfo(host_mountinfo)) if real_root else None
-    if loc is None:
-        return ['cannot locate the project dir in the host mount table']
-    dev, fsroot = loc
+# Rows the container runtime puts into every container (runc defaults). Anything else in the container's
+# mount table must be explained by a declared mount of the tenant, otherwise it is a finding.
+RUNTIME_FS_ROWS = {'/proc': {'proc'}, '/dev': {'tmpfs'}, '/dev/pts': {'devpts'}, '/dev/console': {'devpts'},
+                   '/sys': {'sysfs'}, '/dev/mqueue': {'mqueue'}, '/dev/shm': {'tmpfs'}}
+MASKED_PROC_SYS = ('/proc/bus', '/proc/fs', '/proc/irq', '/proc/sys', '/proc/sysrq-trigger')  # ro re-mounts of /proc
+MASKED_FILES = ('/proc/interrupts', '/proc/kcore', '/proc/keys', '/proc/latency_stats', '/proc/timer_list',
+                '/proc/timer_stats', '/proc/sched_debug')  # bind of /dev/null (a file on the /dev tmpfs)
+MASKED_DIRS = ('/proc/acpi', '/proc/asound', '/proc/scsi', '/sys/firmware', '/sys/devices/virtual/powercap')  # ro tmpfs
+ETC_ROWS = {'/etc/hostname': 'hostname', '/etc/hosts': 'hosts', '/etc/resolv.conf': 'resolv.conf'}
+SAFE_PROPAGATION = ('', 'private', 'rprivate')
+
+
+def _runtime_row_ok(r: dict, dev_of: dict[str, str]) -> bool:
+    """Is this row one of the container runtime's own (proc, dev, sys, masks, cgroup)? Allowlist by
+    mount point AND filesystem type AND source, so a host mount placed at a runtime path is still refused."""
+    pt, fs = r['point'], r['fstype']
+    if pt in RUNTIME_FS_ROWS:
+        return fs in RUNTIME_FS_ROWS[pt] and r['root'] == '/'
+    if pt == '/sys/fs/cgroup':
+        return fs in ('cgroup', 'cgroup2', 'tmpfs') and 'ro' in r['opts']
+    if pt.startswith('/sys/fs/cgroup/'):
+        return fs == 'cgroup' and 'ro' in r['opts']
+    if pt in MASKED_PROC_SYS:
+        return fs == 'proc' and r['dev'] == dev_of.get('/proc') and 'ro' in r['opts']
+    if pt in MASKED_FILES:
+        return fs == 'tmpfs' and r['root'] == '/null' and r['dev'] == dev_of.get('/dev')
+    if pt in MASKED_DIRS:
+        return fs == 'tmpfs' and r['root'] == '/' and 'ro' in r['opts']
+    return False
+
+
+def mountinfo_problems(inspect: dict, real_root: str | None, container_mountinfo: str, host_mountinfo: str,
+                       volume_info: dict | None = None) -> list[str]:
+    """What the kernel actually mounted (links, host bind mounts, retargets and rbind children included), judged
+    by allowlist over EVERY row of the container's mount table. Each row must be the root, a runtime default,
+    a declared tmpfs, one of the container's own /etc files, or the one row of a declared bind/volume that is
+    exactly that mount's own source (same device, same fs-relative path). A row below a declared destination
+    is a host mount that came along with the rbind; any other row is unexplained. Bind and volume mounts must
+    also be private. The container's own mount table is the ground truth, not `docker inspect`."""
+    host_rows = parse_mountinfo(host_mountinfo)
+    loc = _host_fs_location(real_root, host_rows) if real_root else None
     rows = parse_mountinfo(container_mountinfo)
     bad: list[str] = []
+    if loc is None:
+        bad.append('cannot locate the project dir in the host mount table')
+    dev, fsroot = loc if loc else ('', '')
+    dev_of = {r['point']: r['dev'] for r in rows}
+
+    cid = inspect.get('Id') or ''
+    cid_re = re.escape(cid) if cid else '[0-9a-f]{64}'
+    declared: dict[str, dict] = {}
+    tmpfs_dests = set((inspect.get('HostConfig') or {}).get('Tmpfs') or {})
     for m in inspect.get('Mounts') or []:
-        if (m.get('Type') or 'bind') != 'bind':
-            continue
-        dst = m.get('Destination') or ''
-        hits = [r for r in rows if r['point'] == dst]
+        typ, dst = m.get('Type') or 'bind', m.get('Destination') or ''
+        if typ == 'tmpfs':
+            tmpfs_dests.add(dst)
+        elif typ == 'bind':
+            try:
+                want = _host_fs_location(resolve_strict(m.get('Source') or ''), host_rows)
+            except (OSError, RuntimeError, ValueError):
+                want = None
+            declared[dst] = {'kind': 'bind', 'want': want, 'prop': m.get('Propagation') or ''}
+        elif typ == 'volume':
+            vi = (volume_info or {}).get(m.get('Name') or '') or {}
+            point = vi.get('Mountpoint') or m.get('Source') or ''
+            want = _host_fs_location(point, host_rows) if _norm(point) else None
+            declared[dst] = {'kind': 'volume', 'want': want, 'prop': m.get('Propagation') or ''}
+    for dst, d in declared.items():
+        if d['prop'] not in SAFE_PROPAGATION:
+            bad.append(f"{d['kind']} {dst}: propagation {d['prop']} (only private is allowed)")
+
+    used: set[int] = set()
+    for dst, d in declared.items():
+        hits = [i for i, r in enumerate(rows) if r['point'] == dst]
         if not hits:
-            bad.append(f'bind {dst}: not in the container mount table')
+            bad.append(f"{d['kind']} {dst}: not in the container mount table")
             continue
-        top = hits[-1]  # a later mount at the same point shadows an earlier one
-        if top['dev'] != dev or not _under(top['root'], fsroot):
-            bad.append(f"bind {dst}: kernel mounted {top['dev']}:{top['root']}, not inside the project dir ({dev}:{fsroot})")
+        i = hits[-1]  # a later mount at the same point shadows an earlier one
+        used.add(i)
+        r = rows[i]
+        if d['want'] is None:
+            bad.append(f"{d['kind']} {dst}: its source cannot be located in the host mount table")
+        elif (r['dev'], r['root']) != d['want']:
+            bad.append(f"{d['kind']} {dst}: kernel mounted {r['dev']}:{r['root']}, not its source ({d['want'][0]}:{d['want'][1]})")
+        elif d['kind'] == 'bind' and loc and not (r['dev'] == dev and _under(r['root'], fsroot)):
+            bad.append(f"bind {dst}: kernel mounted {r['dev']}:{r['root']}, not inside the project dir ({dev}:{fsroot})")
+        # a named volume's own row carries the daemon's default (master:N) in a captured clean container; the
+        # rows below it are what matters there. A bind must be private.
+        if d['kind'] == 'bind' and any(o.startswith(('shared:', 'master:', 'propagate_from:', 'unbindable')) for o in r['optional']):
+            bad.append(f'{d["kind"]} {dst}: not a private mount ({" ".join(r["optional"])})')
+    for i, r in enumerate(rows):
+        if i in used:
+            continue
+        pt = r['point']
+        if pt == '/':
+            continue
+        if pt in tmpfs_dests and pt not in declared and r['fstype'] == 'tmpfs' and r['root'] == '/':
+            continue
+        if pt in ETC_ROWS and re.search(rf'/containers/{cid_re}/{re.escape(ETC_ROWS[pt])}$', r['root']):
+            continue
+        if pt not in declared and _runtime_row_ok(r, dev_of):
+            continue
+        below = [d for d in list(declared) + sorted(tmpfs_dests) if d != pt and _under(pt, d)]
+        why = f'below {below[0]} (came along with that mount)' if below else 'not explained by any declared mount'
+        bad.append(f"mount table row {r['dev']}:{r['root']} at {pt} ({r['fstype'] or '?'}): {why}")
     return bad
 
 
@@ -345,7 +437,7 @@ def mounts_docker_sock(inspect: dict, project_dir: str | None = None, volume_inf
                     host_mountinfo = fh.read()
             except OSError:
                 host_mountinfo = ''
-        bad.extend(mountinfo_problems(inspect, real_root, mountinfo, host_mountinfo))
+        bad.extend(mountinfo_problems(inspect, real_root, mountinfo, host_mountinfo, volume_info))
     if host.get('VolumesFrom'):
         bad.append(f"volumes-from {host.get('VolumesFrom')}")
     for e in (inspect.get('Config') or {}).get('Env') or []:
@@ -612,6 +704,53 @@ def selftest() -> int:
         assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', data), host_mountinfo='')
         # octal escapes in mountinfo paths ("a b" = a\040b)
         assert parse_mountinfo('1 2 8:1 /a\\040b /m\\040n rw - ext4 x rw')[0]['root'] == '/a b'
+        # every row of the container's mount table is judged (allowlist): rbind children, volume rows,
+        # propagation, runtime rows on the wrong filesystem, unexplained rows, sibling paths
+        cid = 'ab' * 32
+        vol = 'p1_store'
+        vpoint = f'/var/lib/docker/volumes/{vol}/_data'
+        host2 = ('22 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 22 0:25 / /run rw - tmpfs tmpfs rw\n')
+        base_rows = [
+            '1 0 0:253 / / rw - overlay overlay rw',
+            '2 1 0:270 / /proc rw,nosuid - proc proc rw',
+            '3 1 0:271 / /dev rw,nosuid - tmpfs tmpfs rw',
+            '4 3 0:273 / /dev/pts rw - devpts devpts rw',
+            '5 1 0:281 / /sys ro,nosuid - sysfs sysfs ro',
+            '6 5 0:27 /x /sys/fs/cgroup ro,nosuid - cgroup2 cgroup rw',
+            '7 3 0:265 / /dev/mqueue rw - mqueue mqueue rw',
+            '8 3 0:282 / /dev/shm rw - tmpfs shm rw',
+            '9 1 0:283 / /scratch rw - tmpfs tmpfs rw',
+            f'10 1 8:1 {vpoint} /v rw master:1 - ext4 /dev/sda1 rw',
+            f'11 1 8:1 {data} /x rw - ext4 /dev/sda1 rw',
+            f'12 1 8:1 /var/lib/docker/containers/{cid}/hostname /etc/hostname rw - ext4 /dev/sda1 rw',
+            f'13 1 8:1 /var/lib/docker/containers/{cid}/hosts /etc/hosts rw - ext4 /dev/sda1 rw',
+            '14 2 0:270 /sys /proc/sys ro - proc proc rw',
+            '15 2 0:271 /null /proc/kcore rw - tmpfs tmpfs rw',
+            '16 5 0:284 / /sys/firmware ro - tmpfs tmpfs ro',
+        ]
+        vmounts = [{'Type': 'volume', 'Name': vol, 'Source': vpoint, 'Destination': '/v', 'Propagation': ''},
+                   {'Type': 'bind', 'Source': data, 'Destination': '/x', 'Propagation': 'rprivate'}]
+        def whole(rows: list[str], prop: str = 'rprivate', vinfo: dict | None = None) -> list[str]:
+            inf = {'Id': cid, 'Name': '/p1-x', 'Config': {'Labels': {'com.docker.compose.project': 'p1'}},
+                   'Mounts': [dict(vmounts[0]), dict(vmounts[1], Propagation=prop)],
+                   'HostConfig': {'NetworkMode': 'p1_default', 'Tmpfs': {'/scratch': ''}},
+                   'NetworkSettings': {'Networks': {'p1_default': {}}}}
+            return mounts_docker_sock(inf, project_dir=real1, volume_info=vinfo or {vol: {'Driver': 'local', 'Mountpoint': vpoint}},
+                                      mountinfo='\n'.join(rows) + '\n', host_mountinfo=host2)
+        assert not whole(base_rows), whole(base_rows)
+        assert whole(base_rows + ['20 11 0:25 / /x/sub rw - tmpfs tmpfs rw'])            # rbind child below a bind
+        assert whole(base_rows + ['21 10 0:25 / /v/sub rw master:5 - tmpfs tmpfs rw'])   # host mount below a volume
+        assert whole(base_rows + ['22 1 0:25 / /mnt/run rw - tmpfs tmpfs rw'])           # unexplained row
+        assert whole(base_rows + ['23 1 0:25 / /xy rw - tmpfs tmpfs rw'])                # sibling of /x: unexplained, not a child
+        assert whole(base_rows, prop='rslave') and whole(base_rows, prop='rshared')
+        assert whole([r.replace(f' {data} /x rw - ', f' {data} /x rw shared:3 - ') for r in base_rows])
+        assert whole([r.replace(f'10 1 8:1 {vpoint}', '10 1 0:25 /') for r in base_rows])   # volume row is another fs
+        assert whole([r.replace(vpoint, '/var/lib/docker/volumes/victim_store/_data') for r in base_rows])
+        assert whole([r.replace('0:271 /null /proc/kcore', '0:25 / /proc/kcore') for r in base_rows])  # masked file, wrong source
+        assert whole([r.replace('0:270 / /proc rw,nosuid - proc proc', '0:25 / /proc rw,nosuid - tmpfs tmpfs') for r in base_rows])
+        assert whole([r.replace(f'/containers/{cid}/hosts', '/containers/other/hosts') for r in base_rows])  # /etc/hosts from elsewhere
+        assert whole([r for r in base_rows if '/etc/hostname' not in r] + ['12 1 0:25 / /etc/hostname rw - tmpfs tmpfs rw'])
+        assert whole([r.replace('0:283 / /scratch rw - tmpfs', '0:283 / /scratch rw - ext4') for r in base_rows])  # tmpfs dest, other fs
     # every attached network must be the tenant's own, not only HostConfig.NetworkMode
     assert mounts_docker_sock(bind('/x', nets=('p1_default', 'p2_default')), project_dir='/x')
     assert mounts_docker_sock({'Name': '/p1-x', 'HostConfig': {'NetworkMode': 'p1_default'},
