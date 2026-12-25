@@ -138,6 +138,7 @@ describe.skipIf(!LIVE)('panel restore, round 3 attacks, on real Postgres', () =>
       create table "x$smbt$".t(id int); insert into "x$smbt$".t values (7);
       grant usage on schema "x$smbt$" to authenticated;
       alter default privileges in schema "x$smbt$" grant select on tables to authenticated;
+      create table "x$smbt$".t2(id int); insert into "x$smbt$".t2 values (8);
     `)
     for (const t of [T1, T2]) sql(t, person('tgt') + 'create table public.keepme(id int); insert into public.keepme values (42);')
   }, 600_000)
@@ -175,7 +176,14 @@ describe.skipIf(!LIVE)('panel restore, round 3 attacks, on real Postgres', () =>
     // Measured on fac0d59: smbt-restore.script.sql:62: syntax error at or near "auth".
     await restoreDatabaseBackup(backup.id, { id: 'pt2', slug: T2, status: 'active' }, { overwrite: true })
     expect(one(T2, 'select count(*) from "x$smbt$".t')).toBe('1')
-    expect(one(T2, `select has_table_privilege('authenticated', '"x$smbt$".t', 'SELECT')`)).toBe('t')
+    // Like for like. `t` was created BEFORE the default privilege, so the source never granted it
+    // (the source's own answer is the reference); `t2` was created after, so the default granted it.
+    for (const table of ['t', 't2']) {
+      const q = `select has_table_privilege('authenticated', '"x$smbt$".${table}', 'SELECT')`
+      expect(one(T2, q), table).toBe(one(S2, q))
+    }
+    expect(one(S2, `select has_table_privilege('authenticated', '"x$smbt$".t2', 'SELECT')`)).toBe('t')
+    expect(one(T2, `select has_schema_privilege('authenticated', 'x$smbt$', 'USAGE')`)).toBe('t')
     expect(one(T2, "select string_agg(email, ',') from auth.users")).toBe('src2@example.test')
   }, 300_000)
 })
