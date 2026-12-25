@@ -59,6 +59,9 @@ async function projectEnv(
 /** `written`: files and records were changed before the save failed, so the change belongs in the audit log. */
 type Refused = { ok: false; error: string; status: number; written?: boolean }
 
+/** An undo that did not put everything back leaves changed files: the result says `written`, so the caller audits it. */
+const unrestored = (restored: boolean): { written?: true } => (restored ? {} : { written: true })
+
 /**
  * A save recreates auth (`up -d --no-deps auth`), which STARTS a stopped container, and a paused
  * project resumes with `compose start`, which would not apply new settings. So settings are only
@@ -217,6 +220,8 @@ async function applyProvider(
     return {
       ok: false,
       status: 500,
+      // An undo that did not put everything back leaves changed files, so the caller audits them.
+      ...(back ? {} : { written: true }),
       error: back
         ? `Could not update the project's ${what}; the project's files were put back.`
         : `Could not update the project's ${what}, and the project's docker-compose.yml and .env may now differ from before; check them.`,
@@ -593,6 +598,7 @@ async function applyMfa(
       return {
         ok: false,
         status: 500,
+        ...unrestored(back),
         error: back ? "Could not update the project's .env; the project's files were put back." : `Could not update the project's .env.${notRestored}`,
       } as const
     }
@@ -613,6 +619,7 @@ async function applyMfa(
       return {
         ok: false,
         status: 409,
+        ...unrestored(back),
         error: `Compose cannot render this project's auth service after the change${back ? ', so nothing was changed' : ''}. Check the project's compose files.${back ? '' : notRestored}`,
       } as const
     } else {
@@ -626,6 +633,7 @@ async function applyMfa(
         return {
           ok: false,
           status: 500,
+          ...unrestored(back),
           error: `Could not check the saved settings${back ? '; the project\'s files were put back' : `.${notRestored}`}`,
         } as const
       }
@@ -645,6 +653,7 @@ async function applyMfa(
       return {
         ok: false,
         status: 409,
+        ...unrestored(back),
         error: `Compose would run auth with a different ${bad.join(', ') || 'TOTP verification'} than intended${back ? ', so nothing was changed' : ''}. Check this project's compose files and .env for a leftover GOTRUE_MFA_* or MFA_* value.${back ? '' : notRestored}`,
       } as const
     }
@@ -660,6 +669,7 @@ async function applyMfa(
       return {
         ok: false,
         status: 500,
+        ...unrestored(back),
         error: back ? "Could not record the settings; the project's files were put back." : `Could not record the settings.${notRestored}`,
       } as const
     }
