@@ -26,7 +26,7 @@
  *    not write there, so there is no file of ours the host could be asked about.
  */
 import { execFile } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 
@@ -113,6 +113,16 @@ function realOf(p: string): string {
   }
 }
 
+/** A loop or a chain over the kernel's limit (ELOOP): no resolution exists, here or on the host. */
+const tooManyLinks = (p: string): boolean => {
+  try {
+    statSync(p)
+    return false
+  } catch (e) {
+    return (e as NodeJS.ErrnoException)?.code === 'ELOOP'
+  }
+}
+
 const isDir = (p: string): boolean => {
   try {
     return statSync(p).isDirectory()
@@ -151,23 +161,92 @@ export function planBindChecks(sources: string[], roots: string[], ownMounts: st
     }
     const lexical = path.posix.resolve(source)
     if (!normRoots.some((root) => inside(lexical, root))) continue
+    if (tooManyLinks(lexical)) {
+      refusals.push(`${lexical} (too many symbolic links: the host cannot resolve it either)`)
+      continue
+    }
     const real = realOf(lexical)
-    let probe = real
     if (!isDir(real) && existsSync(real)) {
       // a file (or socket, ...): its directory, and nothing of ours may be mounted on it
       if (ownMounts.some((m) => m === real || m === lexical)) refusals.push(`${lexical} (the panel has its own mount on this file)`)
-      probe = path.posix.dirname(real)
+      const chain = fileChainDirs(lexical)
+      refusals.push(...chain.refusals)
+      for (const d of chain.dirs) dirs.add(path.posix.resolve(d))
+      dirs.add(path.posix.dirname(real))
+      continue
     }
-    dirs.add(path.posix.resolve(probe))
-    if (probe === real) {
-      for (const mount of ownMounts) {
-        if (mount === real || !inside(mount, real)) continue
-        if (isDir(mount)) dirs.add(mount)
-        else refusals.push(`${mount} (a file the panel mounted below the bind source ${lexical})`)
+    // The panel's realpath is not evidence of what the HOST binds: the host follows the link text on
+    // its own filesystem. So the lexical source is probed (written and asked about by that very
+    // path), and the panel's resolved location as well.
+    dirs.add(lexical)
+    dirs.add(real)
+    for (const mount of ownMounts) {
+      if (mount === real || !inside(mount, real)) continue
+      if (!isDir(mount)) {
+        refusals.push(`${mount} (a file the panel mounted below the bind source ${lexical})`)
+        continue
       }
+      dirs.add(mount)
+      dirs.add(path.posix.join(lexical, path.posix.relative(real, mount)))
     }
   }
   return { dirs: [...dirs], refusals }
+}
+
+const MAX_LINK_HOPS = 40
+
+/**
+ * The directories to probe so that the HOST reaches the same file as the panel for a file source.
+ * The host walks the link TEXT hop by hop on its own filesystem, so the probe goes through the
+ * lexical path: the directory of the source as written, then, for every symlink the file itself is,
+ * the directory of the hop its text names. A probe of a directory by its lexical path proves every
+ * component of it (the file is written through it here and asked about through it there).
+ * Link text the host could resolve differently from here (`..` after a path component) cannot be
+ * proven and is refused.
+ */
+function fileChainDirs(lexical: string): { dirs: string[]; refusals: string[] } {
+  const dirs: string[] = []
+  const refusals: string[] = []
+  let current = lexical
+  for (let hops = 0; ; hops++) {
+    dirs.push(path.posix.dirname(current))
+    let text: string
+    try {
+      if (!lstatSync(current).isSymbolicLink()) return { dirs, refusals }
+      text = readlinkSync(current)
+    } catch {
+      return { dirs, refusals }
+    }
+    if (hops >= MAX_LINK_HOPS) {
+      refusals.push(`${lexical} (more than ${MAX_LINK_HOPS} symbolic links in a chain)`)
+      return { dirs, refusals }
+    }
+    const parts = text.split('/').filter((c) => c !== '' && c !== '.')
+    const lead = parts.findIndex((c) => c !== '..')
+    const leading = lead === -1 ? parts.length : lead
+    const rest = parts.slice(leading)
+    if (rest.includes('..')) {
+      refusals.push(`${current} (link text ${JSON.stringify(text)} goes through a parent directory after a path component)`)
+      return { dirs, refusals }
+    }
+    if (text.startsWith('/')) {
+      current = path.posix.join('/', ...rest)
+    } else {
+      // A leading `..` pops the physical parent: the probe of the link's directory already proved that
+      // the host sees that very directory, so its parent is the same one too.
+      let base = path.posix.dirname(current)
+      if (leading > 0) {
+        base = realOf(base)
+        for (let i = 0; i < leading; i++) base = path.posix.dirname(base)
+      }
+      current = path.posix.join(base, ...rest)
+    }
+    if (rest.length === 0) {
+      // the link names a directory: probing it by that name is the proof
+      dirs.push(current)
+      return { dirs, refusals }
+    }
+  }
 }
 
 /**
