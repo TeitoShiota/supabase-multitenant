@@ -208,3 +208,173 @@ describe('claimBackupFile', () => {
     await expect(claimBackupFile(path.join(dir, 'missing', 'deeper'), 'acme-1', 'database', new Date())).rejects.toThrow()
   })
 })
+
+// ---------------------------------------------------------------------------------------------
+// Round 3. Class: statements of the rendered replay that end the script's own transaction, and
+// names from the backup that end its dollar quotes. The render shell is run for real (bash + awk)
+// with a fake pg_restore that prints a fixture, so the shapes below are what is really parsed.
+// ---------------------------------------------------------------------------------------------
+import { execFileSync, spawnSync } from 'child_process'
+import * as nodeFs from 'fs'
+import { pickDollarTag, RENDER_REPLAY_SH } from '@/lib/backup-restore-grants'
+
+describe('RENDER_REPLAY_SH: no transaction control reaches the replay', () => {
+  let dir: string
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'smbt-render-'))
+  })
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+
+  function render(fixture: string): { code: number; out: string; stderr: string; args: string } {
+    // A fake pg_restore: records its argv, prints the fixture.
+    const bin = path.join(dir, 'bin')
+    execFileSync('mkdir', ['-p', bin])
+    const fix = path.join(dir, 'fixture.sql')
+    execFileSync('cp', ['/dev/null', fix])
+    nodeFs.writeFileSync(fix, fixture)
+    nodeFs.writeFileSync(
+      path.join(bin, 'pg_restore'),
+      `#!/bin/sh\necho "$@" > "${dir}/argv"\ncat "${fix}"\n`,
+      { mode: 0o755 }
+    )
+    const out = path.join(dir, 'out.sql')
+    const r = spawnSync('bash', ['-c', RENDER_REPLAY_SH, 'smbt-render', '/l', '/d', out, '--no-acl'], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      encoding: 'utf8',
+    })
+    const text = nodeFs.existsSync(out) ? nodeFs.readFileSync(out, 'utf8') : ''
+    const argv = nodeFs.existsSync(path.join(dir, 'argv')) ? nodeFs.readFileSync(path.join(dir, 'argv'), 'utf8') : ''
+    return { code: r.status ?? -1, out: text, stderr: r.stderr, args: argv }
+  }
+
+  const header = '--\n-- PostgreSQL database dump\n--\n\nSET statement_timeout = 0;\nBEGIN;\n\n'
+
+  it('asks pg_restore for ONE transaction (no per-large-object BEGIN/COMMIT) and passes the flags on', () => {
+    const r = render(`${header}CREATE TABLE t (a int);\n\nCOMMIT;\n`)
+    expect(r.args).toContain('--single-transaction')
+    expect(r.args).toContain('--no-owner')
+    expect(r.args).toContain('--no-acl')
+    expect(r.args).toContain('--clean')
+    expect(r.args).toContain('-L /l')
+  })
+
+  it('drops the header BEGIN and the final COMMIT and keeps everything else, in order', () => {
+    const r = render(`${header}CREATE TABLE t (a int);\nSELECT pg_catalog.lo_open('1', 131072);\n\nCOMMIT;\n\n-- Completed\n`)
+    expect(r.code).toBe(0)
+    expect(r.out).not.toMatch(/^BEGIN;$/m)
+    // the final COMMIT is dropped: the line "COMMIT;" must not be in the output at all
+    expect(r.out.match(/^COMMIT;$/gm) ?? []).toHaveLength(0)
+    expect(r.out).toContain('CREATE TABLE t (a int);')
+    expect(r.out).toContain('lo_open')
+    expect(r.out).toContain('-- Completed')
+  })
+
+  it('a data row that reads COMMIT; or BEGIN; is left alone (only the header and the tail count)', () => {
+    const body = 'COPY public.t (a) FROM stdin;\nCOMMIT;\nBEGIN;\n\\.\n\nSELECT 1;\n'
+    const r = render(`${header}${body}\nCOMMIT;\n`)
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('COPY public.t (a) FROM stdin;\nCOMMIT;\nBEGIN;\n\\.\n')
+  })
+
+  it('a render that is not one transaction is refused (exit 3), so nothing is replayed', () => {
+    expect(render('CREATE TABLE t (a int);\n').code).toBe(3)
+    expect(render(`${header}CREATE TABLE t (a int);\n`).code).toBe(3) // no COMMIT
+    expect(render('CREATE TABLE t (a int);\nCOMMIT;\n').code).toBe(3) // no BEGIN
+  })
+
+  it('a replay that switches database (\\connect) is refused', () => {
+    const r = render(`${header}\\connect postgres\nCREATE TABLE t (a int);\nCOMMIT;\n`)
+    expect(r.code).toBe(3)
+    expect(r.stderr).toContain('meta-command')
+  })
+})
+
+describe('class: names that hold the dollar-quote tag', () => {
+  const hostile = ['x$smbt$', 'r$smbt$--', 'a$smbt$;select 1;--', 'smbt', '$smbt', 'smbt$', 'x$smbt1$']
+  it.each(hostile)('picks a tag that %j does not contain', (name) => {
+    const tag = pickDollarTag([name])
+    expect(name.includes(tag)).toBe(false)
+    // Names that are not plain identifiers (`;`, leading `$`) are refused outright; the rest must parse.
+    if (!/^[A-Za-z_][A-Za-z0-9_$-]{0,62}$/.test(name)) {
+      expect(() => buildRestoreScript(PATH, { roles: [name] })).toThrow(/plain identifier/)
+      return
+    }
+    const script = buildRestoreScript(PATH, { roles: [name], coveredSchemas: ['public', name], acl: true })
+    expect(script).not.toContain(`$${tag}$;'`)
+    // every DO block is opened and closed by the same tag, and the name never contains `$tag$`
+    expect((script.match(new RegExp(`\\$${tag}\\$`, 'g')) ?? []).length % 2).toBe(0)
+    expect(name.includes(`$${tag}$`)).toBe(false)
+  })
+
+  it('with many tags taken it still finds a free one', () => {
+    const names = ['smbt', ...Array.from({ length: 20 }, (_, i) => `x_smbt${i + 1}`)]
+    expect(names.some((n) => n.includes(pickDollarTag(names)))).toBe(false)
+  })
+})
+
+describe('explainRestoreFailure: "nothing was changed" only when it is true', () => {
+  it.each([
+    'psql:/tmp/x.sql:91: WARNING:  there is already a transaction in progress',
+    'psql:/tmp/x.sql:91: WARNING:  there is no transaction in progress',
+  ])('does not promise it after %j', (warning) => {
+    const text = explainRestoreFailure(`${warning}\npsql:/tmp/x.sql:120: ERROR: boom`, 'acme').toLowerCase()
+    expect(text).not.toContain('nothing was changed')
+    expect(text).toContain('partly applied')
+  })
+
+  it('still says it for a clean single-transaction failure', () => {
+    expect(explainRestoreFailure('psql:/tmp/x.sql:9: ERROR: boom', 'acme').toLowerCase()).toContain('nothing was changed')
+  })
+})
+
+describe('RENDER_REPLAY_SH: psql meta-commands are an allowlist', () => {
+  const header = '--\n-- dump\n--\n\nBEGIN;\n\n'
+  function run(fixture: string) {
+    const d = nodeFs.mkdtempSync(path.join(os.tmpdir(), 'smbt-meta-'))
+    try {
+      nodeFs.mkdirSync(path.join(d, 'bin'))
+      nodeFs.writeFileSync(path.join(d, 'fix.sql'), fixture)
+      nodeFs.writeFileSync(path.join(d, 'bin', 'pg_restore'), `#!/bin/sh\ncat "${d}/fix.sql"\n`, { mode: 0o755 })
+      const out = path.join(d, 'out.sql')
+      const r = spawnSync('bash', ['-c', RENDER_REPLAY_SH, 'smbt-render', '/l', '/d', out], {
+        env: { ...process.env, PATH: `${path.join(d, 'bin')}:${process.env.PATH}` },
+        encoding: 'utf8',
+      })
+      return { code: r.status ?? -1, stderr: r.stderr, out: nodeFs.existsSync(out) ? nodeFs.readFileSync(out, 'utf8') : '' }
+    } finally {
+      nodeFs.rmSync(d, { recursive: true, force: true })
+    }
+  }
+
+  it.each([
+    '\\connect postgres',
+    '\\c postgres',
+    '\\! id',
+    '\\i /etc/passwd',
+    '\\o /tmp/x',
+    '\\set ON_ERROR_STOP off',
+    '\\restrictx',
+    '\\restrict',
+    '\\unrestrict a b',
+  ])('refuses %j', (cmd) => {
+    const r = run(`${header}${cmd}\nSELECT 1;\n\nCOMMIT;\n`)
+    expect(r.code).toBe(3)
+    expect(r.stderr).toContain('meta-command')
+  })
+
+  it('passes \\restrict / \\unrestrict with a plain key (pg_restore 17.6+) and still drops the COMMIT', () => {
+    const r = run(`\\restrict abcDEF123\n${header}SELECT 1;\n\nCOMMIT;\n\\unrestrict abcDEF123\n`)
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('\\restrict abcDEF123')
+    expect(r.out).toContain('\\unrestrict abcDEF123')
+    expect(r.out.match(/^COMMIT;$/gm) ?? []).toHaveLength(0)
+  })
+
+  it('a COPY data line that starts with a backslash is data, not a meta-command', () => {
+    const r = run(`${header}COPY public.t (a) FROM stdin;\n\\connect evil\n\\\\x\n\\.\n\nSELECT 1;\n\nCOMMIT;\n`)
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('\\connect evil')
+  })
+})

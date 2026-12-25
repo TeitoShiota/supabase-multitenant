@@ -39,7 +39,7 @@ vi.mock('@/lib/db', () => ({
             ].filter((p): p is string => typeof p === 'string')
             const errorOk =
               prefixes.length === 0 || prefixes.some((p) => typeof r.error === 'string' && r.error.startsWith(p))
-            return r.kind === where.kind && r.status === where.status && errorOk
+            return (where.kind === undefined || r.kind === where.kind) && r.status === where.status && errorOk
           })
           .map((r) => ({ ...r, project: { slug: 'acme-1' } }))
       ),
@@ -477,11 +477,13 @@ describe('panel restore keeps privileges (constitution IV)', () => {
 
   it('a dump with ACL entries is rendered to SQL (ACLs kept) and run by psql in ONE transaction script', async () => {
     const execs = await restoreWith(FULL_LISTING)
-    const render = execs.find((a) => a.includes('pg_restore') && a.includes('-f'))!
+    const render = execs.find((a) => a.includes('bash') && a.includes('smbt-render'))!
     const psql = execs.find((a) => a.includes('psql') && a.includes('-f'))!
     expect(render).toBeDefined()
     expect(render).not.toContain('--no-acl') // the whole point: grants and revokes survive
-    expect(render).toEqual(expect.arrayContaining(['--no-owner', '--clean', '--if-exists', '-L']))
+    // The render shell runs pg_restore --single-transaction (one BEGIN/COMMIT, no per-blob ones).
+    expect(render.join(' ')).toContain('--single-transaction')
+    expect(render.join(' ')).toContain('--no-owner')
     expect(psql).toEqual(expect.arrayContaining(['-U', 'supabase_admin', '-f', '/tmp/smbt-restore.script.sql']))
     // Never the old direct restore (it would drop ACLs).
     expect(execs.some((a) => a.includes('pg_restore') && a.includes('-d'))).toBe(false)
@@ -489,8 +491,8 @@ describe('panel restore keeps privileges (constitution IV)', () => {
 
   it('a dump without ACL entries is rendered with --no-acl and still runs in the one-transaction script', async () => {
     const execs = await restoreWith(NO_ACL_LISTING)
-    const render = execs.find((a) => a.includes('pg_restore') && a.includes('-f'))!
-    expect(render).toEqual(expect.arrayContaining(['--no-owner', '--no-acl', '--clean', '--if-exists']))
+    const render = execs.find((a) => a.includes('bash') && a.includes('smbt-render'))!
+    expect(render).toContain('--no-acl')
     expect(execs.some((a) => a.includes('psql') && a.includes('-f'))).toBe(true)
     // Never a direct pg_restore into the database: its wipe could not share the transaction.
     expect(execs.some((a) => a.includes('pg_restore') && a.includes('-d'))).toBe(false)
@@ -504,7 +506,7 @@ describe('panel restore keeps privileges (constitution IV)', () => {
       if (args[0] === 'inspect') return { code: 0, stdout: 'POSTGRES_DB=supabase_multitenant\n' }
       if (args.includes('pg_restore') && args.includes('-l')) return { code: 0, stdout: FULL_LISTING }
       if (args.includes('psql') && args.includes('-tAc')) return { code: 0, stdout: '0\n' }
-      if (args.includes('pg_restore') && args.includes('-f')) return { code: 1, stderr: 'boom' }
+      if (args.includes('smbt-render')) return { code: 1, stderr: 'boom' }
       return { code: 0 }
     }
     h.calls = []

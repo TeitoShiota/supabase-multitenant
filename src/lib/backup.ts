@@ -29,6 +29,7 @@ import {
   explainRestoreFailure,
   listHasAclEntries,
   parseRoleNames,
+  RENDER_REPLAY_SH,
 } from './backup-restore-grants'
 import {
   OFFSITE_ABANDONED,
@@ -653,10 +654,12 @@ export async function createStorageBackup(project: {
 
   const stat = await fs.stat(filePath)
   const sha256 = await sha256File(filePath)
+  const plan = planOffsite()
   await prisma.projectBackup.update({
     where: { id: row.id },
-    data: { status: 'completed', sizeBytes: BigInt(stat.size), sha256, completedAt: new Date() },
+    data: { status: 'completed', sizeBytes: BigInt(stat.size), sha256, completedAt: new Date(), error: plan.mark },
   })
+  if (plan.target) startOffsiteCopy({ id: row.id, fileName, filePath, slug: project.slug, sidecars: false }, plan.target)
 
   return { id: row.id, fileName, sizeBytes: stat.size, sha256 }
 }
@@ -689,18 +692,26 @@ export async function importDatabaseBackup(
     await fs.rm(filePath, { force: true })
     throw error
   })
-  const row = await prisma.projectBackup.create({
-    data: {
-      projectId: project.id,
-      kind: 'database',
-      status: 'completed',
-      fileName,
-      filePath,
-      sizeBytes: BigInt(sizeBytes),
-      sha256,
-      completedAt: new Date(),
-    },
-  })
+  const plan = planOffsite()
+  const row = await prisma.projectBackup
+    .create({
+      data: {
+        projectId: project.id,
+        kind: 'database',
+        status: 'completed',
+        fileName,
+        filePath,
+        sizeBytes: BigInt(sizeBytes),
+        sha256,
+        completedAt: new Date(),
+        error: plan.mark,
+      },
+    })
+    .catch(async (error) => {
+      await fs.rm(filePath, { force: true })
+      throw error
+    })
+  if (plan.target) startOffsiteCopy({ id: row.id, fileName, filePath, slug: project.slug, sidecars: false }, plan.target)
   return { id: row.id, fileName, sizeBytes, sha256 }
 }
 
@@ -713,27 +724,38 @@ export async function importStorageBackup(
   const expected = parseSha256(options.sha256)
   const dir = backupDirectory(project.slug)
   await fs.mkdir(dir, { recursive: true })
-  const fileName = backupFileName(project.slug, 'storage', new Date())
-  const filePath = path.join(dir, fileName)
+  const { fileName, filePath } = await claimBackupFile(dir, project.slug, 'storage', new Date())
 
+  // The claimed placeholder is replaced by the verified upload, or removed when it is rejected.
   const { sizeBytes, sha256 } = await receiveDump(body, filePath, {
     maxBytes: options.maxBytes ?? DEFAULT_IMPORT_MAX_BYTES,
     expectedSha256: expected,
     isValidFormat: isGzipArchive,
     formatDescription: 'gzip archive (create it with `tar czf`)',
+  }).catch(async (error) => {
+    await fs.rm(filePath, { force: true })
+    throw error
   })
-  const row = await prisma.projectBackup.create({
-    data: {
-      projectId: project.id,
-      kind: 'storage',
-      status: 'completed',
-      fileName,
-      filePath,
-      sizeBytes: BigInt(sizeBytes),
-      sha256,
-      completedAt: new Date(),
-    },
-  })
+  const plan = planOffsite()
+  const row = await prisma.projectBackup
+    .create({
+      data: {
+        projectId: project.id,
+        kind: 'storage',
+        status: 'completed',
+        fileName,
+        filePath,
+        sizeBytes: BigInt(sizeBytes),
+        sha256,
+        completedAt: new Date(),
+        error: plan.mark,
+      },
+    })
+    .catch(async (error) => {
+      await fs.rm(filePath, { force: true })
+      throw error
+    })
+  if (plan.target) startOffsiteCopy({ id: row.id, fileName, filePath, slug: project.slug, sidecars: false }, plan.target)
   return { id: row.id, fileName, sizeBytes, sha256 }
 }
 
@@ -811,9 +833,12 @@ export async function restoreDatabaseBackup(
     )
     const cpScript = await run('docker', ['cp', hostScript, `${container}:${scriptInContainer}`])
     if (cpScript.code !== 0) throw new Error(`Could not hand the restore script to ${target.slug}: ${cpScript.stderr.slice(-300)}`)
+    // --single-transaction makes pg_restore write ONE BEGIN/COMMIT pair and no per-large-object
+    // transactions; RENDER_REPLAY_SH drops that pair, so nothing in the replay can end the script's
+    // own transaction (backup-restore-grants.ts).
     const render = await run('docker', [
-      'exec', container, 'pg_restore', '--no-owner', ...(withAcl ? [] : ['--no-acl']), '--clean', '--if-exists',
-      '-L', listInContainer, '-f', sqlInContainer, inContainer,
+      'exec', container, 'bash', '-c', RENDER_REPLAY_SH, 'smbt-render',
+      listInContainer, inContainer, sqlInContainer, ...(withAcl ? [] : ['--no-acl']),
     ])
     if (render.code !== 0) throw new Error(`pg_restore failed for ${target.slug}: ${render.stderr.slice(-600)}`)
     const restore = await run('docker', [

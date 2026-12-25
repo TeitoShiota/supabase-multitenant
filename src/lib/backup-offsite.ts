@@ -206,13 +206,12 @@ export async function retryOffsiteCopies(limit = 20, now: number = Date.now()): 
 
   const rows = await prisma.projectBackup.findMany({
     where: {
-      kind: 'database',
       status: 'completed',
       OR: [{ error: { startsWith: OFFSITE_PENDING } }, { error: { startsWith: OFFSITE_ERROR_PREFIX } }],
     },
     orderBy: { createdAt: 'asc' },
     take: CANDIDATE_WINDOW,
-    select: { id: true, fileName: true, filePath: true, project: { select: { slug: true } } },
+    select: { id: true, kind: true, fileName: true, filePath: true, project: { select: { slug: true } } },
   })
 
   const seen = new Set(rows.map((r) => r.id))
@@ -226,9 +225,11 @@ export async function retryOffsiteCopies(limit = 20, now: number = Date.now()): 
     const wait = attempts.get(row.id)
     if (wait && wait.notBefore > now) continue
     tried++
+    // Only a panel-made database dump has a roles file and manifest next to it.
     const sidecars =
-      !!(await fs.stat(manifestFilePath(row.filePath)).catch(() => null)) ||
-      !!(await fs.stat(rolesFilePath(row.filePath)).catch(() => null))
+      row.kind === 'database' &&
+      (!!(await fs.stat(manifestFilePath(row.filePath)).catch(() => null)) ||
+        !!(await fs.stat(rolesFilePath(row.filePath)).catch(() => null)))
     try {
       const result = await copyBackupOffsite(
         { id: row.id, fileName: row.fileName, filePath: row.filePath, slug: row.project.slug, sidecars },

@@ -45,7 +45,7 @@ creates a bare `NOLOGIN` stub for each role named in the backup's roles file tha
 never carries them), replaces the end users and storage rows, replays the dump, and sets default
 privileges. If any step fails the whole transaction rolls back and the project is as it was
 (before, the end users were wiped in a separate committed call and lost on every failed replay).
-A backup without a roles file (an upload) that names a role the target lacks fails with the role's
+A replay that holds psql meta-commands (`\connect`, `\!`, ...) or more than one transaction is refused before anything runs: only `\restrict`/`\unrestrict` are let through. A backup without a roles file (an upload) that names a role the target lacks fails with the role's
 name and "nothing was changed"; create the role and restore again.
 
 **Privileges survive the panel restore.** A dump that carries ACL entries (the default full dump) is
@@ -75,8 +75,8 @@ must be started with that setting pointing at the restored database.
 
 ### Off-box copy
 
-Set `BACKUP_OFFSITE_TARGET=rsync` (see `.env.example`) and every completed database backup is also
-copied to another host over SSH: dump and roles first, the manifest last. Host keys are always
+Set `BACKUP_OFFSITE_TARGET=rsync` (see `.env.example`) and every completed backup (database dumps, storage archives and uploaded dumps or archives) is also
+copied to another host over SSH: a dump's roles file and manifest travel with it (dump and roles first, manifest last). Host keys are always
 verified against the `known_hosts` file you name. The panel never passes `--delete`, `--inplace` or
 `--partial`: rsync writes a hidden temp file and renames it when complete, so a half-copied file never
 carries its final name on the target.

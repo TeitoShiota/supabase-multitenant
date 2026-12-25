@@ -90,18 +90,29 @@ export function parseRoleNames(rolesSql: string): string[] {
   return [...names]
 }
 
-/** A restore failure the person can act on, instead of a psql line number. */
+/**
+ * A restore failure the person can act on, instead of a psql line number.
+ *
+ * "Nothing was changed" is only true when the script ran in ONE transaction. psql warns when a
+ * statement of the replay ended it (`there is already a transaction in progress` after a BEGIN,
+ * `there is no transaction in progress` after a COMMIT); then earlier steps may be committed and
+ * the message must not promise otherwise.
+ */
 export function explainRestoreFailure(stderr: string, slug: string): string {
   const tail = stderr.slice(-600)
+  const broken = /there is (already a|no) transaction in progress/i.test(stderr)
+  const outcome = broken
+    ? 'The restore may be partly applied: check the project before using it.'
+    : 'Nothing was changed.'
   const missing = /role "([^"\n]{1,80})" does not exist/.exec(stderr)
   if (missing) {
     return (
       `pg_restore failed for ${slug}: the backup refers to the database role "${missing[1]}", which ${slug} ` +
-      `does not have, and the backup has no roles file that defines it. Nothing was changed. Create the role ` +
+      `does not have, and the backup has no roles file that defines it. ${outcome} Create the role ` +
       `in ${slug} and restore again. (${tail})`
     )
   }
-  return `pg_restore failed for ${slug}: ${tail} (nothing was changed)`
+  return `pg_restore failed for ${slug}: ${tail} (${outcome.toLowerCase()})`
 }
 
 const OBJECT_KIND = `CASE r.objtype
@@ -126,12 +137,66 @@ export interface RestoreScriptOptions {
   coveredSchemas?: string[]
 }
 
+/**
+ * A list of names as a SQL expression. The names come from the backup (restore list, roles file)
+ * and a name may hold `$` (legal in Postgres), so a literal inside a `DO $tag$ ... $tag$` block is
+ * safe only while no name contains `$tag$`. {@link pickDollarTag} guarantees that; the identifier
+ * check (no quotes, no whitespace, no backslash) is the second line.
+ */
 function textArray(names: string[], what: string): string {
   for (const n of names) {
     if (!SAFE_NAME.test(n)) throw new Error(`${what} name is not a plain identifier`)
   }
   return names.length === 0 ? 'ARRAY[]::text[]' : `ARRAY[${names.map((n) => `'${n}'`).join(', ')}]::text[]`
 }
+
+/**
+ * A dollar-quote tag that occurs in no name at all, so no name can contain `$tag$` (nor build it
+ * together with the quotes around it). `smbt` unless a name holds that text.
+ */
+export function pickDollarTag(names: string[]): string {
+  for (let i = 0; i < 1000; i++) {
+    const tag = i === 0 ? 'smbt' : `smbt${i}`
+    if (!names.some((n) => n.includes(tag))) return tag
+  }
+  throw new Error('no free dollar-quote tag')
+}
+
+/**
+ * Shell (run with `bash -c`, positional args: restore list, dump, output SQL) that renders the
+ * replay SQL so it can be included in the script's own transaction.
+ *
+ * `pg_restore --single-transaction -f` writes ONE `BEGIN;` in its header and ONE `COMMIT;` as the
+ * last statement, and nothing per large object. (Without --single-transaction it writes a
+ * BEGIN/COMMIT around every large object: the first COMMIT committed the role stubs and the wipe
+ * of the script, so a failed restore was half applied.) Both lines are dropped while streaming,
+ * so there is no second copy of a multi-GB file. The BEGIN is only looked for in the first 100
+ * lines and the COMMIT only counts when nothing but blank lines and comments follows it, so a row
+ * that reads `COMMIT;` inside COPY data is left alone (COPY blocks are tracked, so data is never
+ * judged as SQL). Outside COPY data an ALLOWLIST applies to psql meta-commands: only
+ * `\\restrict`/`\\unrestrict` (what pg_restore 17.6+ writes) pass; anything else (`\\connect`, `\\!`,
+ * `\\i`, `\\o`, ...) is refused. A render without the single-transaction shape is refused too: exit 3
+ * and nothing is replayed.
+ */
+export const RENDER_REPLAY_SH = `set -o pipefail
+list="$1"; dump="$2"; out="$3"; shift 3
+pg_restore --no-owner "$@" --clean --if-exists --single-transaction -L "$list" -f - "$dump" | awk '
+  function refuse(why) { print "smbt: " why > "/dev/stderr"; exit 3 }
+  inCopy { if ($0 == "\\\\.") inCopy = 0; print; next }
+  /^\\\\/ && $0 !~ /^\\\\(restrict|unrestrict) [A-Za-z0-9]+$/ { refuse("the restore SQL holds a psql meta-command") }
+  !seenBegin && NR <= 100 && $0 == "BEGIN;" { seenBegin = 1; next }
+  held {
+    if ($0 ~ /^[ \\t]*$/ || $0 ~ /^--/ || $0 ~ /^\\\\unrestrict /) { buf[++nb] = $0; next }
+    print "COMMIT;"; for (i = 1; i <= nb; i++) print buf[i]; nb = 0; held = 0
+  }
+  $0 == "COMMIT;" { held = 1; nb = 0; next }
+  /^COPY .* FROM stdin;$/ { inCopy = 1 }
+  { print }
+  END {
+    if (!seenBegin || !held) refuse("the restore SQL has no single transaction")
+    for (i = 1; i <= nb; i++) print buf[i]
+  }' > "$out"
+`
 
 /**
  * The script psql runs. `restoreSqlPath` is the SQL pg_restore wrote (`pg_restore -f`), inside the
@@ -144,10 +209,11 @@ export function buildRestoreScript(restoreSqlPath: string, options: RestoreScrip
   }
   const acl = options.acl ?? true
   const parts: string[] = ['\\set ON_ERROR_STOP on', 'BEGIN;']
+  const tag = pickDollarTag([...(options.roles ?? []), ...(options.coveredSchemas ?? [])])
 
   const roles = options.roles ?? []
   if (roles.length > 0) {
-    parts.push(`DO $smbt$
+    parts.push(`DO $${tag}$
 DECLARE n text;
 BEGIN
   FOREACH n IN ARRAY ${textArray(roles, 'role')} LOOP
@@ -156,7 +222,7 @@ BEGIN
     END IF;
   END LOOP;
 END
-$smbt$;`)
+$${tag}$;`)
   }
   if (options.wipeUsers) parts.push('TRUNCATE auth.users, auth.identities CASCADE;')
   if (options.wipeStorage) parts.push('TRUNCATE storage.buckets, storage.objects CASCADE;')
@@ -170,7 +236,7 @@ $smbt$;`)
          a.privilege_type, a.is_grantable
   FROM pg_default_acl d, LATERAL aclexplode(d.defaclacl) a
   WHERE a.grantee <> d.defaclrole AND d.defaclobjtype IN ('r', 'S', 'f', 'T', 'n');
-DO $smbt$
+DO $${tag}$
 DECLARE r record;
 BEGIN
   FOR r IN SELECT DISTINCT creator, ns, objtype, grantee FROM smbt_defacl LOOP
@@ -178,13 +244,13 @@ BEGIN
       || ' REVOKE ALL ON ' || ${OBJECT_KIND} || ' FROM ' || ${GRANTEE};
   END LOOP;
 END
-$smbt$;`)
+$${tag}$;`)
   }
 
   parts.push(`\\i ${restoreSqlPath}`)
 
   if (acl) {
-    parts.push(`DO $smbt$
+    parts.push(`DO $${tag}$
 DECLARE r record;
 BEGIN
   FOR r IN
@@ -206,7 +272,7 @@ BEGIN
       || CASE WHEN r.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END;
   END LOOP;
 END
-$smbt$;`)
+$${tag}$;`)
   }
 
   parts.push('COMMIT;')

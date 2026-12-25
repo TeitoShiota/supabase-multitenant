@@ -26,7 +26,7 @@ vi.mock('@/lib/db', () => ({
         const rows = [...h.rows.values()]
           .filter(
             (r) =>
-              r.kind === where.kind &&
+              (where.kind === undefined || r.kind === where.kind) &&
               r.status === where.status &&
               prefixes.some((p) => typeof r.error === 'string' && r.error.startsWith(p))
           )
@@ -66,17 +66,26 @@ let dir = ''
 const NAME = 'acme-1_database_20261224T130000Z.dump'
 let seq = 0
 
-async function addRow(error: string | null, opts: { files?: boolean; status?: string } = {}) {
+async function addRow(
+  error: string | null,
+  opts: { files?: boolean; status?: string; kind?: 'database' | 'storage' } = {}
+) {
   const id = `r${++seq}`
-  const fileName = `acme-1_database_${String(seq).padStart(4, '0')}.dump`
+  const kind = opts.kind ?? 'database'
+  const fileName =
+    kind === 'storage'
+      ? `acme-1_storage_${String(seq).padStart(4, '0')}.tar.gz`
+      : `acme-1_database_${String(seq).padStart(4, '0')}.dump`
   const filePath = path.join(dir, fileName)
   if (opts.files !== false) {
     await fs.writeFile(filePath, 'dump')
-    await fs.writeFile(`${filePath}.roles.sql`, 'roles')
-    await fs.writeFile(`${filePath}.sha256`, 'manifest')
+    if (kind === 'database') {
+      await fs.writeFile(`${filePath}.roles.sql`, 'roles')
+      await fs.writeFile(`${filePath}.sha256`, 'manifest')
+    }
   }
   h.rows.set(id, {
-    id, kind: 'database', status: opts.status ?? 'completed', error, fileName, filePath, createdAt: seq,
+    id, kind, status: opts.status ?? 'completed', error, fileName, filePath, createdAt: seq,
   })
   return id
 }
@@ -178,6 +187,29 @@ describe('state x event', () => {
     h.target = ok()
     expect(await retryOffsiteCopies()).toBe(1)
     expect(err(id)).toBeNull()
+  })
+
+  it('L a pending storage archive is retried and pushed alone (no roles file or manifest)', async () => {
+    const id = await addRow(OFFSITE_PENDING, { kind: 'storage' })
+    const pushes: string[][] = []
+    h.target = ok(pushes)
+    expect(await retryOffsiteCopies()).toBe(1)
+    expect(pushes).toEqual([[h.rows.get(id)!.fileName as string]])
+    expect(err(id)).toBeNull()
+  })
+
+  it('M a failed storage archive backs off like a database dump, and a database row beside it is unaffected', async () => {
+    const s = await addRow(`${OFFSITE_ERROR_PREFIX}: see the panel log`, { kind: 'storage' })
+    const d = await addRow(OFFSITE_PENDING)
+    h.target = down()
+    expect(await retryOffsiteCopies(20, 1000)).toBe(0)
+    expect(String(err(s))).toMatch(/^off-box copy failed/)
+    expect(String(err(d))).toMatch(/^off-box copy failed/)
+    const pushes: string[][] = []
+    h.target = ok(pushes)
+    expect(await retryOffsiteCopies(20, 1000 + 1000)).toBe(0) // both inside their backoff
+    expect(await retryOffsiteCopies(20, 1000 + 16 * 60_000)).toBe(2)
+    expect(pushes.map((p) => p.length).sort()).toEqual([1, 3])
   })
 
   it('J an abandoned row is never picked up again', async () => {
