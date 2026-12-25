@@ -31,6 +31,9 @@ import urllib.request
 PANEL_HOST = os.environ.get('SMT_ISOLATION_PANEL_HOST', 'panel.127-0-0-1.sslip.io')
 PANEL_PORT = int(os.environ.get('SMT_ISOLATION_PANEL_PORT', '3543'))
 PROBE_IMAGE = os.environ.get('SMT_ISOLATION_PROBE_IMAGE', 'postgres:16-alpine')
+DATA_DIR = ''   # the preview's data dir, set in main()
+# Compose services of every group (src/lib/service-groups.ts): all of them must be running when probed.
+EXPECTED_SERVICES = ('db', 'auth', 'rest', 'realtime', 'storage', 'imgproxy', 'functions', 'studio', 'meta')
 
 results: list[dict] = []
 secrets: set[str] = set()
@@ -71,16 +74,20 @@ def db_login_state(rc: int, output: str) -> str:
     return 'error'
 
 
-# Container runtime sockets: any of these gives root on the host.
-SOCKET_NAMES = ('docker.sock', 'containerd.sock', 'podman.sock', 'crio.sock', 'cri-dockerd.sock', 'dockershim.sock')
-# Host directories that contain those sockets: binding one of them, or any parent of one (up to /),
-# hands the container the socket under another name.
-SOCKET_DIRS = ('/var/run', '/run', '/var/lib/docker', '/var/lib/containerd', '/run/containerd', '/run/docker')
-# Host views that are the host itself (`/proc/1/root`, sysfs/cgroup control files).
-HOST_VIEWS = ('/proc', '/sys')
-# Capabilities that break the container boundary or let it read/alter host state it does not own.
-RISKY_CAPS = {'SYS_ADMIN', 'ALL', 'SYS_PTRACE', 'SYS_MODULE', 'SYS_RAWIO', 'SYS_BOOT', 'SYS_TIME', 'NET_ADMIN',
-              'DAC_READ_SEARCH', 'DAC_OVERRIDE', 'MAC_ADMIN', 'MAC_OVERRIDE', 'BPF', 'PERFMON', 'SYSLOG', 'SETFCAP'}
+# What a tenant container may have. Everything else is a finding: the classifier is an ALLOWLIST, so a
+# way of reaching the daemon, the runtime or the host that nobody has thought of yet is flagged by default
+# instead of being missed because its name is not on a list.
+#
+#   bind mount      source inside the tenant's own project dir (`<data>/projects/<slug>/docker/...`), nothing else
+#   volume          a `<slug>_*` volume of the local driver without options (options like o=bind,device=/var/run
+#                   turn a "volume" into a host directory), or an anonymous image volume (64 hex)
+#   tmpfs           anything
+#   everything else (devices, device cgroup rules, added capabilities, security options, runtime, host or
+#   joined namespaces, volumes-from, privileged, sysctls, cgroup parent) must be absent or the default.
+ANON_VOLUME = re.compile(r'[0-9a-f]{64}')
+DEFAULT_CAPS = {'CHOWN', 'DAC_OVERRIDE', 'FSETID', 'FOWNER', 'MKNOD', 'NET_RAW', 'SETGID', 'SETUID', 'SETFCAP',
+                'SETPCAP', 'NET_BIND_SERVICE', 'SYS_CHROOT', 'KILL', 'AUDIT_WRITE'}
+NO_NEW_PRIVS = re.compile(r'no-new-privileges(:|=)?(true|false)?$')
 
 
 def exec_state(rc: int) -> str:
@@ -96,35 +103,107 @@ def exec_state(rc: int) -> str:
     return 'cannot-run'
 
 
-def _host_path_exposes_socket(path: str) -> bool:
-    p = '/' + (path or '').strip().strip('/')
-    if any(n in p.rsplit('/', 1)[-1] for n in SOCKET_NAMES) or p == '/':
-        return True
-    if any(p == v or p.startswith(v + '/') for v in HOST_VIEWS):
-        return True
-    # The directory itself, or a parent of it (`/var` holds `/var/run`): both contain the socket.
-    return any(p == d or d.startswith(p + '/') for d in SOCKET_DIRS)
+def _norm(path: str) -> str | None:
+    """Absolute, `.`/`..`-free form of a path, or None when it is not absolute or climbs out of /."""
+    if not path or not path.startswith('/') or '\x00' in path:
+        return None
+    parts: list[str] = []
+    for seg in path.split('/'):
+        if seg in ('', '.'):
+            continue
+        if seg == '..':
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(seg)
+    return '/' + '/'.join(parts)
 
 
-def mounts_docker_sock(inspect: dict) -> list[str]:
-    """Every way a container can reach the Docker daemon, the container runtime, or the host.
+def _slug_of(inspect: dict, project_dir: str | None) -> str | None:
+    """The tenant's project slug: compose project label, else the given project dir, else the name prefix."""
+    labels = (inspect.get('Config') or {}).get('Labels') or {}
+    if labels.get('com.docker.compose.project'):
+        return labels['com.docker.compose.project']
+    if project_dir:
+        return project_dir.rstrip('/').split('/')[-2] if project_dir.rstrip('/').endswith('/docker') else None
+    name = (inspect.get('Name') or '').lstrip('/')
+    return name.split('-', 1)[0] if '-' in name else None
 
-    By class, not by file name: a socket under another name, a directory that contains one, the host
-    root, a TCP DOCKER_HOST, host namespaces, joined namespaces, capabilities and unconfined security
-    profiles all count. Returns one reason per finding (empty list = contained).
+
+def _project_root(inspect: dict, project_dir: str | None, slug: str | None) -> str | None:
+    """Where this tenant's bind mounts may come from. A caller that knows the data dir passes it; the
+    fallback derives `<base>/projects/<slug>/docker` from the container's own binds (only for unit tests)."""
+    if project_dir:
+        return _norm(project_dir)
+    if not slug:
+        return None
+    sources = [m.get('Source') or '' for m in inspect.get('Mounts') or [] if m.get('Type') in (None, 'bind')]
+    sources += [str(b).split(':', 1)[0] for b in (inspect.get('HostConfig') or {}).get('Binds') or []]
+    for raw in sources:
+        src = _norm(raw)
+        if src:
+            hit = re.match(rf'^(/(?:[^/]+/)*projects/{re.escape(slug)}/docker)(?:/|$)', src)
+            if hit:
+                return hit.group(1)
+    return None
+
+
+def _under(path: str | None, root: str | None) -> bool:
+    return bool(path and root and (path == root or path.startswith(root.rstrip('/') + '/')))
+
+
+def _volume_problem(name: str, slug: str | None, volume_info: dict | None) -> str | None:
+    """Why a named/anonymous volume is not a plain tenant volume (None = fine)."""
+    info = (volume_info or {}).get(name)
+    if info is not None:
+        if (info.get('Driver') or 'local') != 'local':
+            return f"volume {name} uses driver {info.get('Driver')}"
+        if info.get('Options'):
+            return f'volume {name} has options (a host directory in disguise)'
+    if ANON_VOLUME.fullmatch(name or ''):
+        return None
+    if slug and (name or '').startswith(slug + '_'):
+        return None
+    return f'volume {name or "?"} is not one of this tenant\'s own volumes'
+
+
+def mounts_docker_sock(inspect: dict, project_dir: str | None = None, volume_info: dict | None = None) -> list[str]:
+    """Why a tenant container is NOT contained (empty list = contained), by allowlist.
+
+    `project_dir` is the tenant's own `<data>/projects/<slug>/docker` when the caller knows it;
+    `volume_info` maps volume name -> `docker volume inspect` output so options/driver can be judged.
     """
     bad: list[str] = []
     host = inspect.get('HostConfig') or {}
+    slug = _slug_of(inspect, project_dir)
+    root = _project_root(inspect, project_dir, slug)
+
+    def check_bind(src: str, label: str) -> None:
+        if not _under(_norm(src), root):
+            bad.append(f'{label} {src}')
+
     for m in inspect.get('Mounts') or []:
-        src = m.get('Source') or ''
-        if m.get('Type') in (None, 'bind') and _host_path_exposes_socket(src):
-            bad.append(f"mount {src} -> {m.get('Destination')}")
-        elif any(n in (m.get('Destination') or '') for n in SOCKET_NAMES):
-            bad.append(f"mount {src} -> {m.get('Destination')}")
+        typ = m.get('Type') or 'bind'
+        src, dst = m.get('Source') or '', m.get('Destination')
+        if typ == 'bind':
+            check_bind(src, f'mount (outside the tenant project dir) {dst} <-')
+        elif typ == 'volume':
+            why = _volume_problem(m.get('Name') or '', slug, volume_info)
+            if why:
+                bad.append(f'mount {dst}: {why}')
+        elif typ != 'tmpfs':
+            bad.append(f'mount of type {typ} -> {dst}')
     for b in host.get('Binds') or []:
         src = str(b).split(':', 1)[0]
-        if src.startswith('/') and _host_path_exposes_socket(src):
-            bad.append(f'bind {b}')
+        if src.startswith('/'):
+            check_bind(src, 'bind (outside the tenant project dir)')
+        else:
+            why = _volume_problem(src, slug, volume_info)
+            if why:
+                bad.append(f'bind {b}: {why}')
+    if host.get('VolumesFrom'):
+        bad.append(f"volumes-from {host.get('VolumesFrom')}")
     for e in (inspect.get('Config') or {}).get('Env') or []:
         if e.upper().startswith(('DOCKER_HOST=', 'CONTAINER_HOST=', 'CONTAINERD_ADDRESS=')):
             bad.append(f"env {e.split('=', 1)[0]}")
@@ -138,14 +217,35 @@ def mounts_docker_sock(inspect: dict) -> list[str]:
         mode = host.get(key) or ''
         if mode.startswith('container:'):
             bad.append(f'{label} joined to another container ({mode})')
+    # Allowed values of the remaining mode fields; anything else is a finding, named or not.
+    for key, label, allowed in (('PidMode', 'pid', ('', 'private')), ('UsernsMode', 'userns', ('', 'private')),
+                                ('UTSMode', 'uts', ('', 'private')), ('CgroupnsMode', 'cgroupns', ('', 'private')),
+                                ('IpcMode', 'ipc', ('', 'private', 'shareable', 'none'))):
+        mode = host.get(key) or ''
+        if mode not in allowed and mode != 'host' and not mode.startswith('container:'):
+            bad.append(f'{label} mode {mode}')
+    net = host.get('NetworkMode') or ''
+    if net and net not in ('host',) and not net.startswith('container:') and not (slug and net.startswith(slug + '_')):
+        bad.append(f'network {net} is not the tenant network')
     for cap in host.get('CapAdd') or []:
-        if cap.upper().removeprefix('CAP_') in RISKY_CAPS:
+        # Adding one of Docker's default capabilities changes nothing; everything else is a finding.
+        if str(cap).upper().removeprefix('CAP_') not in DEFAULT_CAPS:
             bad.append(f'cap {cap}')
     for opt in host.get('SecurityOpt') or []:
-        if 'unconfined' in str(opt).lower().replace(' ', ''):
+        if not NO_NEW_PRIVS.fullmatch(str(opt).replace(' ', '').lower()):
             bad.append(f'security-opt {opt}')
     for d in host.get('Devices') or []:
         bad.append(f"device {d.get('PathOnHost')}")
+    for r in host.get('DeviceCgroupRules') or []:
+        bad.append(f'device cgroup rule {r}')
+    if host.get('DeviceRequests'):
+        bad.append('device requests')
+    if (host.get('Runtime') or 'runc') != 'runc':
+        bad.append(f"runtime {host.get('Runtime')}")
+    if host.get('Sysctls'):
+        bad.append('sysctls ' + ','.join(sorted(host['Sysctls'])))
+    if host.get('CgroupParent'):
+        bad.append(f"cgroup parent {host.get('CgroupParent')}")
     if host.get('MaskedPaths') == [] or host.get('ReadonlyPaths') == []:
         bad.append('masked/readonly kernel paths removed')
     return bad
@@ -192,13 +292,36 @@ def selftest() -> int:
     # ...and the ordinary things a Supabase tenant does must NOT be flagged (a check that flags
     # everything proves nothing either).
     ordinary = {
-        'named volume': {'Mounts': [{'Type': 'volume', 'Source': '/var/lib/docker/volumes/x/_data', 'Destination': '/var/lib/postgresql/data'}]},
-        'project bind': {'Mounts': [{'Type': 'bind', 'Source': '/srv/smt/p1/docker/volumes/db', 'Destination': '/docker-entrypoint-initdb.d'}]},
-        'project bind via Binds': {'HostConfig': {'Binds': ['/srv/smt/p1/docker/volumes/api/kong.yml:/home/kong/kong.yml:ro']}},
-        'bridge network': {'HostConfig': {'NetworkMode': 'p1_default', 'CapAdd': ['CHOWN'], 'SecurityOpt': ['no-new-privileges:true']}},
+        'named volume': {'Name': '/p1-db', 'Mounts': [{'Type': 'volume', 'Name': 'p1_db-config', 'Source': '/var/lib/docker/volumes/p1_db-config/_data', 'Destination': '/etc/postgresql-custom'}]},
+        'anonymous image volume': {'Name': '/p1-db', 'Mounts': [{'Type': 'volume', 'Name': 'a' * 64, 'Source': '/var/lib/docker/volumes/x/_data', 'Destination': '/var/lib/x'}]},
+        'project bind': {'Name': '/p1-db', 'Mounts': [{'Type': 'bind', 'Source': '/srv/smt/projects/p1/docker/volumes/db', 'Destination': '/docker-entrypoint-initdb.d'}]},
+        'project bind via Binds': {'Name': '/p1-kong', 'HostConfig': {'Binds': ['/srv/smt/projects/p1/docker/volumes/api/kong.yml:/home/kong/kong.yml:ro']}},
+        'bridge network': {'Name': '/p1-db', 'HostConfig': {'NetworkMode': 'p1_default', 'CapAdd': ['CHOWN'], 'SecurityOpt': ['no-new-privileges:true'], 'Runtime': 'runc'}},
         'ordinary env': {'Config': {'Env': ['POSTGRES_PORT=5432', 'API_URL=http://x']}},
         'empty': {},
     }
+    # The allowlist class: each of these hands the container the host or the daemon under no name a list knows.
+    more = {
+        'volume of the local driver with o=bind (host dir in disguise)': ({'Name': '/p1-db', 'Mounts': [{'Type': 'volume', 'Name': 'p1_sock', 'Destination': '/x'}]}, {'p1_sock': {'Driver': 'local', 'Options': {'o': 'bind', 'device': '/var/run'}}}),
+        'volume of another driver': ({'Name': '/p1-db', 'Mounts': [{'Type': 'volume', 'Name': 'p1_n', 'Destination': '/x'}]}, {'p1_n': {'Driver': 'nfs'}}),
+        'volume of another tenant': ({'Name': '/p1-db', 'Mounts': [{'Type': 'volume', 'Name': 'p2_data', 'Destination': '/x'}]}, None),
+        'bind outside the project dir (/dev)': ({'Name': '/p1-db', 'Mounts': [{'Type': 'bind', 'Source': '/dev', 'Destination': '/d'}]}, None),
+        'bind /etc': ({'Name': '/p1-db', 'Mounts': [{'Type': 'bind', 'Source': '/etc', 'Destination': '/d'}]}, None),
+        'bind /root': ({'Name': '/p1-db', 'Mounts': [{'Type': 'bind', 'Source': '/root', 'Destination': '/d'}]}, None),
+        'bind /var/lib/docker/containers': ({'Name': '/p1-db', 'Mounts': [{'Type': 'bind', 'Source': '/var/lib/docker/containers', 'Destination': '/d'}]}, None),
+        'Binds written /var/./run': ({'Name': '/p1-db', 'HostConfig': {'Binds': ['/var/./run:/r']}}, None),
+        'Binds climbing out of the project dir': ({'Name': '/p1-db', 'Mounts': [{'Type': 'bind', 'Source': '/srv/smt/projects/p1/docker/../../../../var/run', 'Destination': '/d'}]}, None),
+        'device cgroup rule': ({'HostConfig': {'DeviceCgroupRules': ['b *:* rwm']}}, None),
+        'SELinux label=disable': ({'HostConfig': {'SecurityOpt': ['label=disable']}}, None),
+        'custom runtime': ({'HostConfig': {'Runtime': 'sysbox-runc'}}, None),
+        'volumes-from another container': ({'HostConfig': {'VolumesFrom': ['panel']}}, None),
+        'network of another tenant': ({'Name': '/p1-db', 'HostConfig': {'NetworkMode': 'p2_default'}}, None),
+        'sysctl': ({'HostConfig': {'Sysctls': {'kernel.core_pattern': '|/x'}}}, None),
+        'unknown mount type': ({'Mounts': [{'Type': 'npipe', 'Source': 'x', 'Destination': '/d'}]}, None),
+        'unknown pid mode': ({'HostConfig': {'PidMode': 'weird'}}, None),
+    }
+    still_contained = [n for n, (i, v) in more.items() if not mounts_docker_sock(i, volume_info=v)]
+    assert not still_contained, f'allowlist misses: {still_contained}'
     flagged = {n: mounts_docker_sock(i) for n, i in ordinary.items() if mounts_docker_sock(i)}
     assert not flagged, f'ordinary tenant config flagged: {flagged}'
     # exec classifier: 126/127 = the probe could not run, never "absent"
@@ -281,6 +404,14 @@ def probe(network: str, script: str, env: dict[str, str] | None = None, timeout:
                   env=env, timeout=timeout)
 
 
+def running_services(slug: str) -> list[str]:
+    """Compose service names of the tenant's RUNNING containers (a container name does not carry it:
+    realtime is `realtime-dev.<slug>-realtime`)."""
+    rc, out = docker('ps', '--filter', f'label=com.docker.compose.project={slug}', '--format',
+                     '{{.Label "com.docker.compose.service"}}')
+    return [s for s in out.split() if rc == 0]
+
+
 def containers_of(slug: str) -> list[str]:
     rc, out = docker('ps', '-a', '--filter', f'label=com.docker.compose.project={slug}', '--format', '{{.Names}}')
     return [n for n in out.split() if rc == 0]
@@ -303,6 +434,23 @@ class Tenant:
         self.db_pw = self.anon = self.service = ''
         self.db_host = f'{slug}-db'
         self.db_port = '5432'
+
+
+def project_dir_of(t: 'Tenant') -> str | None:
+    """The tenant's own `<data>/projects/<slug>/docker` on the host (None when the data dir is unknown)."""
+    return os.path.join(DATA_DIR, 'projects', t.slug, 'docker') if DATA_DIR else None
+
+
+def enable_all_groups(panel: 'Panel', t: 'Tenant') -> bool:
+    """Turn on every optional service group the panel offers, as the preview smoke does."""
+    code, cat = panel.call('GET', f'/api/projects/{t.id}/services')
+    names = [g['name'] for g in ((cat or {}).get('groups') or []) if isinstance(g, dict) and g.get('name')]
+    if code != 200 or not names:
+        return record(f'tenant {t.key}: list service groups', False, f'HTTP {code}, {len(names)} groups')
+    code, body = panel.call('POST', f'/api/projects/{t.id}/services', {'groups': names}, timeout=1500)
+    started = (body or {}).get('started') or []
+    return record(f'tenant {t.key}: enable every service group ({", ".join(names)})',
+                  code == 200 and bool((body or {}).get('success')), f'HTTP {code}, started {len(started)}')
 
 
 def load_credentials(panel: Panel, t: Tenant) -> bool:
@@ -356,10 +504,16 @@ def run_checks(panel: Panel, A: Tenant, B: Tenant) -> None:
         foreign = rest_status(me.net, me, other.anon, 'auth', 9999, '/admin/users')
         record(f'{tag}: anon JWT refused by GoTrue admin', foreign in (401, 403), str(foreign))
 
-    # containers: no docker.sock, not privileged, no host namespaces
+    # containers: no docker.sock, not privileged, no host namespaces. Every optional service group is
+    # enabled first (see main), so the edge runtime that runs tenant code, realtime and storage are in
+    # this list; a group whose service never started is a failure, not a smaller list.
     for t in (A, B):
         names = containers_of(t.slug)
         record(f'tenant {t.key} has containers to inspect', len(names) >= 3, str(len(names)))
+        have = set(running_services(t.slug))
+        missing = [s for s in EXPECTED_SERVICES if s not in have]
+        record(f'tenant {t.key}: every service of every group is present ({", ".join(EXPECTED_SERVICES)})', not missing,
+               'missing: ' + ', '.join(missing) if missing else f'{len(have)} services')
         for n in names:
             rc, out = docker('inspect', n)
             try:
@@ -367,7 +521,15 @@ def run_checks(panel: Panel, A: Tenant, B: Tenant) -> None:
             except (ValueError, IndexError):
                 record(f'inspect {n}', False, 'no inspect output')
                 continue
-            bad = mounts_docker_sock(info)
+            vols = {}
+            for m in info.get('Mounts') or []:
+                if m.get('Type') == 'volume' and m.get('Name'):
+                    vrc, vout = docker('volume', 'inspect', m['Name'])
+                    try:
+                        vols[m['Name']] = json.loads(vout)[0]
+                    except (ValueError, IndexError):
+                        vols[m['Name']] = {'Driver': 'unknown', 'Options': {'unreadable': 'volume inspect failed'}}
+            bad = mounts_docker_sock(info, project_dir=project_dir_of(t), volume_info=vols)
             record(f'{n}: no runtime socket, host mount, host namespace, risky capability or unconfined profile', not bad, ', '.join(bad))
             # Belt and braces from the inside. `inspect` is authoritative (a socket can only get into a
             # container through a mount); this catches what inspect cannot show. Images without a shell
@@ -501,6 +663,8 @@ def main() -> int:
         print(f'SKIP: no preview at {data} (run scripts/ail-preview/preview.sh up first)')
         return 2
     secrets.add(pw)
+    global DATA_DIR
+    DATA_DIR = os.path.realpath(data)
 
     panel = Panel()
     email = os.environ.get('SMT_AIL_SMOKE_EMAIL', 'smoke@smt-ail.test')
@@ -520,6 +684,10 @@ def main() -> int:
             if not record(f'deploy tenant {key}', code == 200, f'HTTP {code}'):
                 return 1
             if not record(f'tenant {key} containers healthy', wait_running(t.slug)):
+                return 1
+            if not enable_all_groups(panel, t):
+                return 1
+            if not record(f'tenant {key} containers healthy with every service group on', wait_running(t.slug)):
                 return 1
             if not record(f'tenant {key} credentials readable by the platform admin', load_credentials(panel, t)):
                 return 1
