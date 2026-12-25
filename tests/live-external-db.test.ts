@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 
 import { defaultDeps, registerTenantOnPooler, syncExternalDb, unregisterTenantFromPooler, type PoolerDeps } from '../src/lib/external-db-apply'
 import { writeIssuedChainSync } from './helpers/cert-chain'
+import { CHAIN_CELLS, writeChainCellsSync } from './helpers/chain-cells'
 
 const live = process.env.SMT_LIVE === '1'
 const slug = 'live-1700000000001'
@@ -370,6 +371,51 @@ describe.skipIf(!live)('live pooler', () => {
         console.log('CLI-CHAIN-VERIFY-FULL', cf.status, `${cf.stdout}${cf.stderr}`.split(PW).join('<PW>').slice(-300))
         expect(cf.status).toBe(0)
       }
+      // Round 10: the chain check is OpenSSL's own verdict. Every accepted shape is served by the REAL
+      // pooler and verified by psql (verify-full) and, when asked for, the supabase CLI, trusting only
+      // the private root. `cross` keeps the self-signed root BEFORE its cross-signed copy: a client that
+      // trusts only the OLD root fails on it (OpenSSL takes the first matching issuer); `crossonly`
+      // leaves the self-signed root out, which is the order in which the cross-signed copy helps.
+      writeChainCellsSync(tlsDir, 'localhost')
+      const verifyWith = (rootFile: string) =>
+        sh('docker', ['run', '--rm', '--network', 'host', '-v', `${path.join(tlsDir, rootFile)}:/root.crt:ro`, '-e', `PGPASSWORD=${PW}`,
+          '-e', 'PGSSLMODE=verify-full', '-e', 'PGSSLROOTCERT=/root.crt', 'postgres:16-alpine',
+          'psql', '-h', 'localhost', '-p', '15432', '-U', `postgres.${slug}`, '-d', DB, '-tAc', 'select 1']).status
+      const cliWith = async (rootFile: string) => {
+        const dir4 = await fs.mkdtemp(path.join(os.tmpdir(), 'live-sbcell-'))
+        await fs.mkdir(path.join(dir4, 'supabase'), { recursive: true })
+        return spawnSync('npx', ['-y', 'supabase@2.122.1', 'migration', 'list', '--db-url',
+          `postgresql://postgres.${slug}:${PW}@localhost:15432/${DB}?sslmode=verify-full&sslrootcert=${path.join(tlsDir, rootFile)}`], {
+          cwd: dir4, encoding: 'utf8', timeout: 240_000, env: { ...process.env, SUPABASE_TELEMETRY_DISABLED: '1' },
+        }).status
+      }
+      const cellVerdicts: Record<string, { newRoot: number | null; oldRoot: number | null; cliNew?: number | null; cliOld?: number | null }> = {}
+      for (const cellName of CHAIN_CELLS) {
+        const registered = await registerTenantOnPooler(tenantArgs, withTls(cellName, `${cellName}.crt`))
+        console.log('CELL-REGISTER', cellName, registered.status)
+        expect(registered.status).not.toBe('error')
+        let v = verifyWith('root.pem')
+        for (let i = 0; i < 20 && v !== 0; i++) {
+          await new Promise((res) => setTimeout(res, 1500))
+          v = verifyWith('root.pem')
+        }
+        cellVerdicts[cellName] = { newRoot: v, oldRoot: verifyWith('oldroot.pem') }
+        if (process.env.SMT_LIVE_CLI === '1') {
+          cellVerdicts[cellName].cliNew = await cliWith('root.pem')
+          cellVerdicts[cellName].cliOld = await cliWith('oldroot.pem')
+        }
+        console.log('CELL-VERDICT', cellName, JSON.stringify(cellVerdicts[cellName]))
+        // a client that trusts the new private root accepts every shape the check accepts
+        expect(cellVerdicts[cellName].newRoot).toBe(0)
+        if (process.env.SMT_LIVE_CLI === '1') expect(cellVerdicts[cellName].cliNew).toBe(0)
+      }
+      // a client that trusts only the old root: only the file without the self-signed root works
+      expect(cellVerdicts.crossonly.oldRoot).toBe(0)
+      expect(cellVerdicts.cross.oldRoot).not.toBe(0)
+      if (process.env.SMT_LIVE_CLI === '1') {
+        expect(cellVerdicts.crossonly.cliOld).toBe(0)
+        expect(cellVerdicts.cross.cliOld).not.toBe(0)
+      }
       const goodId = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
       sh('docker', ['rm', '-f', 'live-port-blocker'])
       execFileSync('docker', ['run', '-d', '--name', 'live-port-blocker', '-p', '127.0.0.1:17777:7777', 'postgres:16-alpine', 'nc', '-lk', '-p', '7777'])
@@ -408,5 +454,5 @@ describe.skipIf(!live)('live pooler', () => {
       sh('docker', ['volume', 'rm', 'smbt-shared-pooler-pgdata'])
       await fs.rm(dir, { recursive: true, force: true })
     }
-  }, 300_000)
+  }, 1_800_000)
 })
