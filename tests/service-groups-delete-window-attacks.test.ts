@@ -21,6 +21,11 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/lib/compose-env', () => ({ composeEnv: async () => ({}) }))
+// The optional external database endpoint talks to real docker; these tests are about the project lock.
+vi.mock('@/lib/external-db-apply', () => ({
+  registerTenantOnPooler: async () => ({ status: 'disabled' }),
+  unregisterTenantFromPooler: async () => ({ status: 'disabled' }),
+}))
 vi.mock('@/lib/db', () => ({
   prisma: {
     project: {

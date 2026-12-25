@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server'
 import { getSessionUser } from '@/lib/auth'
 import { prisma } from '@/lib/db'
 import { syncExternalDb } from '@/lib/external-db-apply'
+import { projectLifecycleGuard } from '@/lib/external-db-guard'
 import { projectsForGateway } from '@/lib/tenant-gateway-apply'
 import { isSystemAdmin } from '@/lib/system-admin'
 
@@ -30,7 +31,12 @@ export async function POST() {
 
   try {
     const projects = await projectsForGateway()
-    const result = await syncExternalDb(projects.map((p) => ({ slug: p.slug, env: p.env })))
+    // A project being deleted is skipped, not re-registered: its relay would pin the network.
+    const result = await syncExternalDb(
+      projects.map((p) => ({ slug: p.slug, env: p.env })),
+      undefined,
+      projectLifecycleGuard()
+    )
     // Slugs and reasons only: the result never carries a password (the apply layer redacts it).
     return NextResponse.json(result)
   } catch (error) {

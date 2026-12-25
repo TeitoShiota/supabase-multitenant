@@ -388,8 +388,9 @@ describe('external database: class sweep (round 1)', () => {
       it('a delete with the feature off still removes the project\'s relay, so compose down can remove the network', async () => {
         await syncExternalDb([tenant('a-1')], deps)
         const r = await unregisterTenantFromPooler('a-1', { ...deps, env: {} })
-        expect(r.status).toBe('registered')
+        expect(r.status).toBe('disabled')
         expect(host.containers.has('a-1-xr')).toBe(false)
+        expect(host.containers.has('smbt-shared-pooler')).toBe(false)
       })
     })
 

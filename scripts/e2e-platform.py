@@ -252,17 +252,26 @@ def main() -> int:
             db_name = (creds.get('database') or {}).get('database') or 'supabase_multitenant'
             ext_env = dict(os.environ, PGPASSWORD=str(db_password or ''), PGSSLMODE='require')
 
-            def ext_psql(user: str, mode: str = 'require') -> tuple[int, str]:
+            def ext_psql(user: str, mode: str = 'require', sql: str = 'select count(*) from e2e_items') -> tuple[int, str]:
                 env = dict(ext_env, PGSSLMODE=mode)
                 r = subprocess.run(
                     ['docker', 'run', '--rm', '--network', 'host', '-e', 'PGPASSWORD', '-e', 'PGSSLMODE',
                      'postgres:16-alpine', 'psql', '-h', args.external_db_host, '-p', str(args.external_db_port),
-                     '-U', user, '-d', db_name, '-tAc', 'select count(*) from e2e_items'],
+                     '-U', user, '-d', db_name, '-v', 'ON_ERROR_STOP=1', '-tAc', sql],
                     capture_output=True, text=True, timeout=120, env=env)
                 return r.returncode, (r.stdout + r.stderr).strip()
 
             code, out = ext_psql(f'postgres.{project_slug}')
             record('external endpoint: psql over TLS reads the row', code == 0 and out == '1', out[:80] if code else '')
+            # What `supabase db push` does: create its bookkeeping schema and apply a migration, as the
+            # project's own `postgres` role. Refused with "permission denied for database" without the
+            # CREATE grant the panel gives at deploy.
+            code, out = ext_psql(
+                f'postgres.{project_slug}',
+                sql='create schema if not exists supabase_migrations; '
+                    'create table if not exists supabase_migrations.e2e_push(version text); '
+                    'create table if not exists public.e2e_pushed(i int)')
+            record('external endpoint: DDL as supabase db push does it (create schema and table)', code == 0, out[:120] if code else '')
             code, _out = ext_psql(f'postgres.{project_slug}', mode='disable')
             record('external endpoint: a plain (non-TLS) connection is refused', code != 0)
             code, _out = ext_psql('postgres')

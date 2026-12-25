@@ -81,3 +81,14 @@ describe('POST /api/external-db/sync (RBAC matrix)', () => {
     expect(syncExternalDb).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('POST /api/external-db/sync lifecycle guard', () => {
+  it('hands the sync a guard, so a project being deleted is skipped instead of re-registered', async () => {
+    getSessionUser.mockResolvedValue({ id: 'u1' })
+    findUnique.mockResolvedValue({ role: 'admin', disabled: false })
+    projectsForGateway.mockResolvedValue([{ slug: 'a-1', env: { POSTGRES_PASSWORD: 'pw' } }])
+    syncExternalDb.mockResolvedValue({ enabled: true, registered: [], unchanged: [], skipped: [], recreated: false })
+    await POST()
+    expect(typeof syncExternalDb.mock.calls.at(-1)?.[2]).toBe('function')
+  })
+})

@@ -192,10 +192,11 @@ describe('external-db-apply', () => {
   })
 
   describe('feature off', () => {
-    it('runs no docker command at all when EXTERNAL_DB_HOST is unset (register, sync)', async () => {
+    it('only looks (inspect, ps) when EXTERNAL_DB_HOST is unset and nothing was ever installed (register, sync)', async () => {
       const off = { ...deps, env: {} }
       expect(await registerTenantOnPooler(tenant(), off)).toEqual({ status: 'disabled' })
-      expect(host.calls).toHaveLength(0)
+      expect(host.calls.every((c) => ['inspect', 'ps'].includes(c.args[0]))).toBe(true)
+      host.calls.length = 0
       // A sync with the feature off only looks, and starts or changes nothing when nothing is there.
       expect((await syncExternalDb([tenant()], off)).enabled).toBe(false)
       expect(host.calls.every((c) => ['inspect', 'ps'].includes(c.args[0]))).toBe(true)

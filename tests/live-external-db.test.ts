@@ -5,6 +5,7 @@ import path from 'node:path'
 
 import { describe, expect, it } from 'vitest'
 
+import { ensurePublicSchemaGrants } from '../src/lib/tenant-schema-grants'
 import { defaultDeps, registerTenantOnPooler, syncExternalDb, unregisterTenantFromPooler, type PoolerDeps } from '../src/lib/external-db-apply'
 
 const live = process.env.SMT_LIVE === '1'
@@ -12,6 +13,9 @@ const slug = 'live-1700000000001'
 const PW = 'Pw-live-test-0123456789'
 // New projects keep their data here (project.ts), not in `postgres`: the URL the panel shows must land there.
 const DB = 'supabase_multitenant'
+// A real project database: the Supabase image, on the non-default port projects use (POSTGRES_PORT).
+const TENANT_IMAGE = 'supabase/postgres:17.6.1.136'
+const TENANT_PORT = '10123'
 
 function sh(cmd: string, args: string[]) {
   return spawnSync(cmd, args, { encoding: 'utf8' })
@@ -28,12 +32,24 @@ describe.skipIf(!live)('live pooler', () => {
     for (const c of [`${slug}-db`, 'live-1700000000002-db']) sh('docker', ['rm', '-f', c])
     try {
       sh('docker', ['network', 'create', `${slug}_default`])
-      execFileSync('docker', ['run', '-d', '--name', `${slug}-db`, '--network', `${slug}_default`, '-e', `POSTGRES_PASSWORD=${PW}`, '-e', `POSTGRES_DB=${DB}`, 'postgres:16-alpine'])
-      for (let i = 0; i < 30; i++) {
-        if (sh('docker', ['exec', `${slug}-db`, 'pg_isready', '-U', 'postgres']).status === 0) break
+      execFileSync('docker', ['run', '-d', '--name', `${slug}-db`, '--network', `${slug}_default`, '-e', `POSTGRES_PASSWORD=${PW}`, '-e', `POSTGRES_DB=${DB}`,
+        '-e', `PGPORT=${TENANT_PORT}`, '-e', `POSTGRES_PORT=${TENANT_PORT}`, '-e', `PGDATABASE=${DB}`, TENANT_IMAGE])
+      for (let i = 0; i < 90; i++) {
+        if (sh('docker', ['exec', `${slug}-db`, 'pg_isready', '-h', 'localhost', '-p', TENANT_PORT, '-U', 'postgres']).status === 0) break
         await new Promise((r) => setTimeout(r, 1000))
       }
-      const r = await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: '5432' } }, deps)
+      // The image restarts once while it initialises; wait until it answers a query as supabase_admin.
+      for (let i = 0; i < 60; i++) {
+        if (sh('docker', ['exec', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-tAc', 'select 1']).stdout.trim() === '1') break
+        await new Promise((r) => setTimeout(r, 1000))
+      }
+      // Precondition of the bug: a fresh project's `postgres` cannot create in its database.
+      const createBefore = sh('docker', ['exec', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-tAc', "select has_database_privilege('postgres', current_database(), 'CREATE')"])
+      console.log('CREATE-BEFORE', createBefore.stdout.trim())
+      expect(createBefore.stdout.trim()).toBe('f')
+      // What the panel's deploy does before it registers the tenant (project.ts): the `public` grants.
+      console.log('PUBLIC-GRANTS', JSON.stringify(await ensurePublicSchemaGrants(slug)))
+      const r = await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)
       console.log('REGISTER', JSON.stringify(r))
       expect(r.status).toBe('registered')
 
@@ -45,6 +61,15 @@ describe.skipIf(!live)('live pooler', () => {
         console.log('PSQL', port, ok.status, ok.stdout.trim(), ok.stderr.trim().slice(0, 200))
         expect(ok.status).toBe(0)
         expect(ok.stdout.trim().startsWith(`${DB}|`)).toBe(true)
+      }
+      // `supabase db push` creates its bookkeeping schema and then applies the migration: the same DDL,
+      // through both pooler modes, as the project's own `postgres` role (permission denied before the fix).
+      for (const [port, n] of [['15432', 1], ['16543', 2]] as const) {
+        const ddl = sh('docker', ['run', '--rm', '--network', 'host', '-e', `PGPASSWORD=${PW}`, '-e', 'PGSSLMODE=require', 'postgres:16-alpine',
+          'psql', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', port, '-U', `postgres.${slug}`, '-d', DB, '-tAc',
+          `create schema if not exists supabase_migrations; create table if not exists supabase_migrations.schema_migrations(version text primary key); create table public.push_${n}(i int); insert into supabase_migrations.schema_migrations values ('2026122400000${n}')`])
+        console.log('DDL', port, ddl.status, ddl.stderr.trim().slice(0, 200))
+        expect(ddl.status).toBe(0)
       }
       // The old default: `postgres` is a different, empty database. Writing a table into the real
       // one and reading it through the pooler proves the shown name reaches the project's data.
@@ -67,7 +92,7 @@ describe.skipIf(!live)('live pooler', () => {
       console.log('PLAIN', plain.status, plain.stderr.trim().slice(0, 200))
       expect(plain.status).not.toBe(0)
 
-      expect((await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW } }, deps)).status).toBe('unchanged')
+      expect((await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)).status).toBe('unchanged')
 
       // Class A (constitution I): what a container on the project's network can reach.
       const onNet = (net: string, script: string) =>
@@ -110,14 +135,14 @@ describe.skipIf(!live)('live pooler', () => {
       const slugB = 'live-1700000000002'
       const PWB = 'Pw-live-other-9876543210'
       sh('docker', ['network', 'create', `${slugB}_default`])
-      execFileSync('docker', ['run', '-d', '--name', `${slugB}-db`, '--network', `${slugB}_default`, '-e', `POSTGRES_PASSWORD=${PWB}`, '-e', `POSTGRES_DB=${DB}`, 'postgres:16-alpine'])
-      for (let i = 0; i < 30; i++) {
-        if (sh('docker', ['exec', `${slugB}-db`, 'pg_isready', '-U', 'postgres']).status === 0) break
+      execFileSync('docker', ['run', '-d', '--name', `${slugB}-db`, '--network', `${slugB}_default`, '-e', `POSTGRES_PASSWORD=${PWB}`, '-e', `POSTGRES_DB=${DB}`, TENANT_IMAGE])
+      for (let i = 0; i < 90; i++) {
+        if (sh('docker', ['exec', `${slugB}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-tAc', 'select 1']).stdout.trim() === '1') break
         await new Promise((r) => setTimeout(r, 1000))
       }
-      sh('docker', ['exec', `${slug}-db`, 'psql', '-U', 'postgres', '-d', DB, '-c', 'create table only_in_a(x int)'])
+      sh('docker', ['exec', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-d', DB, '-c', 'create table only_in_a(x int)'])
       expect((await registerTenantOnPooler({ slug: slugB, env: { POSTGRES_PASSWORD: PWB } }, deps)).status).toBe('registered')
-      expect((await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW } }, deps)).status).toBe('unchanged')
+      expect((await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)).status).toBe('unchanged')
       const tables = (user: string, pw: string) => {
         const r = psql(user, pw, '15432', 'require')
         return r
@@ -143,7 +168,7 @@ describe.skipIf(!live)('live pooler', () => {
       console.log('TLS-FILES', JSON.stringify(renewed))
       sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost',
         '-keyout', path.join(dir, 'tls', 'key.pem'), '-out', path.join(dir, 'tls', 'cert.pem')])
-      expect((await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW } }, deps)).status).not.toBe('error')
+      expect((await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)).status).not.toBe('error')
       const after = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
       expect(after).not.toBe(before)
       let bBack = 1
@@ -172,7 +197,7 @@ describe.skipIf(!live)('live pooler', () => {
       expect(gone.status).not.toBe(0)
 
       // Turning the feature off removes the pooler and un-publishes its ports.
-      await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW } }, deps)
+      await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps)
       const off = await syncExternalDb([], { ...deps, env: {} })
       console.log('OFF', JSON.stringify(off))
       expect(off.removed).toEqual(expect.arrayContaining(['smbt-shared-pooler', 'smbt-shared-pooler-db']))

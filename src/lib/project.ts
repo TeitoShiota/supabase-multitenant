@@ -822,7 +822,11 @@ export async function deployProject(projectId: string) {
     // POST /api/external-db/sync.
     try {
       const poolerEnv = await projectEnvMap(project.slug)
-      const pooled = await registerTenantOnPooler({ slug: project.slug, env: poolerEnv })
+      // Not while a delete owns the project: a relay created then would pin the network the delete
+      // is removing. The delete's own step 0 runs under the same lock and un-registers.
+      const pooled = await runUnlessDeleting(projectDir, () =>
+        registerTenantOnPooler({ slug: project.slug, env: poolerEnv })
+      )
       if (pooled.status === 'error') {
         console.warn(`External database endpoint for ${project.slug} not ready: ${pooled.detail}`)
       }

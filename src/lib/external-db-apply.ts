@@ -36,10 +36,18 @@ export const POOLER_CONTAINER = 'smbt-shared-pooler'
 export const POOLER_DB_CONTAINER = 'smbt-shared-pooler-db'
 export const POOLER_NETWORK = 'smbt-shared-pooler-net'
 export const POOLER_DB_VOLUME = 'smbt-shared-pooler-pgdata'
-export const POOLER_IMAGE = 'supabase/supavisor:2.10.6'
-export const POOLER_DB_IMAGE = 'postgres:16-alpine'
+/**
+ * All three images are pinned by digest: a tag can be re-pushed, and the relay in particular sits on
+ * every tenant network and sees the plaintext between the pooler and the database (constitution I).
+ * Bump the tag and the digest together, after reading the new image's changes.
+ */
+export const POOLER_IMAGE =
+  'supabase/supavisor:2.10.6@sha256:add87f574aa2d4b6de482c39b78c335496b6d6966ee1d678724dfa5856b1ad96'
+export const POOLER_DB_IMAGE =
+  'postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea'
 /** One tiny TCP relay per project: the only thing that sits on both the pooler's and the project's network. */
-export const RELAY_IMAGE = 'alpine/socat:1.8.0.3'
+export const RELAY_IMAGE =
+  'alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e'
 /** The port every relay listens on (the pooler's view of a project's database). */
 export const RELAY_PORT = 5432
 export const MANAGED_LABEL = 'smbt.managed'
@@ -326,6 +334,38 @@ export interface EnsureResult {
   jwtSecret: string
 }
 
+/**
+ * The metadata database's own environment file. It holds the one value the database uses (its
+ * password) and nothing else: the pooler's other secrets (vault key, API JWT secret, Erlang cookie)
+ * have no business in a container that only runs Postgres. Rewritten only when the content differs.
+ */
+async function ensureDbEnvFile(dir: string, password: string): Promise<string> {
+  const file = path.join(dir, 'pooler-db.env')
+  const want = `POSTGRES_PASSWORD=${password}\n`
+  const have = await fs.readFile(file, 'utf8').catch(() => '')
+  if (have !== want) {
+    const tmp = path.join(dir, `.pooler-db.env.${randomBytes(6).toString('hex')}`)
+    await fs.writeFile(tmp, want, { flag: 'wx', mode: 0o600 })
+    await fs.rename(tmp, file)
+  }
+  return file
+}
+
+/** The `docker run` for the pooler's metadata database, split at the image. Pure. */
+export function buildPoolerDbRunArgs(dir: string, dbEnvFile: string): { options: string[]; image: string[] } {
+  return {
+    options: [
+      'run', '-d', '--name', POOLER_DB_CONTAINER, '--restart', 'unless-stopped', '--network', POOLER_NETWORK,
+      '--label', `${MANAGED_LABEL}=pooler-db`, '--env-file', dbEnvFile,
+      ...NO_FORWARDING, ...NO_NEW_PRIVILEGES,
+      '-e', 'POSTGRES_USER=supavisor', '-e', 'POSTGRES_DB=_supabase',
+      '-v', `${POOLER_DB_VOLUME}:/var/lib/postgresql/data`,
+      '-v', `${path.join(dir, 'init')}:/docker-entrypoint-initdb.d:ro`,
+    ],
+    image: [POOLER_DB_IMAGE],
+  }
+}
+
 async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: PoolerDeps): Promise<EnsureResult> {
   const dir = sharedPoolerDir(deps)
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
@@ -339,6 +379,7 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
     ? await ensureSelfSigned(dir, config.host, deps)
     : { cert: config.tlsCertPath as string, key: config.tlsKeyPath as string }
   const envFile = path.join(dir, 'pooler.env')
+  const dbEnvFile = await ensureDbEnvFile(dir, secrets.POSTGRES_PASSWORD)
 
   const net = await deps.run('docker', ['network', 'inspect', POOLER_NETWORK])
   if (net.code !== 0) await mustDocker(deps, ['network', 'create', POOLER_NETWORK], 'docker network create')
@@ -348,17 +389,18 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
   if (db && !db.managed) {
     throw new Error(`A container named ${POOLER_DB_CONTAINER} exists that this panel did not create; refusing to touch it`)
   }
-  if (!db) {
+  // Its run arguments are fingerprinted like the pooler's, so an install that predates a
+  // hardening change gets a replacement container (the data lives in the volume and stays).
+  const dbBuilt = buildPoolerDbRunArgs(dir, dbEnvFile)
+  const dbFingerprint = fingerprintOf([dbBuilt, await contentHash(dbEnvFile)])
+  if (db && db.config !== dbFingerprint) {
+    await mustDocker(deps, ['rm', '-f', POOLER_DB_CONTAINER], 'removal of the outdated pooler metadata database')
+  }
+  if (!db || db.config !== dbFingerprint) {
     await ensureImage(POOLER_DB_IMAGE, deps)
     await mustDocker(
       deps,
-      [
-        'run', '-d', '--name', POOLER_DB_CONTAINER, '--restart', 'unless-stopped', '--network', POOLER_NETWORK,
-        ...NO_FORWARDING, '--label', `${MANAGED_LABEL}=pooler-db`, '--env-file', envFile, '-e', 'POSTGRES_USER=supavisor', '-e', 'POSTGRES_DB=_supabase',
-        '-v', `${POOLER_DB_VOLUME}:/var/lib/postgresql/data`,
-        '-v', `${path.join(dir, 'init')}:/docker-entrypoint-initdb.d:ro`,
-        POOLER_DB_IMAGE,
-      ],
+      [...dbBuilt.options, '--label', `${CONFIG_LABEL}=${dbFingerprint}`, ...dbBuilt.image],
       'start of the pooler metadata database'
     )
   } else if (!db.running) {
@@ -547,6 +589,29 @@ async function projectDatabase(slug: string, deps: PoolerDeps): Promise<string> 
   return databaseFromEnvLines(r.stdout.split('\n'))
 }
 
+/**
+ * Let the `postgres` role create schemas in the project's database. A project born with
+ * `POSTGRES_DB=supabase_multitenant` has that database created by an init script that gives
+ * `postgres` no CREATE on it, so `supabase db push` (which creates `supabase_migrations`) is
+ * refused with "permission denied for database". Reconciled here, like the other deploy-time
+ * grants, because this endpoint is what makes the client usable. Idempotent; the statement travels
+ * on stdin and the name is already restricted to `[A-Za-z0-9_]+`.
+ */
+async function ensureDatabaseCreate(slug: string, database: string, port: number, deps: PoolerDeps): Promise<void> {
+  if (!/^[A-Za-z0-9_]+$/.test(database)) throw new ExternalDbConfigError('Invalid database name')
+  const probe = `select has_database_privilege('postgres', '${database}', 'CREATE')`
+  const base = ['exec', '-i', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-p', String(port), '-d', database, '-v', 'ON_ERROR_STOP=1']
+  const have = await deps.run('docker', [...base, '-tA', '-f', '-'], { input: probe, timeoutMs: 30_000 })
+  if (have.code === 0 && have.stdout.trim() === 't') return
+  const fix = await deps.run('docker', [...base, '-f', '-'], {
+    input: `grant create on database "${database}" to postgres;\n`,
+    timeoutMs: 30_000,
+  })
+  if (fix.code !== 0) {
+    throw new Error(`could not let postgres create schemas in ${database}: ${fix.stderr.trim().slice(0, 160)}`)
+  }
+}
+
 async function registerOne(
   tenant: TenantDatabase,
   ctx: { jwtSecret: string; dir: string },
@@ -558,13 +623,16 @@ async function registerOne(
   const portText = env.POSTGRES_PORT ?? '5432'
   try {
     if (!/^[0-9]{1,5}$/.test(portText)) throw new ExternalDbConfigError('Invalid database port')
+    const database = await projectDatabase(slug, deps)
     const registration = buildTenantRegistration({
       slug,
       dbHost: relayHost(slug),
       dbPort: RELAY_PORT,
-      database: await projectDatabase(slug, deps),
+      database,
       password,
     })
+    // `supabase db push` must work through this endpoint, not only `select 1`.
+    await ensureDatabaseCreate(slug, database, Number(portText), deps)
 
     // The relay joins the project's network; the pooler never does.
     await ensureRelay(slug, Number(portText), deps)
@@ -591,6 +659,21 @@ async function registerOne(
   }
 }
 
+/**
+ * The feature is switched off (EXTERNAL_DB_HOST unset): remove whatever an earlier run left, so \"off\"
+ * means no published port and no relay on a tenant network, whichever call notices first. With
+ * nothing installed this only looks (docker inspect / ps). It never throws and reports `disabled`.
+ */
+async function switchOff(deps: PoolerDeps): Promise<PoolerTenantResult> {
+  try {
+    const off = await serialised(() => disableExternalDb(deps))
+    for (const f of off.failed) console.warn(`External database: could not remove ${f.name}: ${f.detail}`)
+  } catch (error) {
+    console.warn('External database: switching off failed:', error instanceof Error ? error.message : error)
+  }
+  return { status: 'disabled' }
+}
+
 function describeConfigError(error: unknown): PoolerTenantResult {
   return { status: 'error', detail: error instanceof Error ? error.message : String(error) }
 }
@@ -609,7 +692,7 @@ export async function registerTenantOnPooler(
   } catch (error) {
     return describeConfigError(error)
   }
-  if (!config) return { status: 'disabled' }
+  if (!config) return switchOff(deps)
   if (!isValidTenantSlug(tenant.slug)) return { status: 'error', detail: SLUG_RULE }
   try {
     const ensured = await ensureSharedPooler(config, deps)
@@ -627,6 +710,14 @@ export async function registerTenantOnPooler(
 export async function unregisterTenantFromPooler(slug: string, deps: PoolerDeps = defaultDeps): Promise<PoolerTenantResult> {
   if (!isValidTenantSlug(slug)) return { status: 'error', detail: SLUG_RULE }
   try {
+    // Switched off: take the whole feature down (this project's relay included).
+    let configured = true
+    try {
+      configured = loadExternalDbConfig(deps.env) !== null
+    } catch {
+      // A broken value is not "off": fall through and release only this project.
+    }
+    if (!configured) return await switchOff(deps)
     const pooler = await inspect(POOLER_CONTAINER, 'pooler', deps)
     const relay = await inspect(relayHost(slug), 'relay', deps)
     if (!pooler?.managed && !relay?.managed) return { status: 'disabled' }
@@ -689,6 +780,12 @@ async function disableExternalDb(
   return { removed, failed }
 }
 
+/**
+ * Runs one tenant's registration under the owner of that tenant's lifecycle (the panel passes
+ * `runUnlessDeleting` for the project's folder). The default runs it directly.
+ */
+export type TenantGuard = <T>(slug: string, fn: () => Promise<T>) => Promise<T>
+
 export interface ExternalDbSyncResult {
   enabled: boolean
   registered: string[]
@@ -705,7 +802,8 @@ export interface ExternalDbSyncResult {
  */
 export async function syncExternalDb(
   projects: TenantDatabase[],
-  deps: PoolerDeps = defaultDeps
+  deps: PoolerDeps = defaultDeps,
+  guard: TenantGuard = (_slug, fn) => fn()
 ): Promise<ExternalDbSyncResult> {
   const result: ExternalDbSyncResult = { enabled: false, registered: [], unchanged: [], skipped: [], recreated: false, removed: [] }
   const config = loadExternalDbConfig(deps.env)
@@ -720,7 +818,14 @@ export async function syncExternalDb(
   result.recreated = ensured.recreated
   const dir = sharedPoolerDir(deps)
   for (const project of projects) {
-    const outcome = await registerOne(project, { jwtSecret: ensured.jwtSecret, dir }, deps)
+    // The guard refuses a project whose delete is running (or ran while this call queued): a relay
+    // created then would sit on the network the delete is removing and pin it.
+    let outcome: PoolerTenantResult
+    try {
+      outcome = await guard(project.slug, () => registerOne(project, { jwtSecret: ensured.jwtSecret, dir }, deps))
+    } catch (error) {
+      outcome = { status: 'error', detail: error instanceof Error ? error.message : String(error) }
+    }
     if (outcome.status === 'registered') result.registered.push(project.slug)
     else if (outcome.status === 'unchanged') result.unchanged.push(project.slug)
     else result.skipped.push({ slug: project.slug, detail: outcome.status === 'error' ? outcome.detail : outcome.status })
