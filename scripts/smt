@@ -77,7 +77,7 @@ up() {
     -e APP_NAME="Supabase Multitenant" \
     -e APP_URL="http://localhost:${PORT}" \
     -e DATA_PATH="${DATA_PATH}" \
-    -v "${DATA_PATH}:${DATA_PATH}" \
+    -v "${DATA_PATH}:${DATA_PATH}:rslave" \
     -v /var/run/docker.sock:/var/run/docker.sock \
     "$IMAGE" >/dev/null
 

@@ -362,7 +362,7 @@ services:
       - APP_NAME=${APP_NAME:-Supabase Multitenant}
       - APP_URL=${APP_URL:-http://localhost:3000}
     volumes:
-      - ${DATA_PATH}:${DATA_PATH}
+      - ${DATA_PATH}:${DATA_PATH}:rslave
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - supabase-multitenant-network

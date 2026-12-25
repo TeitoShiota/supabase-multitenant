@@ -41,7 +41,7 @@ services:
     volumes:
       # Same path inside and outside: the panel writes project files here, but `docker compose` runs
       # on the host through the socket, so the host must see the identical path.
-      - /data:/data
+      - /data:/data:rslave
       - /var/run/docker.sock:/var/run/docker.sock
     labels:
       - traefik.enable=true

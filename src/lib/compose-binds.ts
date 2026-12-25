@@ -26,6 +26,8 @@
  *  - recursion: `o: bind` and `bind.recursive` not in {enabled, readonly, writable} do NOT carry a host
  *    mount below the source into the service, although the panel's own same-path bind does: any own
  *    mount below such a source is refused. `rbind` and the recursive values carry it, so it is probed.
+ *  - `services.*.volumes_from`: only `<service of this file>[:ro|:rw]` is known (its mounts are probed
+ *    as that service's own); `container:<x>` and anything else is refused.
  *  - allow-lists (an unknown member is refused, never skipped): service mount types {bind, volume,
  *    tmpfs, image, npipe}; volume drivers of mounted volumes {local}; recursive values (above).
  *  - `tmpfs`, `image`, anonymous volumes: not host paths, nothing to probe.
@@ -173,6 +175,33 @@ export function unknownMountTypes(config: unknown): string[] {
         continue
       }
       if (typeof v.type !== 'string' || !KNOWN_MOUNT_TYPES.has(v.type)) out.push(`${name}: type ${JSON.stringify(v.type)}`)
+    }
+  }
+  return out
+}
+
+/**
+ * `services.*.volumes_from` entries the check cannot vouch for, as `service: entry`. A `container:<x>`
+ * entry gives the service every mount of a container outside the project, which can bind any host path
+ * (including a bind source the panel writes into), and nothing here probes it. The only known member is
+ * `<service of this file>[:ro|:rw]`: that service's own mounts are in the same config and probed. Any
+ * other entry, and a `volumes_from` that is not a list of strings, is refused instead of skipped.
+ */
+export function volumesFromRefusals(config: unknown): string[] {
+  const out: string[] = []
+  if (!isRecord(config) || !isRecord(config.services)) return out
+  const names = new Set(Object.keys(config.services))
+  for (const [name, service] of Object.entries(config.services)) {
+    if (!isRecord(service) || !('volumes_from' in service)) continue
+    const list = service.volumes_from
+    if (!Array.isArray(list)) {
+      out.push(`${name}: volumes_from that is not a list`)
+      continue
+    }
+    for (const entry of list) {
+      const m = typeof entry === 'string' ? /^([^:]+)(?::(?:ro|rw))?$/.exec(entry) : null
+      if (m && names.has(m[1])) continue
+      out.push(`${name}: volumes_from ${JSON.stringify(entry)} (mounts of anything but a service of this file are not checked)`)
     }
   }
   return out
@@ -538,7 +567,8 @@ export async function assertComposeBinds(dockerDir: string, env: NodeJS.ProcessE
   }
   const plan = planBindChecks(sources, roots, ownMounts, nonRecursive)
   const dirs = plan.dirs
-  const refusals = [...unknownMountTypes(config).map((t) => `${t} (a mount type this check does not know)`),
+  const refusals = [...volumesFromRefusals(config).map((t) => `${t}`),
+    ...unknownMountTypes(config).map((t) => `${t} (a mount type this check does not know)`),
     ...unknownVolumeDrivers(config).map((t) => `${t} (a volume driver this check does not know)`),
     ...volumeState.refusals, ...plan.refusals]
   if (refusals.length > 0) {

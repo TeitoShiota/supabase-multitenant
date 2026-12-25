@@ -232,7 +232,7 @@ services:
       - APP_NAME=${APP_NAME}
       - APP_URL=${APP_URL}
     volumes:
-      - ${DATA_PATH}:${DATA_PATH}
+      - ${DATA_PATH}:${DATA_PATH}:rslave
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - supabase-multitenant-network
