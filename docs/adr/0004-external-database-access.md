@@ -102,6 +102,20 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   tenant logins are unreadable: the panel logs that once, and the tenant markers are keyed by the
   vault key, so every tenant is registered again by its next deploy or by the sync route. For a
   clean reset switch the feature off and `docker volume rm smbt-shared-pooler-pgdata`.
+- **The panel's view and the pooler's state are two things that are restored separately.**
+  `pooler.env` and the tenant markers (under `DATA_PATH`), the tenant rows and the pooler's
+  migrations (the volume), and the certificate the pooler serves can each be restored, lost or
+  recreated without the others. The volume therefore carries one small record, `smbt.state` (a random
+  identity plus a one-way check value of the vault key, never the key). Every ensure compares it with
+  the `pooler.env` in use. A record that is missing (an emptied or new volume) or was written under
+  another key (an older `pooler.env` came back) gets a new identity, and the tenant markers are keyed
+  by that identity, so none of them counts as "unchanged" and each tenant is registered again. The
+  record is written only after the pooler is healthy, so a failed step is found again by the next
+  call. The pooler migrates only when it starts: a volume found without its tables gets the pooler
+  restarted once. Operator TLS files are read, parsed and checked as a pair before anything is
+  replaced; their links are resolved once and the resolved path is the one that is mounted, so a
+  renewal that is half done is refused (named paths, no file content in the message) and the working
+  pooler keeps running. A dangling link, a link loop, a directory and an encrypted key are refused too.
 - One more shared container (~250 MiB idle, see `docs/reference/service-footprint.md`) when the
   feature is on, instead of one per project.
 - The SNI route stays open as a later addition for clients that can use it; nothing here blocks it.

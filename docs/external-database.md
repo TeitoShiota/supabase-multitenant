@@ -68,4 +68,11 @@ would cut live connections.
   panel realigns the metadata role's password and logs that the other projects must be registered
   again (their next deploy, or `POST /api/external-db/sync`). To start from nothing, switch the
   feature off and run `docker volume rm smbt-shared-pooler-pgdata`.
+- Restoring `pooler.env` from an older backup, recreating the metadata volume, or renewing the
+  certificate are all safe: the panel notices that the stored state no longer matches (it keeps an
+  identity record in the volume), registers every project again on the next deploy or
+  `POST /api/external-db/sync`, and restarts the pooler once if its tables are gone. A certificate
+  and key that do not belong together, an encrypted key, a dangling link or a directory are refused
+  with the path named, and the running pooler is left alone. Links are followed once and the
+  resolved files are the ones mounted.
 - A project whose registration fails is skipped and reported by the sync; the others carry on.
