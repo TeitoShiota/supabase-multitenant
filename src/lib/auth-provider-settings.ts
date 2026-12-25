@@ -24,7 +24,7 @@ import {
 import { effectiveServiceEnv } from '@/lib/compose-config'
 import { prisma } from '@/lib/db'
 import { mergeEnvFile } from '@/lib/env-file'
-import { writeSecretFile } from '@/lib/secret-file'
+import { writeFileAtomic, writeSecretFile } from '@/lib/secret-file'
 import { getProjectsBasePath } from '@/lib/paths'
 import { ServiceGroupError, projectIsUp, recreateServices, runUnlessDeleting } from '@/lib/service-groups'
 
@@ -154,26 +154,74 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
 
   const entries = providerEnvEntries(input, apiUrl)
 
-  // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
-  for (const [key, value] of Object.entries(entries)) {
-    if (value === null) continue
-    await prisma.projectEnvVar.upsert({
-      where: { projectId_key: { projectId, key } },
-      update: { value },
-      create: { projectId, key, value },
-    })
+  // Files first, in one order, each replaced atomically: compose, then .env, then the records. A step
+  // that fails puts back the files already written (and says so only when that worked), so a save is
+  // never reported, or auth recreated, from files that did not land.
+  const composePath = path.join(dockerDir, 'docker-compose.yml')
+  const envPath = path.join(dockerDir, '.env')
+  const originalCompose = await readOptional(composePath).catch(() => null)
+  const originalEnv = await readOptional(envPath).catch(() => null)
+  let composeWritten = false
+  let envWritten = false
+  const restoreFiles = async (): Promise<boolean> => {
+    let ok = true
+    if (composeWritten && originalCompose !== null) {
+      await writeFileAtomic(composePath, originalCompose).catch(() => {
+        ok = false
+      })
+    }
+    if (envWritten) {
+      const back =
+        originalEnv === null ? fs.rm(envPath, { force: true }) : writeSecretFile(envPath, originalEnv)
+      await back.catch(() => {
+        ok = false
+      })
+    }
+    return ok
+  }
+  const failed = async (what: string, err: unknown): Promise<Refused> => {
+    console.error(`Provider save: cannot write ${what}`, (err as NodeJS.ErrnoException)?.code ?? 'error')
+    const back = await restoreFiles()
+    return {
+      ok: false,
+      status: 500,
+      error: back
+        ? `Could not update the project's ${what}; the project's files were put back.`
+        : `Could not update the project's ${what}, and the project's docker-compose.yml and .env may now differ from before; check them.`,
+    }
   }
 
-  await mergeEnvFile(path.join(dockerDir, '.env'), entries)
-
   // A project made before this feature has an auth service that would drop these variables.
-  const composePath = path.join(dockerDir, 'docker-compose.yml')
+  if (originalCompose !== null) {
+    const ensured = ensureAuthProviderEnv(originalCompose)
+    if (ensured !== originalCompose) {
+      try {
+        await writeFileAtomic(composePath, ensured)
+        composeWritten = true
+      } catch (err) {
+        return failed('docker-compose.yml', err)
+      }
+    }
+  }
   try {
-    const compose = await fs.readFile(composePath, 'utf8')
-    const ensured = ensureAuthProviderEnv(compose)
-    if (ensured !== compose) await fs.writeFile(composePath, ensured)
-  } catch {
-    // No compose on disk: the recreate below finds no auth service and reports that.
+    await mergeEnvFile(envPath, entries)
+    envWritten = true
+  } catch (err) {
+    return failed('.env', err)
+  }
+
+  // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
+  try {
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === null) continue
+      await prisma.projectEnvVar.upsert({
+        where: { projectId_key: { projectId, key } },
+        update: { value },
+        create: { projectId, key, value },
+      })
+    }
+  } catch (err) {
+    return failed('settings record', err)
   }
 
   // Only the auth container is recreated; the database and the API stay up.
@@ -436,9 +484,11 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
     const originalCompose = compose === null ? null : crlf ? compose.replace(/\n/g, '\r\n') : compose
     // What this save wrote into .env, so a restore can tell its own lines from a concurrent change.
     let writtenEnv: string | null = null
-    const restore = async () => {
+    let envFailed = false
+    const restore = async (): Promise<boolean> => {
       try {
-        if (originalCompose !== null && ensured !== compose) await fs.writeFile(composePath, originalCompose)
+        if (originalCompose !== null && ensured !== compose) await writeFileAtomic(composePath, originalCompose)
+        if (envFailed) return true // the atomic .env write did not land: .env is as it was
         const current = await readOptional(envPath)
         if (current === writtenEnv) {
           // Nobody touched .env since this save: put it back byte for byte.
@@ -455,13 +505,16 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
           }
           await mergeEnvFile(envPath, back)
         }
+        return true
       } catch (err) {
         console.error('MFA save: cannot restore the project files', (err as NodeJS.ErrnoException).code)
+        return false
       }
     }
+    const notRestored = " The project's docker-compose.yml and .env may now differ from before; check them."
     if (compose !== null && ensured !== compose) {
       try {
-        await fs.writeFile(composePath, crlf ? (ensured as string).replace(/\n/g, '\r\n') : (ensured as string))
+        await writeFileAtomic(composePath, crlf ? (ensured as string).replace(/\n/g, '\r\n') : (ensured as string))
       } catch (err) {
         // Permissions or a full disk: auth would still drop the variables, so this is not a success.
         console.error('MFA save: cannot write docker-compose.yml', (err as NodeJS.ErrnoException).code)
@@ -473,8 +526,13 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
       writtenEnv = await readOptional(envPath)
     } catch (err) {
       console.error('MFA save: cannot write .env', (err as NodeJS.ErrnoException).code)
-      await restore()
-      return { ok: false, status: 500, error: "Could not update the project's .env" } as const
+      envFailed = true
+      const back = await restore()
+      return {
+        ok: false,
+        status: 500,
+        error: back ? "Could not update the project's .env; the project's files were put back." : `Could not update the project's .env.${notRestored}`,
+      } as const
     }
 
     // Post-condition, with compose as the source of truth: what it now renders for auth must be what
@@ -489,11 +547,11 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
       got = viewFromRendered(rendered)
     } else if (running) {
       // Compose answered before the write and not after it: the file no longer renders. Undo.
-      await restore()
+      const back = await restore()
       return {
         ok: false,
         status: 409,
-        error: "Compose cannot render this project's auth service after the change, so nothing was changed. Check the project's compose files.",
+        error: `Compose cannot render this project's auth service after the change${back ? ', so nothing was changed' : ''}. Check the project's compose files.${back ? '' : notRestored}`,
       } as const
     } else {
       // Compose cannot be asked (docker missing, timeout): fail closed on the panel's own reading of the
@@ -511,11 +569,11 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
       }
     }
     if (bad.length > 0 || (got.totpEnrollEnabled && !got.totpVerifyEnabled)) {
-      await restore()
+      const back = await restore()
       return {
         ok: false,
         status: 409,
-        error: `Compose would run auth with a different ${bad.join(', ') || 'TOTP verification'} than intended, so nothing was changed. Check this project's compose files and .env for a leftover GOTRUE_MFA_* or MFA_* value.`,
+        error: `Compose would run auth with a different ${bad.join(', ') || 'TOTP verification'} than intended${back ? ', so nothing was changed' : ''}. Check this project's compose files and .env for a leftover GOTRUE_MFA_* or MFA_* value.${back ? '' : notRestored}`,
       } as const
     }
 
@@ -532,8 +590,12 @@ async function applyMfa(projectId: string, body: unknown, dockerDir: string): Pr
       // The files are written and auth is not recreated from them: put them back, so the project is
       // not left with settings on disk that nothing runs.
       console.error('MFA save: cannot write the settings record', err instanceof Error ? err.name : 'error')
-      await restore()
-      return { ok: false, status: 500, error: "Could not record the settings; the project's files were put back." } as const
+      const back = await restore()
+      return {
+        ok: false,
+        status: 500,
+        error: back ? "Could not record the settings; the project's files were put back." : `Could not record the settings.${notRestored}`,
+      } as const
     }
 
     const recreated = await recreateServices(dockerDir, ['auth'], undefined, { alreadyLocked: true })
