@@ -239,6 +239,66 @@ describe.skipIf(!live)('live pooler', () => {
         console.log('LOST-ENV-PSQL', u, r.status)
         expect(r.status).toBe(0)
       }
+
+      // Finding L1: an OLDER pooler.env comes back from a DATA_PATH backup while the volume holds rows
+      // written under the newer key. Markers from the backup must not make the tenants "unchanged".
+      const backup = await fs.mkdtemp(path.join(os.tmpdir(), 'live-pooler-backup-'))
+      await fs.cp(dir, backup, { recursive: true }) // backup: key K1 + its markers
+      await fs.rm(path.join(dir, 'pooler.env'))
+      await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, deps) // K2, rows rewritten under K2
+      await registerTenantOnPooler({ slug: slugB, env: { POSTGRES_PASSWORD: PWB } }, deps)
+      await fs.cp(path.join(backup, 'pooler.env'), path.join(dir, 'pooler.env')) // restore K1
+      await fs.rm(path.join(dir, 'tenants'), { recursive: true, force: true })
+      await fs.cp(path.join(backup, 'tenants'), path.join(dir, 'tenants'), { recursive: true }) // markers from K1 time
+      const restored = await syncExternalDb(
+        [{ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, { slug: slugB, env: { POSTGRES_PASSWORD: PWB } }],
+        deps
+      )
+      console.log('RESTORED-OLD-ENV', JSON.stringify(restored))
+      expect(restored.unchanged).toEqual([])
+      for (const [u, p] of [[`postgres.${slug}`, PW], [`postgres.${slugB}`, PWB]]) {
+        let r = psql(u, p, '15432', 'require')
+        for (let i = 0; i < 40 && r.status !== 0; i++) {
+          await new Promise((res) => setTimeout(res, 1500))
+          r = psql(u, p, '15432', 'require')
+        }
+        console.log('RESTORED-OLD-ENV-PSQL', u, r.status)
+        expect(r.status).toBe(0)
+      }
+
+      // Finding L2: the metadata volume is removed and recreated empty under the running pooler.
+      sh('docker', ['rm', '-f', 'smbt-shared-pooler-db'])
+      sh('docker', ['volume', 'rm', 'smbt-shared-pooler-pgdata'])
+      const emptied = await syncExternalDb(
+        [{ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, { slug: slugB, env: { POSTGRES_PASSWORD: PWB } }],
+        deps
+      )
+      console.log('EMPTY-VOLUME', JSON.stringify(emptied))
+      expect(emptied.skipped).toEqual([])
+      for (const [u, p] of [[`postgres.${slug}`, PW], [`postgres.${slugB}`, PWB]]) {
+        let r = psql(u, p, '15432', 'require')
+        for (let i = 0; i < 40 && r.status !== 0; i++) {
+          await new Promise((res) => setTimeout(res, 1500))
+          r = psql(u, p, '15432', 'require')
+        }
+        console.log('EMPTY-VOLUME-PSQL', u, r.status)
+        expect(r.status).toBe(0)
+      }
+
+      // Finding L3: a certificate with another certificate's key is refused; the working pooler stays.
+      const tlsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'live-pooler-tls-'))
+      for (const n of ['one', 'two']) {
+        sh('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost',
+          '-keyout', path.join(tlsDir, `${n}.key`), '-out', path.join(tlsDir, `${n}.crt`)])
+      }
+      const idBefore = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
+      const badTls: PoolerDeps = { ...deps, env: { ...deps.env, EXTERNAL_DB_TLS_CERT_PATH: path.join(tlsDir, 'one.crt'), EXTERNAL_DB_TLS_KEY_PATH: path.join(tlsDir, 'two.key') } }
+      const bad = await registerTenantOnPooler({ slug, env: { POSTGRES_PASSWORD: PW, POSTGRES_PORT: TENANT_PORT } }, badTls)
+      console.log('TLS-MISMATCH', JSON.stringify(bad))
+      expect(bad.status).toBe('error')
+      expect(dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')).toBe(idBefore)
+      expect(psql(`postgres.${slug}`, PW, '15432', 'require').status).toBe(0)
+
       await unregisterTenantFromPooler(slugB, deps)
       sh('docker', ['rm', '-f', `${slugB}-db`])
       sh('docker', ['network', 'rm', `${slugB}_default`])

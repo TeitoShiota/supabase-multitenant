@@ -13,6 +13,7 @@ import {
   type CommandResult,
   type PoolerDeps,
 } from '../src/lib/external-db-apply'
+import { MetadataModel } from './helpers/pooler-metadata'
 import { loadExternalDbConfig } from '../src/lib/external-db'
 
 /**
@@ -27,6 +28,7 @@ import { loadExternalDbConfig } from '../src/lib/external-db'
  * healthy only if the DATABASE_URL in its env file carries that password.
  */
 class FakeHost {
+  meta = new MetadataModel()
   containers = new Map<string, { running: boolean; labels: Record<string, string>; args: string[] }>()
   networks = new Set<string>()
   /** The role password inside the metadata volume; null = the volume does not exist yet. */
@@ -110,7 +112,8 @@ class FakeHost {
           const input = options?.input ?? ''
           if (target === POOLER_DB_CONTAINER) {
             const m = /^alter role supavisor password '([A-Za-z0-9]+)';/.exec(input)
-            if (!m || this.alterFails) return fail('psql: FATAL: password authentication failed')
+            if (!m) return this.meta.run(input) ?? fail('fake: unmodelled metadata statement')
+            if (this.alterFails) return fail('psql: FATAL: password authentication failed')
             this.volumePassword = m[1]
             return ok('ALTER ROLE')
           }

@@ -18,6 +18,7 @@ import {
   type PoolerDeps,
   type TenantGuard,
 } from '../src/lib/external-db-apply'
+import { MetadataModel } from './helpers/pooler-metadata'
 import { projectLifecycleGuard } from '../src/lib/external-db-guard'
 import { runExclusiveChange, runUnlessDeleting } from '../src/lib/service-groups'
 import { makeProjectDir } from './helpers/project-dir'
@@ -28,6 +29,7 @@ import { makeProjectDir } from './helpers/project-dir'
  * external-db tests, plus psql: the project's `postgres` role may create schemas only after a grant.
  */
 class FakeHost {
+  meta = new MetadataModel()
   containers = new Map<string, { running: boolean; labels: Record<string, string>; args: string[] }>()
   networks = new Set<string>()
   /** Project networks a relay is attached to (the pooler itself must never appear here). */
@@ -135,7 +137,7 @@ class FakeHost {
       }
       case 'exec': {
         if (rest.includes('pg_isready')) return ok()
-        if (rest.includes('psql') && rest.includes('supavisor')) return ok() // metadata role password alignment
+        if (rest.includes('psql') && rest.includes('supavisor')) return this.meta.run(options?.input ?? '') ?? ok() // metadata role password alignment + identity record
         if (rest.includes('psql')) {
           const target = rest[rest.indexOf('-i') + 1]
           this.psql.push({ container: target, args: rest, input: options?.input ?? '' })

@@ -13,7 +13,7 @@
  * Failure policy (constitution II): nothing here throws into a project's deploy or delete. A tenant
  * that cannot be registered is reported and skipped, and `syncExternalDb` carries on with the next.
  */
-import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { X509Certificate, createHash, createHmac, createPrivateKey, randomBytes } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 
@@ -277,6 +277,129 @@ async function contentHash(file: string): Promise<string> {
   }
 }
 
+interface OperatorTls {
+  /** Resolved (real) paths: what is validated, hashed and mounted is one and the same file. */
+  cert: string
+  key: string
+  certHash: string
+  keyHash: string
+}
+
+/**
+ * Read and check the operator's certificate and key BEFORE anything is replaced: the running pooler
+ * must never be swapped for one that cannot serve TLS (a renewal read between two link flips gives a
+ * certificate with another certificate's key; a typo gives a file that is no certificate at all).
+ * Each path is resolved once (links, intermediate directories, `..` are followed; a dangling link, a
+ * loop or a directory is refused) and the resolved path is the one mounted, so the pair that was
+ * checked is the pair the container gets, whichever link is flipped a moment later.
+ */
+async function readOperatorTls(certPath: string, keyPath: string): Promise<OperatorTls> {
+  const load = async (file: string, what: string) => {
+    try {
+      const real = await fs.realpath(file)
+      return { real, data: await fs.readFile(real) }
+    } catch {
+      throw new ExternalDbConfigError(
+        `Cannot read the ${what} ${file} from inside the panel as a file: mount the certificate and key into the panel at the same absolute path (a dangling link, a link loop or a directory is refused)`
+      )
+    }
+  }
+  const cert = await load(certPath, 'certificate')
+  const key = await load(keyPath, 'key')
+  let x509: X509Certificate
+  try {
+    x509 = new X509Certificate(cert.data)
+  } catch {
+    throw new ExternalDbConfigError(`The certificate ${certPath} is not a PEM certificate`)
+  }
+  let privateKey
+  try {
+    privateKey = createPrivateKey(key.data)
+  } catch {
+    throw new ExternalDbConfigError(`The key ${keyPath} is not a usable private key (an encrypted key is not supported)`)
+  }
+  if (!x509.checkPrivateKey(privateKey)) {
+    throw new ExternalDbConfigError(`The certificate ${certPath} and the key ${keyPath} do not belong together`)
+  }
+  const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex')
+  return { cert: cert.real, key: key.real, certHash: sha(cert.data), keyHash: sha(key.data) }
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Identity of the pooler's stored state                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+type IdentityKind =
+  /** The record in the metadata database matches the vault key in use. */
+  | 'same'
+  /** No record: a new or emptied metadata volume (or an install from before this record existed). */
+  | 'empty'
+  /** A record written under another vault key (an older `pooler.env` came back, or it was lost). */
+  | 'key-changed'
+
+interface PoolerIdentity {
+  kind: IdentityKind
+  /** Random id of the stored state; every tenant marker is keyed with it. */
+  identity: string
+  check: string
+}
+
+const IDENTITY_FORMAT = /^[0-9a-f]{32}$/
+
+/**
+ * 1 when the pooler's own migrations have run in this metadata database, 0 when they have not (a
+ * new or emptied volume). The pooler migrates only when it starts.
+ */
+const MIGRATED_QUERY = "select case when to_regclass('_supavisor.tenants') is null then 0 else 1 end;\n"
+
+/** A one-way check value for the vault key: enough to tell keys apart, useless to recover one. */
+function vaultCheck(vaultKey: string): string {
+  return createHmac('sha256', vaultKey).update('smbt-vault-check').digest('hex')
+}
+
+async function metadataSql(sql: string, deps: PoolerDeps): Promise<string> {
+  const r = await deps.run(
+    'docker',
+    ['exec', '-i', POOLER_DB_CONTAINER, 'psql', '-U', 'supavisor', '-d', '_supabase', '-q', '-At', '-v', 'ON_ERROR_STOP=1', '-f', '-'],
+    { input: sql, timeoutMs: 30_000 }
+  )
+  if (r.code !== 0) {
+    throw new Error(`the pooler's metadata database refused a statement: ${r.stderr.trim().slice(0, 160)}`)
+  }
+  return r.stdout.trim()
+}
+
+/**
+ * Compare what the pooler's metadata database holds with the vault key in `pooler.env`. The rows in
+ * that volume (tenants, their encrypted passwords) and `pooler.env` + the tenant markers (under
+ * DATA_PATH) are restored, lost and recreated independently of each other; this record, kept next
+ * to the rows, is the one thing that says which key the rows were written under. Read only here:
+ * it is written after the pooler is healthy (`storeIdentity`), so a failed step is found again.
+ */
+async function readIdentity(vaultKey: string, deps: PoolerDeps): Promise<PoolerIdentity> {
+  const check = vaultCheck(vaultKey)
+  const out = await metadataSql(
+    'create schema if not exists smbt;\n' +
+      'create table if not exists smbt.state (id integer primary key check (id = 1), vault_check text not null, identity text not null);\n' +
+      'select vault_check || \' \' || identity from smbt.state where id = 1;\n',
+    deps
+  )
+  const [storedCheck, storedIdentity] = out.split(' ')
+  if (storedCheck === check && IDENTITY_FORMAT.test(storedIdentity ?? '')) {
+    return { kind: 'same', identity: storedIdentity, check }
+  }
+  return { kind: out === '' ? 'empty' : 'key-changed', identity: randomBytes(16).toString('hex'), check }
+}
+
+async function storeIdentity(id: PoolerIdentity, deps: PoolerDeps): Promise<void> {
+  if (!/^[0-9a-f]{64}$/.test(id.check) || !IDENTITY_FORMAT.test(id.identity)) throw new Error('invalid pooler identity')
+  await metadataSql(
+    `insert into smbt.state (id, vault_check, identity) values (1, '${id.check}', '${id.identity}') ` +
+      'on conflict (id) do update set vault_check = excluded.vault_check, identity = excluded.identity;\n',
+    deps
+  )
+}
+
 /**
  * The `docker run` for the pooler, split at the image so the config label can go in between. Pure.
  * The fingerprint is a hash of exactly this list plus the content of the files it mounts, so no
@@ -341,8 +464,10 @@ export interface EnsureResult {
   recreated: boolean
   jwtSecret: string
   /**
-   * Keys the per-tenant markers: the API secret and the vault key together, so a regenerated vault
-   * key (which orphans every stored tenant password) can never leave a tenant looking "unchanged".
+   * Keys the per-tenant markers: the API secret, the vault key and the identity of the stored state
+   * (a random id kept in the metadata database, replaced whenever that database was emptied or was
+   * written under another vault key). A marker therefore only counts while it describes the rows
+   * that are really there, however `pooler.env`, the markers and the volume were restored or lost.
    */
   markerKey: string
   /**
@@ -426,9 +551,18 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
   // A freshly generated pooler.env next to state that belonged to the old one: see below.
   const volumeSurvived =
     secretsCreated && (await deps.run('docker', ['volume', 'inspect', POOLER_DB_VOLUME])).code === 0
-  const files = config.selfSigned
-    ? await ensureSelfSigned(dir, config.host, deps)
-    : { cert: config.tlsCertPath as string, key: config.tlsKeyPath as string }
+  // Operator files are read and checked first (links resolved once), so a bad pair is refused with
+  // nothing replaced; the self-signed pair is generated by this function and only hashed.
+  let files: { cert: string; key: string }
+  let fileHashes: [string, string]
+  if (config.selfSigned) {
+    files = await ensureSelfSigned(dir, config.host, deps)
+    fileHashes = [await contentHash(files.cert), await contentHash(files.key)]
+  } else {
+    const operator = await readOperatorTls(config.tlsCertPath as string, config.tlsKeyPath as string)
+    files = { cert: operator.cert, key: operator.key }
+    fileHashes = [operator.certHash, operator.keyHash]
+  }
   const envFile = path.join(dir, 'pooler.env')
   const dbEnvFile = await ensureDbEnvFile(dir, secrets.POSTGRES_PASSWORD)
 
@@ -464,27 +598,28 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
     deps
   )
   await alignMetadataRolePassword(secrets.POSTGRES_PASSWORD, deps)
+  // What the metadata volume says about itself, compared with the vault key in pooler.env (see
+  // readIdentity). Read before the pooler starts so the pooler's migrations are not skipped.
+  const identity = await readIdentity(secrets.VAULT_ENC_KEY, deps)
+  const needsMigrate = (await metadataSql(MIGRATED_QUERY, deps)) === '0'
 
   // The pooler. Its fingerprint covers every input: the run arguments, the content of the
   // certificate, the key and the environment file. A renewed certificate or a changed host
   // therefore replaces the container instead of reporting "unchanged" while serving the old one.
   const built = buildPoolerRunArgs(config, files, envFile)
-  const fingerprint = fingerprintOf([
-    built,
-    await contentHash(files.cert),
-    await contentHash(files.key),
-    await contentHash(envFile),
-  ])
+  const fingerprint = fingerprintOf([built, ...fileHashes, await contentHash(envFile)])
   const existing = await inspect(POOLER_CONTAINER, 'pooler', deps)
   if (existing && !existing.managed) {
     throw new Error(`A container named ${POOLER_CONTAINER} exists that this panel did not create; refusing to touch it`)
   }
   let recreated = false
+  let startedNow = false
   if (existing && existing.config !== fingerprint) {
     await mustDocker(deps, ['rm', '-f', POOLER_CONTAINER], 'removal of the outdated pooler')
     recreated = true
   } else if (existing && !existing.running) {
     await mustDocker(deps, ['start', POOLER_CONTAINER], 'start of the pooler')
+    startedNow = true
   }
   if (!existing || recreated) {
     await ensureImage(POOLER_IMAGE, deps)
@@ -494,6 +629,12 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
       'start of the pooler'
     )
     recreated = true
+    startedNow = true
+  }
+  // The pooler runs its migrations only when it starts. A metadata volume that was emptied under a
+  // running pooler has no tables, so every registration would answer 500 until someone restarts it.
+  if (needsMigrate && !startedNow) {
+    await mustDocker(deps, ['restart', POOLER_CONTAINER], 'restart of the pooler to migrate its metadata database')
   }
   try {
     await waitFor(
@@ -510,6 +651,9 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
         `Its metadata lives in the Docker volume ${POOLER_DB_VOLUME}.`
     )
   }
+  // Written last: a step that failed above leaves the old record, so the next call sees the same
+  // difference and repairs it again.
+  if (identity.kind !== 'same') await storeIdentity(identity, deps)
 
   // A pooler.env that was generated again while the pooler or its metadata volume survived carries
   // a new vault key: every tenant stored under the old one is unreadable. The pooler had to be
@@ -526,7 +670,7 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
   return {
     recreated,
     jwtSecret: secrets.API_JWT_SECRET,
-    markerKey: `${secrets.API_JWT_SECRET}:${secrets.VAULT_ENC_KEY}`,
+    markerKey: `${secrets.API_JWT_SECRET}:${secrets.VAULT_ENC_KEY}:${identity.identity}`,
     secretsRegenerated,
   }
 }

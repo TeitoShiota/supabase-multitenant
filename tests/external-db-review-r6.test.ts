@@ -15,6 +15,7 @@ import {
   type PoolerDeps,
 } from '../src/lib/external-db-apply'
 import { loadExternalDbConfig } from '../src/lib/external-db'
+import { MetadataModel } from './helpers/pooler-metadata'
 
 /**
  * Reviewer attack cases, round 6, for external database access (#164).
@@ -38,6 +39,7 @@ import { loadExternalDbConfig } from '../src/lib/external-db'
  * pooler), but must not weaken an assertion.
  */
 class FakeHost {
+  meta = new MetadataModel()
   containers = new Map<string, { running: boolean; labels: Record<string, string>; args: string[] }>()
   networks = new Set<string>()
   volumePassword: string | null = null
@@ -63,6 +65,7 @@ class FakeHost {
     this.volumePassword = null
     this.rows.clear()
     this.migrated = false
+    this.meta.reset()
     this.containers.delete(POOLER_DB_CONTAINER)
   }
 
@@ -165,6 +168,9 @@ class FakeHost {
               this.volumePassword = m[1]
               return ok('ALTER ROLE')
             }
+            if (input.includes("to_regclass('_supavisor.tenants')")) return ok(this.migrated ? '1' : '0')
+            const identity = this.meta.run(input)
+            if (identity) return identity
             return fail(`fake: unmodelled metadata statement (extend the fake): ${input.slice(0, 80)}`)
           }
           return ok(input.startsWith('select has_database_privilege') ? 't\n' : 'GRANT')

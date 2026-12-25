@@ -16,6 +16,7 @@ import {
   type CommandResult,
   type PoolerDeps,
 } from '../src/lib/external-db-apply'
+import { MetadataModel } from './helpers/pooler-metadata'
 
 
 /**
@@ -25,6 +26,7 @@ import {
  * these cases run against the same in-memory model of containers, networks and the pooler API.
  */
 class FakeHost {
+  meta = new MetadataModel()
   containers = new Map<string, { running: boolean; labels: Record<string, string>; args: string[] }>()
   networks = new Set<string>()
   /** Project networks a relay is attached to (the pooler itself must never appear here). */
@@ -128,7 +130,7 @@ class FakeHost {
       }
       case 'exec': {
         if (rest.includes('pg_isready')) return ok()
-        if (rest.includes('psql') && rest.includes('supavisor')) return ok() // metadata role password alignment
+        if (rest.includes('psql') && rest.includes('supavisor')) return this.meta.run(options?.input ?? '') ?? ok() // metadata role password alignment + identity record
         return this.curl(options?.input ?? '')
       }
     }

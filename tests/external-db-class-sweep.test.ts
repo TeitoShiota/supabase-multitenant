@@ -21,6 +21,7 @@ import {
 } from '../src/lib/external-db-apply'
 import { buildConnectionStrings, connectionStringsForProject, loadExternalDbConfig } from '../src/lib/external-db'
 import { databaseFromEnvLines } from '../src/lib/tenant-database'
+import { makeTlsPair, reissueCert } from './helpers/pooler-metadata'
 import { databaseFromContainerEnv } from '../src/lib/backup'
 
 /**
@@ -294,15 +295,23 @@ describe('external database: class sweep (round 1)', () => {
   /* ---------------------------------------------------------------------------------------- */
   describe('class C: every pooler input changes the container, and no event strands another tenant', () => {
     const base = async () => {
-      await fs.writeFile(path.join(dir, 'cert.pem'), 'CERT-1')
-      await fs.writeFile(path.join(dir, 'key.pem'), 'KEY-1')
+      const pair = makeTlsPair(dir, 'seed')
+      await fs.copyFile(pair.cert, path.join(dir, 'cert.pem'))
+      await fs.copyFile(pair.key, path.join(dir, 'key.pem'))
       return { EXTERNAL_DB_TLS_CERT_PATH: path.join(dir, 'cert.pem'), EXTERNAL_DB_TLS_KEY_PATH: path.join(dir, 'key.pem') }
     }
     const ensure = (d: PoolerDeps) => ensureSharedPooler(loadExternalDbConfig(d.env)!, d)
+    // A renewal that keeps the key, and a rotation that replaces both, always as a matching pair.
+    const renewCert = async () => reissueCert(path.join(dir, 'key.pem'), path.join(dir, 'cert.pem'))
+    const rotateKey = async () => {
+      const next = makeTlsPair(dir, 'rotated')
+      await fs.copyFile(next.key, path.join(dir, 'key.pem'))
+      await fs.copyFile(next.cert, path.join(dir, 'cert.pem'))
+    }
 
     it.each([
-      ['the certificate is renewed in place (same path)', async () => fs.writeFile(path.join(dir, 'cert.pem'), 'CERT-2'), {}],
-      ['the key is rotated in place (same path)', async () => fs.writeFile(path.join(dir, 'key.pem'), 'KEY-2'), {}],
+      ['the certificate is renewed in place (same path)', renewCert, {}],
+      ['the key is rotated in place (same path)', rotateKey, {}],
       ['the session port changes', async () => undefined, { EXTERNAL_DB_SESSION_PORT: '15432' }],
       ['the transaction port changes', async () => undefined, { EXTERNAL_DB_TRANSACTION_PORT: '16543' }],
       ['the bind address changes', async () => undefined, { EXTERNAL_DB_BIND: '127.0.0.1' }],
@@ -336,7 +345,7 @@ describe('external database: class sweep (round 1)', () => {
       await syncExternalDb([tenant('a-1'), tenant('b-2')], deps)
       expect(host.tenants).toEqual(new Set(['a-1', 'b-2']))
 
-      await fs.writeFile(path.join(dir, 'cert.pem'), 'CERT-RENEWED')
+      reissueCert(path.join(dir, 'key.pem'), path.join(dir, 'cert.pem'))
       const r = await registerTenantOnPooler(tenant('a-1'), deps) // only A is deployed
       expect(r.status).not.toBe('error')
       expect(host.creates.filter((a) => a.includes(POOLER_CONTAINER))).toHaveLength(2) // replaced once
