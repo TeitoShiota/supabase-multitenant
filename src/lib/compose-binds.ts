@@ -113,6 +113,19 @@ function realOf(p: string): string {
   }
 }
 
+/** `roots` plus the panel's realpath of each (when it resolves): the physical names compose reports. */
+export function withResolvedForms(roots: string[]): string[] {
+  const out = new Set(roots)
+  for (const root of roots) {
+    try {
+      out.add(realpathSync(root))
+    } catch {
+      // does not resolve here: only its lexical name can be matched
+    }
+  }
+  return [...out]
+}
+
 /** A loop or a chain over the kernel's limit (ELOOP): no resolution exists, here or on the host. */
 const tooManyLinks = (p: string): boolean => {
   try {
@@ -243,8 +256,19 @@ function fileChainDirs(lexical: string): { dirs: string[]; refusals: string[] } 
       // the host sees that very directory, so its parent is the same one too.
       let base = path.posix.dirname(current)
       if (leading > 0) {
+        // The host resolves `..` on its own filesystem from the directory it reached. The lexical parent
+        // and the panel's physical parent are the same directory only when no link or mount on the way
+        // makes them differ; where they differ it cannot be proven, so refuse.
+        let lexicalBase = base
         base = realOf(base)
-        for (let i = 0; i < leading; i++) base = path.posix.dirname(base)
+        for (let i = 0; i < leading; i++) {
+          lexicalBase = path.posix.dirname(lexicalBase)
+          base = path.posix.dirname(base)
+        }
+        if (lexicalBase !== base) {
+          refusals.push(`${current} (link text ${JSON.stringify(text)} climbs out of a directory whose lexical parent (${lexicalBase}) differs from its physical place here (${base}); the host may resolve it elsewhere)`)
+          return { dirs, refusals }
+        }
       }
       current = path.posix.join(base, ...rest)
     }
@@ -310,7 +334,11 @@ export async function assertComposeBinds(dockerDir: string, env: NodeJS.ProcessE
     throw new DataPathError(`the compose configuration of ${dockerDir} is not a JSON object; refusing to run it unchecked`)
   }
   const guardEnv = deps.guard?.env ?? process.env
-  const roots = [...probeDirs(guardEnv), dockerDir]
+  // Compose reports `./x` sources by the panel's PHYSICAL path (its working directory has no lexical
+  // name: the panel's PWD is /app), while the roots are named lexically. A symlinked projects dir, slug
+  // dir or DATA_PATH on another disk would otherwise put every source outside the roots, and the whole
+  // check would skip it as "the operator's host path". So each root counts under both of its names.
+  const roots = withResolvedForms([...probeDirs(guardEnv), dockerDir])
   const sources = bindSourcesFromConfig(config)
   let ownMounts: string[] = []
   if (sources.length > 0) {
