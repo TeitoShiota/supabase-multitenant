@@ -69,9 +69,9 @@ describe('buildRestoreScript (privileges after --clean)', () => {
   })
 
   it('quotes every role and schema it interpolates (no identifier injection through role names)', () => {
-    expect(script).toContain('quote_ident(pg_get_userbyid(r.creator))')
-    expect(script).toContain('quote_ident(pg_get_userbyid(r.grantee))')
-    expect(script).toContain('quote_ident((SELECT nspname FROM pg_namespace')
+    expect(script).toContain('quote_ident(r.creator)')
+    expect(script).toContain('quote_ident(r.grantee)')
+    expect(script).toContain('quote_ident(r.ns)')
   })
 
   it('handles tables, sequences, functions, types and schemas', () => {

@@ -23,7 +23,13 @@ import {
   sidecarPaths,
   type ManifestEntry,
 } from './backup-dump'
-import { buildRestoreScript, listHasAclEntries } from './backup-restore-grants'
+import {
+  buildRestoreScript,
+  coveredSchemas,
+  explainRestoreFailure,
+  listHasAclEntries,
+  parseRoleNames,
+} from './backup-restore-grants'
 import {
   OFFSITE_ABANDONED,
   OFFSITE_ERROR_PREFIX,
@@ -89,6 +95,41 @@ export function backupExtension(kind: BackupKind): string {
 /** `<slug>_<kind>_<stamp>.<ext>` — slug first so `ls` groups by project. */
 export function backupFileName(slug: string, kind: BackupKind, at: Date): string {
   return `${slug}_${kind}_${backupStamp(at)}.${backupExtension(kind)}`
+}
+
+/**
+ * Reserve a file name no other backup of this project holds. The stamp has one-second resolution,
+ * so two backups started in the same second (a double click, the scheduler next to a manual run, an
+ * upload next to a dump) used to get ONE name: the second one truncated the first one's dump, roles
+ * file and manifest while the first row still said "completed" with the old sha256. The name is
+ * claimed with an exclusive create (`wx`), so it holds across concurrent callers; when it is taken
+ * the stamp moves on by a second. The `<slug>_<kind>_<stamp>.<ext>` shape stays what the parser and
+ * the restore drill expect, and every sidecar (`.roles.sql`, `.sha256`) follows the name.
+ */
+export async function claimBackupFile(
+  dir: string,
+  slug: string,
+  kind: BackupKind,
+  at: Date
+): Promise<{ fileName: string; filePath: string }> {
+  for (let i = 0; i < 600; i++) {
+    const fileName = backupFileName(slug, kind, new Date(at.getTime() + i * 1000))
+    const filePath = path.join(dir, fileName)
+    // A name is free only if neither the dump nor a leftover sidecar of it exists.
+    const sidecarTaken = (
+      await Promise.all(sidecarPaths(filePath).map((f) => fs.stat(f).then(() => true, () => false)))
+    ).some(Boolean)
+    if (sidecarTaken) continue
+    try {
+      const handle = await fs.open(filePath, 'wx', 0o600)
+      await handle.close()
+      return { fileName, filePath }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue
+      throw error
+    }
+  }
+  throw new Error(`Could not find a free backup file name for ${slug}: too many backups at the same time`)
 }
 
 export interface ParsedBackupName {
@@ -412,9 +453,7 @@ export async function createDatabaseBackup(
   const scope = resolveDumpScope(options)
   const full = scope.scope === 'full'
   const at = new Date()
-  const fileName = backupFileName(project.slug, 'database', at)
   const dir = backupDirectory(project.slug)
-  const filePath = path.join(dir, fileName)
 
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
 
@@ -429,15 +468,22 @@ export async function createDatabaseBackup(
     )
   }
 
-  const row = await prisma.projectBackup.create({
-    data: {
-      projectId: project.id,
-      kind: 'database',
-      status: 'running',
-      fileName,
-      filePath,
-    },
-  })
+  // Claimed only now, so a refused backup leaves nothing behind; unique even within one second.
+  const { fileName, filePath } = await claimBackupFile(dir, project.slug, 'database', at)
+  const row = await prisma.projectBackup
+    .create({
+      data: {
+        projectId: project.id,
+        kind: 'database',
+        status: 'running',
+        fileName,
+        filePath,
+      },
+    })
+    .catch(async (error) => {
+      await removeBackupFiles(filePath)
+      throw error
+    })
 
   const fail = async (message: string) => {
     await removeBackupFiles(filePath)
@@ -556,9 +602,7 @@ export async function createStorageBackup(project: {
   slug: string
 }): Promise<{ id: string; fileName: string; sizeBytes: number; sha256: string }> {
   const at = new Date()
-  const fileName = backupFileName(project.slug, 'storage', at)
   const dir = backupDirectory(project.slug)
-  const filePath = path.join(dir, fileName)
   const volumePath = path.join(
     getBackupsBasePath(),
     '..',
@@ -571,17 +615,24 @@ export async function createStorageBackup(project: {
 
   await fs.mkdir(dir, { recursive: true })
 
-  const row = await prisma.projectBackup.create({
-    data: {
-      projectId: project.id,
-      kind: 'storage',
-      status: 'running',
-      fileName,
-      filePath,
-    },
-  })
+  const { fileName, filePath } = await claimBackupFile(dir, project.slug, 'storage', at)
+  const row = await prisma.projectBackup
+    .create({
+      data: {
+        projectId: project.id,
+        kind: 'storage',
+        status: 'running',
+        fileName,
+        filePath,
+      },
+    })
+    .catch(async (error) => {
+      await fs.rm(filePath, { force: true })
+      throw error
+    })
 
   if (!(await fs.stat(volumePath).catch(() => null))) {
+    await fs.rm(filePath, { force: true })
     await prisma.projectBackup.update({
       where: { id: row.id },
       data: { status: 'failed', error: `storage volume not found at ${volumePath}` },
@@ -628,12 +679,15 @@ export async function importDatabaseBackup(
   const expected = parseSha256(options.sha256)
   const dir = backupDirectory(project.slug)
   await fs.mkdir(dir, { recursive: true })
-  const fileName = backupFileName(project.slug, 'database', new Date())
-  const filePath = path.join(dir, fileName)
+  const { fileName, filePath } = await claimBackupFile(dir, project.slug, 'database', new Date())
 
+  // The claimed placeholder is replaced by the verified upload, or removed when it is rejected.
   const { sizeBytes, sha256 } = await receiveDump(body, filePath, {
     maxBytes: options.maxBytes ?? DEFAULT_IMPORT_MAX_BYTES,
     expectedSha256: expected,
+  }).catch(async (error) => {
+    await fs.rm(filePath, { force: true })
+    throw error
   })
   const row = await prisma.projectBackup.create({
     data: {
@@ -726,59 +780,47 @@ export async function restoreDatabaseBackup(
     const cpList = await run('docker', ['cp', hostList, `${container}:${listInContainer}`])
     if (cpList.code !== 0) throw new Error(`Could not hand the restore plan to ${target.slug}: ${cpList.stderr.slice(-300)}`)
 
-    if (listingHasEndUsers(listing.stdout)) {
-      // The backup's end users replace whoever is there now; loading them next to existing rows
-      // would collide on id. CASCADE also clears sessions/tokens, which belonged to those users.
-      const wipe = await run('docker', [
-        'exec', container, 'psql', '-U', 'postgres', '-d', database, '-v', 'ON_ERROR_STOP=1', '-c',
-        'TRUNCATE auth.users, auth.identities CASCADE',
-      ])
-      if (wipe.code !== 0) throw new Error(`Could not clear the end users of ${target.slug}: ${wipe.stderr.slice(-300)}`)
-    }
-    if (listingHasStorageObjects(listing.stdout)) {
-      // Same reasoning as auth.users above: the backup's bucket/object rows replace whoever is
-      // registered now, so clear first rather than collide on id.
-      const wipe = await run('docker', [
-        'exec', container, 'psql', '-U', 'postgres', '-d', database, '-v', 'ON_ERROR_STOP=1', '-c',
-        'TRUNCATE storage.buckets, storage.objects CASCADE',
-      ])
-      if (wipe.code !== 0) throw new Error(`Could not clear the storage rows of ${target.slug}: ${wipe.stderr.slice(-300)}`)
-    }
-
+    // ONE psql transaction does everything that changes the target: role stubs, the wipe of the
+    // end users and storage rows the backup replaces, default privileges, the replay. A failure at
+    // any step rolls all of it back, so a failed restore leaves the project as it was (the wipe
+    // used to be committed first, and every failed replay lost the users).
+    //
     // supabase_admin, not postgres: tables made through the SQL editor are owned by it, and
     // --clean cannot ALTER a table its role does not own. The dump carries no owners (--no-owner).
     //
-    // A dump WITH ACL entries (the default full dump) replays them, inside a script that first
-    // clears the target's default privileges (see backup-restore-grants.ts): otherwise `--no-acl`
-    // drops custom-schema grants and the target's defaults re-grant what the source had revoked.
-    // A dump without ACL entries (older partial backups, `--no-acl`) keeps the old single
-    // transaction: default privileges in public re-grant anon/authenticated/service_role.
+    // A dump WITH ACL entries (the default full dump) replays them, and the script puts the
+    // target's default privileges back only where the dump has none (backup-restore-grants.ts).
+    // A dump without ACL entries (older partial backups, `--no-acl`) gets no privileges from the
+    // dump: the target's default privileges in public grant anon/authenticated/service_role.
     const keptList = filterRestoreList(listing.stdout)
+    const withAcl = listHasAclEntries(keptList)
     const sqlInContainer = '/tmp/smbt-restore.sql'
     const scriptInContainer = '/tmp/smbt-restore.script.sql'
     const hostScript = `${backup.filePath}.restore.script.sql`
-    let restore
-    if (listHasAclEntries(keptList)) {
-      await fs.writeFile(hostScript, buildRestoreScript(sqlInContainer), { mode: 0o600 })
-      const cpScript = await run('docker', ['cp', hostScript, `${container}:${scriptInContainer}`])
-      if (cpScript.code !== 0) throw new Error(`Could not hand the restore script to ${target.slug}: ${cpScript.stderr.slice(-300)}`)
-      const render = await run('docker', [
-        'exec', container, 'pg_restore', '--no-owner', '--clean', '--if-exists',
-        '-L', listInContainer, '-f', sqlInContainer, inContainer,
-      ])
-      if (render.code !== 0) throw new Error(`pg_restore failed for ${target.slug}: ${render.stderr.slice(-600)}`)
-      restore = await run('docker', [
-        'exec', container, 'psql', '-X', '-q', '-U', 'supabase_admin', '-d', database, '-f', scriptInContainer,
-      ])
-    } else {
-      restore = await run('docker', [
-        'exec', container, 'pg_restore', '-U', 'supabase_admin', '-d', database,
-        '--no-owner', '--no-acl', '--clean', '--if-exists', '--single-transaction',
-        '-L', listInContainer, inContainer,
-      ])
-    }
+    const rolesSql = await fs.readFile(rolesFilePath(backup.filePath), 'utf8').catch(() => '')
+    await fs.writeFile(
+      hostScript,
+      buildRestoreScript(sqlInContainer, {
+        acl: withAcl,
+        wipeUsers: listingHasEndUsers(listing.stdout),
+        wipeStorage: listingHasStorageObjects(listing.stdout),
+        roles: parseRoleNames(rolesSql),
+        coveredSchemas: coveredSchemas(keptList),
+      }),
+      { mode: 0o600 }
+    )
+    const cpScript = await run('docker', ['cp', hostScript, `${container}:${scriptInContainer}`])
+    if (cpScript.code !== 0) throw new Error(`Could not hand the restore script to ${target.slug}: ${cpScript.stderr.slice(-300)}`)
+    const render = await run('docker', [
+      'exec', container, 'pg_restore', '--no-owner', ...(withAcl ? [] : ['--no-acl']), '--clean', '--if-exists',
+      '-L', listInContainer, '-f', sqlInContainer, inContainer,
+    ])
+    if (render.code !== 0) throw new Error(`pg_restore failed for ${target.slug}: ${render.stderr.slice(-600)}`)
+    const restore = await run('docker', [
+      'exec', container, 'psql', '-X', '-q', '-U', 'supabase_admin', '-d', database, '-f', scriptInContainer,
+    ])
     if (restore.code !== 0) {
-      throw new Error(`pg_restore failed for ${target.slug}: ${restore.stderr.slice(-600)}`)
+      throw new Error(explainRestoreFailure(restore.stderr, target.slug))
     }
   } finally {
     await fs.rm(hostList, { force: true })

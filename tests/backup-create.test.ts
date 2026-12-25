@@ -487,11 +487,13 @@ describe('panel restore keeps privileges (constitution IV)', () => {
     expect(execs.some((a) => a.includes('pg_restore') && a.includes('-d'))).toBe(false)
   })
 
-  it('a dump without ACL entries keeps the single-transaction --no-acl restore', async () => {
+  it('a dump without ACL entries is rendered with --no-acl and still runs in the one-transaction script', async () => {
     const execs = await restoreWith(NO_ACL_LISTING)
-    const direct = execs.find((a) => a.includes('pg_restore') && a.includes('-d'))!
-    expect(direct).toEqual(expect.arrayContaining(['--no-owner', '--no-acl', '--single-transaction']))
-    expect(execs.some((a) => a.includes('psql') && a.includes('-f'))).toBe(false)
+    const render = execs.find((a) => a.includes('pg_restore') && a.includes('-f'))!
+    expect(render).toEqual(expect.arrayContaining(['--no-owner', '--no-acl', '--clean', '--if-exists']))
+    expect(execs.some((a) => a.includes('psql') && a.includes('-f'))).toBe(true)
+    // Never a direct pg_restore into the database: its wipe could not share the transaction.
+    expect(execs.some((a) => a.includes('pg_restore') && a.includes('-d'))).toBe(false)
   })
 
   it('a failing render stops the restore before anything touches the database', async () => {

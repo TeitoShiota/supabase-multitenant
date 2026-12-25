@@ -156,8 +156,16 @@ describe.skipIf(!LIVE)('panel restore of the default full dump on real Postgres'
       one(slug, `select count(*) from pg_default_acl d, aclexplode(d.defaclacl) a
         where d.defaclnamespace = 'public'::regnamespace and d.defaclobjtype = 'r' and a.grantee = 'anon'::regrole`)
     expect(anonDefaults(T2)).toBe(anonDefaults(S2))
+    // Like for like: a table created AFTER the defaults were hardened, in source and target. The
+    // first version compared the new target table with the source's `p`, which was created BEFORE
+    // the hardening and keeps anon's SELECT ('t') whatever the restore does: that line contradicted
+    // the assertion above it (equal anon default counts) and could never pass.
+    sql(S2, 'create table public.after_restore(id int)')
     sql(T2, 'create table public.after_restore(id int)')
-    expect(one(T2, "select has_table_privilege('anon', 'public.after_restore', 'SELECT')")).toBe(
+    expect(one(S2, "select has_table_privilege('anon', 'public.after_restore', 'SELECT')")).toBe('f')
+    expect(one(T2, "select has_table_privilege('anon', 'public.after_restore', 'SELECT')")).toBe('f')
+    // The table that existed in the dump keeps exactly what the dump said about it.
+    expect(one(T2, "select has_table_privilege('anon', 'public.p', 'SELECT')")).toBe(
       one(S2, "select has_table_privilege('anon', 'public.p', 'SELECT')")
     )
   }, 300_000)
@@ -169,5 +177,23 @@ describe.skipIf(!LIVE)('panel restore of the default full dump on real Postgres'
     expect(one(S1, 'select count(*) from auth.users')).toBe('1')
     sql(S1, 'create table app.after_restore(id int)')
     expect(one(S1, "select has_table_privilege('authenticated', 'app.after_restore', 'SELECT')")).toBe('t')
+  }, 300_000)
+
+  // Failure injection (a step fails halfway): the backup names a role the target lacks and its roles
+  // file is gone, so the replay fails AFTER the wipe step. Nothing may have changed.
+  it('a restore that fails halfway leaves the target exactly as it was (users, buckets, tables, role)', async () => {
+    const backup = await createDatabaseBackup({ id: 'ps1', slug: S1 })
+    const row = h.rows.get(backup.id) as { filePath: string }
+    await fs.rm(`${row.filePath}.roles.sql`, { force: true })
+    sql(T2, 'insert into public.p values (42) on conflict do nothing')
+    const state = () =>
+      one(T2, "select (select count(*) from auth.users) || '/' || (select count(*) from storage.buckets) || '/' || (select count(*) from public.p)")
+    const before = state()
+    await expect(
+      restoreDatabaseBackup(backup.id, { id: 'pt2', slug: T2, status: 'active' }, { overwrite: true })
+    ).rejects.toThrow(/app_reader|Nothing was changed/)
+    expect(state()).toBe(before)
+    expect(one(T2, "select count(*) from pg_roles where rolname = 'app_reader'")).toBe('0')
+    expect(one(T2, "select count(*) from pg_namespace where nspname = 'app'")).toBe('0')
   }, 300_000)
 })

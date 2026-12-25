@@ -39,13 +39,28 @@ The panel's **restore** into a live project replays only application schemas plu
 the platform-owned schemas (`cron`, `vault`, `realtime`, `graphql*`, `extensions`, ...), because the
 target has its own.
 
+**A restore is all-or-nothing.** One psql transaction does everything that changes the target: it
+creates a bare `NOLOGIN` stub for each role named in the backup's roles file that the target lacks
+(a `GRANT ... TO app_reader` in the dump needs the role to exist; roles are cluster-wide and a dump
+never carries them), replaces the end users and storage rows, replays the dump, and sets default
+privileges. If any step fails the whole transaction rolls back and the project is as it was
+(before, the end users were wiped in a separate committed call and lost on every failed replay).
+A backup without a roles file (an upload) that names a role the target lacks fails with the role's
+name and "nothing was changed"; create the role and restore again.
+
 **Privileges survive the panel restore.** A dump that carries ACL entries (the default full dump) is
-rendered to SQL with its grants and revokes and run in one transaction that first clears the target's
-default privileges and puts them back afterwards. Both halves are needed: `--no-acl` loses the grants
-on custom schemas (`authenticated` could no longer read them), and the target's defaults re-grant what
-the source had revoked (`anon` could execute a function or read a table that was locked down). A dump
-without ACL entries (older partial backups, uploads) keeps the previous behaviour, where the target's
-default privileges grant `anon`/`authenticated`/`service_role` on what it creates.
+rendered to SQL with its grants and revokes. The target's default privileges are saved by name,
+cleared before the replay and put back afterwards only where the dump has none: the dump's own
+`DEFAULT ACL` entries win for every schema the replay recreates. Both halves are needed: `--no-acl`
+loses the grants on custom schemas (`authenticated` could no longer read them), and the target's
+defaults would re-grant what the source had revoked (`anon` could execute a function, or read every
+table created after the restore). A dump without ACL entries (older partial backups, uploads) keeps the
+previous behaviour, where the target's default privileges grant `anon`/`authenticated`/`service_role`
+on what it creates.
+
+**File names are unique.** Two backups of one project in the same second no longer share a name:
+the name is claimed with an exclusive create and the stamp moves on by a second when it is taken, so
+a second backup can never truncate the first one's dump, roles file or manifest.
 
 A disaster restore of a *whole database* (new server, empty database) is
 `pg_restore` of the full dump after the roles file, into a database created by the superuser
