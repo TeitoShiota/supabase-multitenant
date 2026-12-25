@@ -60,6 +60,13 @@ export interface InspectedContainer {
   Mounts?: InspectedMount[]
 }
 
+/** `GET /volumes/<name>`: only the fields the bind check reads. `Options` is null for a plain volume. */
+export interface InspectedVolume {
+  Name?: string
+  Driver?: string
+  Options?: Record<string, unknown> | null
+}
+
 /** What the host daemon says about a file this process wrote into a directory. */
 export type HostSees = 'yes' | 'no' | 'unknown'
 
@@ -78,6 +85,13 @@ export interface GuardDeps {
   /** Hint only: the own container's hostname (the short id by default) and its inspect answer. */
   hostname?: () => string
   inspect?: (containerId: string) => Promise<InspectedContainer>
+  /**
+   * The daemon's own record of a named volume (`null` when it does not exist yet; rejects when it
+   * cannot be read). An existing volume WINS over the compose file: compose, run without a tty, keeps
+   * the old one, so what the service mounts is what this says, not what the configuration says.
+   * Optional so a test that injects deps without it asks nothing; the real deps always have it.
+   */
+  inspectVolume?: (name: string) => Promise<InspectedVolume | null>
 }
 
 export type GuardResult =
@@ -342,6 +356,27 @@ export function dockerInspect(options: DockerInspectOptions = {}): (id: string) 
   }
 }
 
+/** Volume names Docker accepts; anything else is never put into a URL. */
+const VOLUME_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/
+
+/** `GET /volumes/<name>`: `null` when the volume does not exist, a rejection when the answer cannot be trusted. */
+export function dockerVolumeInspect(options: DockerInspectOptions = {}): (name: string) => Promise<InspectedVolume | null> {
+  return async (name) => {
+    if (!VOLUME_NAME.test(name)) throw new Error('refusing to inspect: not a volume name')
+    const r = await dockerRequest(options, 'GET', `/volumes/${encodeURIComponent(name)}`, null, MAX_BODY_BYTES)
+    if (r.status === 404) return null
+    if (r.status !== 200) throw new Error(`Docker API answered ${r.status} for volume ${name}`)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(r.body)
+    } catch {
+      throw new Error('Docker API answer is not JSON')
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Docker API answer is not a volume')
+    return parsed as InspectedVolume
+  }
+}
+
 /** Asks the daemon to create a container that binds `source`, with an image that does not exist. */
 async function classifyBindSource(options: DockerInspectOptions, source: string): Promise<HostSees> {
   let r: DockerAnswer
@@ -450,9 +485,10 @@ export function dockerHostSees(options: DockerInspectOptions = {}): (dir: string
   }
 }
 
-function realDeps(): GuardDeps {
+export function realDeps(): GuardDeps {
   const docker = { dockerHost: process.env.DOCKER_HOST }
   return {
+    inspectVolume: dockerVolumeInspect(docker),
     env: process.env,
     exists: existsSync,
     readFile: (p) => readFileSync(p, 'utf8'),

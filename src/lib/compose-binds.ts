@@ -19,7 +19,16 @@
  *  - top-level `volumes.*` with `driver_opts` `o` holding a `bind` or `rbind` token and a `device`:
  *    probed, same rule (a relative device is refused: the daemon resolves it against its own cwd).
  *  - top-level `configs.*.file` and `secrets.*.file`: probed (compose bind-mounts them).
- *  - `type: volume` (named), `tmpfs`, anonymous volumes: not host paths, nothing to probe.
+ *  - `type: volume` (named): the daemon is asked (`GET /volumes/<name>`) what the volume really is,
+ *    because an EXISTING volume wins over the file (compose keeps it without a tty): a declared bind
+ *    that the existing volume is not (other device, plain, foreign driver) is refused; an existing
+ *    bind volume is probed like any bind source, whatever the file says (external or stale ones too).
+ *  - recursion: `o: bind` and `bind.recursive` not in {enabled, readonly, writable} do NOT carry a host
+ *    mount below the source into the service, although the panel's own same-path bind does: any own
+ *    mount below such a source is refused. `rbind` and the recursive values carry it, so it is probed.
+ *  - allow-lists (an unknown member is refused, never skipped): service mount types {bind, volume,
+ *    tmpfs, image, npipe}; volume drivers of mounted volumes {local}; recursive values (above).
+ *  - `tmpfs`, `image`, anonymous volumes: not host paths, nothing to probe.
  *  - `env_file`, `build.context`, `include`/`extends`: read by the compose client inside this
  *    container, not resolved by the daemon, so no path to compare.
  *  - a bind source OUTSIDE the data directories (the data root, the projects base and the compose
@@ -31,7 +40,7 @@ import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSy
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 
-import { assertDataPathDirs, DataPathError, isAtOrBelow, ownMountPoints, probeDirs, unresolvableLink, type GuardDeps } from './data-path-guard'
+import { assertDataPathDirs, DataPathError, isAtOrBelow, ownMountPoints, probeDirs, realDeps, unresolvableLink, type GuardDeps, type InspectedVolume } from './data-path-guard'
 
 const execFileAsync = promisify(execFile)
 
@@ -62,30 +71,71 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 
 /**
  * Mount options with which the local volume driver bind-mounts `device` from the host: `bind`
- * (MS_BIND) and `rbind` (MS_BIND|MS_REC). Tokens are trimmed, so a spelling the daemon rejects
- * is probed too (extra probing is safe; a missed bind source is not).
+ * (MS_BIND, NOT recursive: a host mount below the device is not carried into the service) and
+ * `rbind` (MS_BIND|MS_REC: it is). Tokens are trimmed, so a spelling the daemon rejects is probed
+ * too (extra probing is safe; a missed bind source is not).
  */
 const BIND_FLAGS: ReadonlySet<string> = new Set(['bind', 'rbind'])
+const RECURSIVE_BIND_FLAG = 'rbind'
 
-/** Every host path the resolved configuration asks the daemon to bind. Pure. */
-export function bindSourcesFromConfig(config: unknown): string[] {
-  const found = new Set<string>()
+/**
+ * `bind.recursive` values of a service bind that carry host mounts below the source into the
+ * container (Docker's default is recursive; `readonly` and `writable` are recursive too). Anything
+ * else, `disabled` and every value not on this list, counts as NON-recursive: for a value we cannot
+ * vouch for only the stricter reading is safe.
+ */
+const RECURSIVE_BIND_VALUES: ReadonlySet<string> = new Set(['enabled', 'readonly', 'writable'])
+
+/** One host path the daemon will bind, and whether a host mount BELOW it is carried along. */
+export interface BindEntry {
+  source: string
+  recursive: boolean
+}
+
+/**
+ * The host bind a local-driver option set (`driver_opts` in the configuration, `Options` in the
+ * daemon's own record of a volume) amounts to, or null when it is not a bind of a host path. Pure.
+ */
+export function volumeBind(options: unknown): BindEntry | null {
+  if (!isRecord(options)) return null
+  const { o, device } = options
+  if (typeof o !== 'string' || typeof device !== 'string') return null
+  const tokens = o.split(',').map((s) => s.trim())
+  if (!tokens.some((t) => BIND_FLAGS.has(t))) return null
+  return { source: device, recursive: tokens.includes(RECURSIVE_BIND_FLAG) }
+}
+
+/** Entries merged by source; where one source is named twice the NON-recursive reading wins. */
+export function mergeEntries(entries: BindEntry[]): BindEntry[] {
+  const bySource = new Map<string, BindEntry>()
+  for (const e of entries) {
+    const known = bySource.get(e.source)
+    bySource.set(e.source, { source: e.source, recursive: (known?.recursive ?? true) && e.recursive })
+  }
+  return [...bySource.values()]
+}
+
+/** Every host path the resolved configuration asks the daemon to bind, with its recursion. Pure. */
+export function bindEntriesFromConfig(config: unknown): BindEntry[] {
+  const found: BindEntry[] = []
   if (!isRecord(config)) return []
 
   if (isRecord(config.services)) {
     for (const service of Object.values(config.services)) {
       if (!isRecord(service) || !Array.isArray(service.volumes)) continue
       for (const volume of service.volumes) {
-        if (isRecord(volume) && volume.type === 'bind' && typeof volume.source === 'string') found.add(volume.source)
+        if (!isRecord(volume) || volume.type !== 'bind' || typeof volume.source !== 'string') continue
+        const recursion = isRecord(volume.bind) ? volume.bind.recursive : undefined
+        const recursive = recursion === undefined || (typeof recursion === 'string' && RECURSIVE_BIND_VALUES.has(recursion))
+        found.push({ source: volume.source, recursive })
       }
     }
   }
 
   if (isRecord(config.volumes)) {
     for (const volume of Object.values(config.volumes)) {
-      if (!isRecord(volume) || !isRecord(volume.driver_opts)) continue
-      const { o, device } = volume.driver_opts
-      if (typeof o === 'string' && o.split(',').some((s) => BIND_FLAGS.has(s.trim())) && typeof device === 'string') found.add(device)
+      const bind = isRecord(volume) ? volumeBind(volume.driver_opts) : null
+      if (bind) found.push(bind)
     }
   }
 
@@ -93,10 +143,131 @@ export function bindSourcesFromConfig(config: unknown): string[] {
     const group = config[key]
     if (!isRecord(group)) continue
     for (const item of Object.values(group)) {
-      if (isRecord(item) && typeof item.file === 'string') found.add(item.file)
+      if (isRecord(item) && typeof item.file === 'string') found.push({ source: item.file, recursive: true })
     }
   }
-  return [...found]
+  return mergeEntries(found)
+}
+
+/** Every host path the resolved configuration asks the daemon to bind. Pure. */
+export function bindSourcesFromConfig(config: unknown): string[] {
+  return bindEntriesFromConfig(config).map((e) => e.source)
+}
+
+/**
+ * Service mount types the check knows: `bind` (probed), `volume` (state asked from the daemon),
+ * `tmpfs` and `image` (no host path), `npipe` (Windows only, no host file). A type this list does not
+ * know could carry a host path nobody probes, so it is refused instead of skipped.
+ */
+const KNOWN_MOUNT_TYPES: ReadonlySet<string> = new Set(['bind', 'volume', 'tmpfs', 'image', 'npipe'])
+
+/** Service mounts of a type the check does not know (see {@link KNOWN_MOUNT_TYPES}), as `service: type`. */
+export function unknownMountTypes(config: unknown): string[] {
+  const out: string[] = []
+  if (!isRecord(config) || !isRecord(config.services)) return out
+  for (const [name, service] of Object.entries(config.services)) {
+    if (!isRecord(service) || !Array.isArray(service.volumes)) continue
+    for (const v of service.volumes) {
+      if (!isRecord(v)) {
+        out.push(`${name}: a mount that is not an object`)
+        continue
+      }
+      if (typeof v.type !== 'string' || !KNOWN_MOUNT_TYPES.has(v.type)) out.push(`${name}: type ${JSON.stringify(v.type)}`)
+    }
+  }
+  return out
+}
+
+/**
+ * Volume drivers whose options the check understands. The `local` driver is the only one known to
+ * turn `driver_opts` into either a host bind or something that is not a host path; a plugin driver
+ * could bind a host path in a way nobody here parses, so a volume a service mounts with any other
+ * driver is refused instead of skipped.
+ */
+const KNOWN_VOLUME_DRIVERS: ReadonlySet<string> = new Set(['local'])
+
+/** Named volumes a service mounts whose driver is not on the allow-list, as `key: driver`. */
+export function unknownVolumeDrivers(config: unknown): string[] {
+  if (!isRecord(config) || !isRecord(config.volumes)) return []
+  const used = usedVolumeKeys(config)
+  const out: string[] = []
+  for (const [key, volume] of Object.entries(config.volumes)) {
+    if (!used.has(key) || !isRecord(volume)) continue
+    const driver = volume.driver
+    if (driver === undefined || driver === '' || driver === null) continue
+    if (typeof driver !== 'string' || !KNOWN_VOLUME_DRIVERS.has(driver)) out.push(`volume ${key}: driver ${JSON.stringify(driver)}`)
+  }
+  return out
+}
+
+/** More named volumes than any real project has: refuse rather than ask the daemon about each forever. */
+const MAX_VOLUMES = 64
+
+/** Keys of the top-level volumes a service mounts by name (`type: volume`). */
+function usedVolumeKeys(config: Record<string, unknown>): Set<string> {
+  const used = new Set<string>()
+  if (!isRecord(config.services)) return used
+  for (const service of Object.values(config.services)) {
+    if (!isRecord(service) || !Array.isArray(service.volumes)) continue
+    for (const v of service.volumes) {
+      if (isRecord(v) && v.type === 'volume' && typeof v.source === 'string') used.add(v.source)
+    }
+  }
+  return used
+}
+
+/**
+ * An EXISTING named volume wins over the compose file: compose, run without a tty, keeps the old
+ * volume ("exists but doesn't match configuration") and the daemon mounts what it recorded. So for
+ * every top-level volume a service mounts (declared, external or stale) the daemon is asked what is
+ * really there:
+ *  - not there yet: the configuration governs;
+ *  - the configuration declares a host bind and the existing volume is another bind, no bind or a
+ *    foreign driver: refused (the service would read data the panel never wrote);
+ *  - the existing volume is a host bind: its device and recursion are checked like any bind source,
+ *    whatever the file says.
+ * A volume that cannot be named or read is refused. Nothing is asked when no inspector is given.
+ */
+export async function volumeStateChecks(
+  config: unknown,
+  inspect: ((name: string) => Promise<InspectedVolume | null>) | undefined
+): Promise<{ entries: BindEntry[]; refusals: string[] }> {
+  const entries: BindEntry[] = []
+  const refusals: string[] = []
+  if (!inspect || !isRecord(config) || !isRecord(config.volumes)) return { entries, refusals }
+  const used = usedVolumeKeys(config)
+  const volumes = Object.entries(config.volumes).filter(([key]) => used.has(key))
+  if (volumes.length > MAX_VOLUMES) {
+    refusals.push(`${volumes.length} named volumes (more than ${MAX_VOLUMES}): their state cannot be checked`)
+    return { entries, refusals }
+  }
+  for (const [key, volume] of volumes) {
+    const name = isRecord(volume) ? volume.name : undefined
+    if (typeof name !== 'string' || name === '') {
+      refusals.push(`volume ${key} has no name in the resolved configuration, so the daemon cannot be asked about it`)
+      continue
+    }
+    const declared = isRecord(volume) ? volumeBind(volume.driver_opts) : null
+    let existing: InspectedVolume | null
+    try {
+      existing = await inspect(name)
+    } catch (error) {
+      refusals.push(`volume ${name} could not be read from the daemon (${error instanceof Error ? error.message.split('\n')[0] : String(error)})`)
+      continue
+    }
+    if (existing === null) continue
+    // Only the local driver is known to mount `Options` as a host bind; any other driver is not a host path.
+    const actual = existing.Driver === 'local' ? volumeBind(existing.Options) : null
+    if (declared && (!actual || path.posix.resolve(actual.source) !== path.posix.resolve(declared.source))) {
+      refusals.push(
+        `volume ${name} already exists ${actual ? `as a bind of ${actual.source}` : 'and is not a bind of a host directory'}, but the configuration binds ${declared.source}: ` +
+          `the service would mount the old volume (remove the stale volume once nothing uses it)`
+      )
+      continue
+    }
+    if (actual) entries.push(actual)
+  }
+  return { entries, refusals }
 }
 
 const inside = isAtOrBelow
@@ -165,10 +336,14 @@ export interface BindPlan {
  *    it cannot be probed: refused.
  *  - a file source: its directory, and a refusal when the panel mounted something over the file
  *    itself (the host would bind a different file).
+ *  - a NON-recursive bind (`o: bind`, `bind.recursive` not recursive; `nonRecursive` names its
+ *    source) does not carry a mount below the source into the service, although the panel's own
+ *    same-path bind does: any own mount below such a source is refused, the service would read the
+ *    directory UNDER it.
  *  - a source outside `roots` is the operator's host path: skipped. A source inside `roots` that
  *    resolves outside them is probed where it resolves.
  */
-export function planBindChecks(sources: string[], roots: string[], ownMounts: string[]): BindPlan {
+export function planBindChecks(sources: string[], roots: string[], ownMounts: string[], nonRecursive: ReadonlySet<string> = new Set()): BindPlan {
   const dirs = new Set<string>()
   const refusals: string[] = []
   const normRoots = roots.map((r) => path.posix.resolve(r))
@@ -205,8 +380,13 @@ export function planBindChecks(sources: string[], roots: string[], ownMounts: st
     // path), and the panel's resolved location as well.
     dirs.add(lexical)
     dirs.add(real)
+    const flat = nonRecursive.has(source)
     for (const mount of ownMounts) {
       if (mount === real || !inside(mount, real)) continue
+      if (flat) {
+        refusals.push(`${mount} (a mount below the non-recursive bind source ${lexical}: the service would see the directory under it, the panel sees the mount)`)
+        continue
+      }
       if (!isDir(mount)) {
         refusals.push(`${mount} (a file the panel mounted below the bind source ${lexical})`)
         continue
@@ -344,7 +524,10 @@ export async function assertComposeBinds(dockerDir: string, env: NodeJS.ProcessE
   // dir or DATA_PATH on another disk would otherwise put every source outside the roots, and the whole
   // check would skip it as "the operator's host path". So each root counts under both of its names.
   const roots = withResolvedForms([...probeDirs(guardEnv), dockerDir])
-  const sources = bindSourcesFromConfig(config)
+  const volumeState = await volumeStateChecks(config, deps.guard ? deps.guard.inspectVolume : realDeps().inspectVolume)
+  const entries = mergeEntries([...bindEntriesFromConfig(config), ...volumeState.entries])
+  const sources = entries.map((e) => e.source)
+  const nonRecursive = new Set(entries.filter((e) => !e.recursive).map((e) => e.source))
   let ownMounts: string[] = []
   if (sources.length > 0) {
     try {
@@ -353,7 +536,11 @@ export async function assertComposeBinds(dockerDir: string, env: NodeJS.ProcessE
       throw new DataPathError(`could not read this container's mount table (/proc/self/mountinfo) to check the bind sources of ${dockerDir}; refusing to run it unchecked`)
     }
   }
-  const { dirs, refusals } = planBindChecks(sources, roots, ownMounts)
+  const plan = planBindChecks(sources, roots, ownMounts, nonRecursive)
+  const dirs = plan.dirs
+  const refusals = [...unknownMountTypes(config).map((t) => `${t} (a mount type this check does not know)`),
+    ...unknownVolumeDrivers(config).map((t) => `${t} (a volume driver this check does not know)`),
+    ...volumeState.refusals, ...plan.refusals]
   if (refusals.length > 0) {
     throw new DataPathError(
       `the host cannot be shown to see the same files as this container for the bind sources of ${dockerDir}: ${refusals.slice(0, 5).join('; ')}. ` +
