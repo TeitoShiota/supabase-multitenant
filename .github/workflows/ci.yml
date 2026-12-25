@@ -84,6 +84,21 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://ci:ci@localhost:5432/smt_test
 
+      - name: Tenant isolation (audit evidence)
+        run: npm run test:isolation
+        env:
+          ISOLATION_DATABASE_URL: postgresql://ci:ci@localhost:5432/smt_test
+          DATABASE_URL: postgresql://ci:ci@localhost:5432/smt_test
+
+      - name: Upload tenant isolation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tenant-isolation-report
+          path: reports/isolation/
+          if-no-files-found: warn
+          retention-days: 90
+
       - name: Build
         run: npm run build
         env:

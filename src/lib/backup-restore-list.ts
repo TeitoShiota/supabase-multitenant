@@ -31,8 +31,40 @@ export const PLATFORM_DATA_TABLES: Record<string, string[]> = {
   storage: ['buckets', 'objects'],
 }
 
+/**
+ * Schemas the platform itself owns and creates in every project. A full-database dump (the default
+ * since SMT-4) carries them; a restore into a live project must replay NONE of their objects: the
+ * target already has them, at its own versions, and replaying DDL over them breaks the services
+ * that run on them (the #160 class again). `cron`/`vault` rows are part of a full dump for disaster
+ * recovery, restored by a whole-database `pg_restore` (docs/backups.md), not here.
+ */
+export const PLATFORM_OWNED_SCHEMAS = [
+  '_analytics',
+  '_realtime',
+  'cron',
+  'extensions',
+  'graphql',
+  'graphql_public',
+  'net',
+  'pg_catalog',
+  'pgbouncer',
+  'pgsodium',
+  'pgsodium_masks',
+  'realtime',
+  'supabase_functions',
+  'supabase_migrations',
+  'vault',
+]
+
+/** Entry types that belong to the database as a whole, not to a schema the application made. */
+const NEVER_REPLAY_TYPES = new Set(['EXTENSION', 'EVENT TRIGGER', 'PUBLICATION'])
+
 /** Schemas whose own SCHEMA object (CREATE/OWNER/ACL) is never replayed — the target's own stands. */
-const NEVER_REPLAY_SCHEMA_OBJECT = new Set(['public', ...Object.keys(PLATFORM_DATA_TABLES)])
+const NEVER_REPLAY_SCHEMA_OBJECT = new Set([
+  'public',
+  ...Object.keys(PLATFORM_DATA_TABLES),
+  ...PLATFORM_OWNED_SCHEMAS,
+])
 
 // `<id>; <catalog oid> <object oid> <TYPE WORDS> <schema|-> <rest>`
 const ENTRY = /^\d+; \d+ \d+ ([A-Z][A-Z ]*[A-Z]) (\S+) ?(.*)$/
@@ -46,6 +78,9 @@ export function keepRestoreEntry(line: string): boolean {
   const match = ENTRY.exec(line)
   if (!match) return true
   const [, type, schema, rest] = match
+  if (NEVER_REPLAY_TYPES.has(type)) return false
+  if (schema === '-' && /^EXTENSION(\s|$)/.test(rest)) return false // COMMENT ON EXTENSION
+  if (PLATFORM_OWNED_SCHEMAS.includes(schema)) return false
   const dataTables = platformSchema(schema)
   if (dataTables) {
     return type === 'TABLE DATA' && dataTables.includes(rest.split(' ')[0])

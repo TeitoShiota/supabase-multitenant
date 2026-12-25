@@ -91,9 +91,8 @@ docker run -d \
   -e DATABASE_URL="postgresql://supabase_multitenant:testpassword123@supabase-multitenant-postgres:5432/supabase_multitenant" \
   -e NEXTAUTH_SECRET="test-secret-key-for-development-only" \
   -e NEXTAUTH_URL="http://localhost:3000" \
-  -e DATA_PATH=/data \
-  -v /tmp/supabase-multitenant-test/core:/data/core \
-  -v /tmp/supabase-multitenant-test/projects:/data/projects \
+  -e DATA_PATH=/tmp/supabase-multitenant-test \
+  -v /tmp/supabase-multitenant-test:/tmp/supabase-multitenant-test:rslave \
   -v /var/run/docker.sock:/var/run/docker.sock \
   supabase-multitenant:local
 
@@ -228,13 +227,12 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - NEXTAUTH_SECRET=${NEXTAUTH_SECRET}
       - NEXTAUTH_URL=${NEXTAUTH_URL}
-      - DATA_PATH=/data
+      - DATA_PATH=${DATA_PATH}
       - SUPABASE_CORE_REPO_URL=${SUPABASE_CORE_REPO_URL}
       - APP_NAME=${APP_NAME}
       - APP_URL=${APP_URL}
     volumes:
-      - ${DATA_PATH}/core:/data/core
-      - ${DATA_PATH}/projects:/data/projects
+      - ${DATA_PATH}:${DATA_PATH}:rslave
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - supabase-multitenant-network
@@ -272,6 +270,52 @@ echo "Access: http://${SERVER_IP}:3000"
 - [ ] Files created in correct path
 - [ ] Project deployment (docker compose up) works
 - [ ] Project deletion (complete cleanup) works
+
+---
+
+## 🛡️ Tenant isolation suite (audit evidence)
+
+`npm run test:isolation` proves that one organization cannot reach another's projects, keys,
+backups, members, roles, invitations or audit log, and (data plane) that one tenant's credentials
+do not open another tenant.
+
+**Control plane** (`tests/isolation/`): runs the real route handlers against a real Postgres with
+only the session and the host shell/Docker/network replaced. The route list is read from
+`src/app/**/route.ts`; `coverage.test.ts` fails when a route+method is missing from
+`tests/isolation/manifest.ts`, so a new route cannot ship untested. Every guarded route is attacked
+as the victim's neighbour (anonymous, no org, the other org's roles, the same org's roles below the
+needed permission, every unusable API-token shape), directly and with identifiers swapped in. A
+refusal must change no row, make no shell/Docker/network call and leak no byte of the other tenant.
+A route that is known to be open is marked `knownGap` in the manifest: it is reported as an open
+gap in the report, and fails the day it is fixed so the marker has to be removed.
+
+```bash
+docker run -d --name smt-iso-pg -e POSTGRES_PASSWORD=<throwaway> -e POSTGRES_DB=smt_iso -p 127.0.0.1:55439:5432 postgres:16-alpine
+export ISOLATION_DATABASE_URL=postgresql://postgres:<throwaway>@127.0.0.1:55439/smt_iso
+DATABASE_URL=$ISOLATION_DATABASE_URL npx prisma db push --skip-generate
+npm run test:isolation        # writes reports/isolation/<date>.json and .xml
+```
+
+The suite truncates every table, so it refuses to start unless `ISOLATION_DATABASE_URL` is set
+(never the ambient `DATABASE_URL`) and the database name contains `iso`, `isolation`, `test`,
+`throwaway` or `tmp`. `npm test` does not run it.
+
+**Data plane** (`tests/isolation/dataplane/dataplane.py`): needs a running preview
+(`scripts/ail-preview/preview.sh up`) and Docker; it is not part of CI. It creates two tenants
+through the panel, then probes from inside Docker: tenant A's database password and anon/service_role
+JWTs are refused by tenant B's Postgres, PostgREST and GoTrue (while B's own are accepted, as a
+control), B's database is unreachable from A's network, no tenant container has anything beyond what
+a tenant may have (an allowlist: binds under its own project dir, its own plain volumes, default
+capabilities, no devices, private namespaces, and a kernel mount table in which every row is explained
+by a declared mount or a runtime default; so no `docker.sock` under any name), every optional
+service group is enabled first so the edge runtime, realtime and storage are probed too, and nothing
+answers on the Envoy admin ports of the
+network gateway. Credentials reach the probes through `docker run -e NAME` and are scrubbed from
+the report. Run it under the preview lock, and it deletes its tenants when done:
+
+```bash
+flock ~/.hermes/smt-preview.lock npm run test:isolation:dataplane   # exit 2 + "SKIP" if no preview
+```
 
 ---
 
