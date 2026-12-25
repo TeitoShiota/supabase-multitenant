@@ -71,8 +71,15 @@ would cut live connections.
 - Restoring `pooler.env` from an older backup, recreating the metadata volume, or renewing the
   certificate are all safe: the panel notices that the stored state no longer matches (it keeps an
   identity record in the volume), registers every project again on the next deploy or
-  `POST /api/external-db/sync`, and restarts the pooler once if its tables are gone. A certificate
-  and key that do not belong together, an encrypted key, a dangling link or a directory are refused
-  with the path named, and the running pooler is left alone. Links are followed once and the
-  resolved files are the ones mounted.
+  `POST /api/external-db/sync`, and restarts the pooler once if its tables are gone.
+- The certificate and key are checked before the running pooler is touched. They must be PEM text
+  (no DER, no byte order mark), the key unencrypted and matching, the signature SHA-256 or stronger,
+  the certificate valid for `EXTERNAL_DB_HOST` (a SAN entry; the CN alone does not count) and inside
+  its validity period. Anything else, a dangling link or a directory is refused with the path named
+  and the running pooler is left alone. The checked bytes are copied to
+  `<DATA_PATH>/shared/pooler/tls-operator/` and the pooler mounts those copies, so the files only
+  need to be readable by the panel (a file bind works) and the Docker host never reads your path. A
+  renewal is picked up by the next deploy or sync; run the sync from your renewal hook. The previous
+  pooler is kept until the new one is healthy and is put back if the new one fails to start.
+- `<DATA_PATH>` may contain only letters, digits and `. _ - /`, because the pooler mounts files from it.
 - A project whose registration fails is skipped and reported by the sync; the others carry on.

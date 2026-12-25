@@ -112,10 +112,17 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   by that identity, so none of them counts as "unchanged" and each tenant is registered again. The
   record is written only after the pooler is healthy, so a failed step is found again by the next
   call. The pooler migrates only when it starts: a volume found without its tables gets the pooler
-  restarted once. Operator TLS files are read, parsed and checked as a pair before anything is
-  replaced; their links are resolved once and the resolved path is the one that is mounted, so a
-  renewal that is half done is refused (named paths, no file content in the message) and the working
-  pooler keeps running. A dangling link, a link loop, a directory and an encrypted key are refused too.
+  restarted once. Operator TLS files are checked against an allow-list before anything is replaced:
+  PEM text (no byte order mark, no DER), an unencrypted key that belongs to the certificate, a SHA-2
+  or EdDSA signature, a name that matches `EXTERNAL_DB_HOST` (what `sslmode=verify-full` checks) and
+  a validity period that includes now. Anything else, and a dangling link, a link loop or a
+  directory, is refused with the path named (no file content in the message) and the working pooler
+  keeps running. The checked bytes are copied into the panel's own `tls-operator/` directory next to
+  `pooler.env` (key 0600) and those copies are what the pooler mounts, because the Docker host
+  resolves an operator path itself and could see another file than the panel checked. A renewal is
+  picked up by the next deploy or sync, which compares content, not paths. The old pooler is stopped
+  and kept under another name until the new one is healthy; a failed start or health check puts it
+  back, and a crash in between is repaired by the next call.
 - One more shared container (~250 MiB idle, see `docs/reference/service-footprint.md`) when the
   feature is on, instead of one per project.
 - The SNI route stays open as a later addition for clients that can use it; nothing here blocks it.
