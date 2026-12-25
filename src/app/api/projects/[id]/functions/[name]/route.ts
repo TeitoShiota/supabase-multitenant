@@ -41,9 +41,11 @@ export async function DELETE(request: NextRequest, { params }: RouteContext) {
   const auth = await requireProjectPermission(request, id, 'project:deploy')
   if ('response' in auth && auth.response) return auth.response
   try {
-    await deleteFunction(auth.project.slug, name)
-    // Otherwise a running worker keeps answering for the deleted function.
-    await restartFunctionsRuntime(auth.project.slug)
+    // Otherwise a running worker keeps answering for the deleted function. The restart runs inside
+    // the delete's lifecycle slot so a queued pause is not undone by it.
+    await deleteFunction(auth.project.slug, name, {
+      onDeleted: () => restartFunctionsRuntime(auth.project.slug),
+    })
     await recordAudit({
       action: 'project.function.delete',
       organizationId: auth.project.organizationId,

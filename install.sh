@@ -359,6 +359,7 @@ services:
       - DATA_PATH=/data
       - SUPABASE_CORE_REPO_URL=${SUPABASE_CORE_REPO_URL}
       - SUPABASE_CORE_REF=${SUPABASE_CORE_REF}
+      - FUNCTIONS_MAX_UPLOAD_BYTES=${FUNCTIONS_MAX_UPLOAD_BYTES:-}
       - APP_NAME=${APP_NAME:-Supabase Multitenant}
       - APP_URL=${APP_URL:-http://localhost:3000}
     volumes:
