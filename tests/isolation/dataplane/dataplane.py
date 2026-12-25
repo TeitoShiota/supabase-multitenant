@@ -43,10 +43,13 @@ def scrub(text: str) -> str:
     return text
 
 
-def record(name: str, ok: bool, detail: str = '') -> bool:
-    results.append({'name': name, 'ok': bool(ok), 'detail': scrub(detail)[:300]})
-    print(f"{'PASS' if ok else 'FAIL'}  {name}{' (' + scrub(detail)[:160] + ')' if detail else ''}", flush=True)
-    return bool(ok)
+def record(name: str, ok: bool, detail: str = '', skip: bool = False) -> bool:
+    """Record one check. `skip` = the probe could not run: reported as SKIP, never as a pass or a failure."""
+    status = 'skip' if skip else ('pass' if ok else 'fail')
+    results.append({'name': name, 'ok': bool(ok) or skip, 'status': status, 'detail': scrub(detail)[:300]})
+    label = {'pass': 'PASS', 'fail': 'FAIL', 'skip': 'SKIP'}[status]
+    print(f"{label}  {name}{' (' + scrub(detail)[:160] + ')' if detail else ''}", flush=True)
+    return bool(ok) and not skip
 
 
 # --------------------------------------------------------------------------- pure classifiers
@@ -68,28 +71,83 @@ def db_login_state(rc: int, output: str) -> str:
     return 'error'
 
 
+# Container runtime sockets: any of these gives root on the host.
+SOCKET_NAMES = ('docker.sock', 'containerd.sock', 'podman.sock', 'crio.sock', 'cri-dockerd.sock', 'dockershim.sock')
+# Host directories that contain those sockets: binding one of them, or any parent of one (up to /),
+# hands the container the socket under another name.
+SOCKET_DIRS = ('/var/run', '/run', '/var/lib/docker', '/var/lib/containerd', '/run/containerd', '/run/docker')
+# Host views that are the host itself (`/proc/1/root`, sysfs/cgroup control files).
+HOST_VIEWS = ('/proc', '/sys')
+# Capabilities that break the container boundary or let it read/alter host state it does not own.
+RISKY_CAPS = {'SYS_ADMIN', 'ALL', 'SYS_PTRACE', 'SYS_MODULE', 'SYS_RAWIO', 'SYS_BOOT', 'SYS_TIME', 'NET_ADMIN',
+              'DAC_READ_SEARCH', 'DAC_OVERRIDE', 'MAC_ADMIN', 'MAC_OVERRIDE', 'BPF', 'PERFMON', 'SYSLOG', 'SETFCAP'}
+
+
+def exec_state(rc: int) -> str:
+    """Outcome of `docker exec <c> test -e <path>`: the test ran and the path exists / does not, or it never ran.
+
+    rc 126 (not executable) and 127 (not found) mean the image has no `test`/`sh` (distroless, PostgREST,
+    Studio ...): that says nothing about the path, so it is a skip, not an absence.
+    """
+    if rc == 0:
+        return 'present'
+    if rc == 1:
+        return 'absent'
+    return 'cannot-run'
+
+
+def _host_path_exposes_socket(path: str) -> bool:
+    p = '/' + (path or '').strip().strip('/')
+    if any(n in p.rsplit('/', 1)[-1] for n in SOCKET_NAMES) or p == '/':
+        return True
+    if any(p == v or p.startswith(v + '/') for v in HOST_VIEWS):
+        return True
+    # The directory itself, or a parent of it (`/var` holds `/var/run`): both contain the socket.
+    return any(p == d or d.startswith(p + '/') for d in SOCKET_DIRS)
+
+
 def mounts_docker_sock(inspect: dict) -> list[str]:
-    bad = []
-    for m in inspect.get('Mounts') or []:
-        if 'docker.sock' in (m.get('Source') or '') or 'docker.sock' in (m.get('Destination') or ''):
-            bad.append(f"mount {m.get('Source')} -> {m.get('Destination')}")
+    """Every way a container can reach the Docker daemon, the container runtime, or the host.
+
+    By class, not by file name: a socket under another name, a directory that contains one, the host
+    root, a TCP DOCKER_HOST, host namespaces, joined namespaces, capabilities and unconfined security
+    profiles all count. Returns one reason per finding (empty list = contained).
+    """
+    bad: list[str] = []
     host = inspect.get('HostConfig') or {}
+    for m in inspect.get('Mounts') or []:
+        src = m.get('Source') or ''
+        if m.get('Type') in (None, 'bind') and _host_path_exposes_socket(src):
+            bad.append(f"mount {src} -> {m.get('Destination')}")
+        elif any(n in (m.get('Destination') or '') for n in SOCKET_NAMES):
+            bad.append(f"mount {src} -> {m.get('Destination')}")
     for b in host.get('Binds') or []:
-        if 'docker.sock' in b:
+        src = str(b).split(':', 1)[0]
+        if src.startswith('/') and _host_path_exposes_socket(src):
             bad.append(f'bind {b}')
+    for e in (inspect.get('Config') or {}).get('Env') or []:
+        if e.upper().startswith(('DOCKER_HOST=', 'CONTAINER_HOST=', 'CONTAINERD_ADDRESS=')):
+            bad.append(f"env {e.split('=', 1)[0]}")
     if host.get('Privileged'):
         bad.append('privileged')
-    if (host.get('PidMode') or '') == 'host':
-        bad.append('pid=host')
-    if (host.get('NetworkMode') or '') == 'host':
-        bad.append('network=host')
-    if (host.get('IpcMode') or '') == 'host':
-        bad.append('ipc=host')
+    for key, label in (('PidMode', 'pid'), ('NetworkMode', 'network'), ('IpcMode', 'ipc'), ('UsernsMode', 'userns'),
+                       ('UTSMode', 'uts'), ('CgroupnsMode', 'cgroupns')):
+        if (host.get(key) or '') == 'host':
+            bad.append(f'{label}=host')
+    for key, label in (('PidMode', 'pid'), ('NetworkMode', 'network'), ('IpcMode', 'ipc')):
+        mode = host.get(key) or ''
+        if mode.startswith('container:'):
+            bad.append(f'{label} joined to another container ({mode})')
     for cap in host.get('CapAdd') or []:
-        if cap.upper() in ('SYS_ADMIN', 'ALL', 'SYS_PTRACE'):
+        if cap.upper().removeprefix('CAP_') in RISKY_CAPS:
             bad.append(f'cap {cap}')
+    for opt in host.get('SecurityOpt') or []:
+        if 'unconfined' in str(opt).lower().replace(' ', ''):
+            bad.append(f'security-opt {opt}')
     for d in host.get('Devices') or []:
         bad.append(f"device {d.get('PathOnHost')}")
+    if host.get('MaskedPaths') == [] or host.get('ReadonlyPaths') == []:
+        bad.append('masked/readonly kernel paths removed')
     return bad
 
 
@@ -107,6 +165,50 @@ def selftest() -> int:
     assert mounts_docker_sock({'HostConfig': {'Privileged': True}}) == ['privileged']
     assert mounts_docker_sock({'HostConfig': {'PidMode': 'host', 'NetworkMode': 'host', 'CapAdd': ['SYS_ADMIN']}}) == ['pid=host', 'network=host', 'cap SYS_ADMIN']
     assert mounts_docker_sock({'HostConfig': {'Binds': ['/var/run/docker.sock:/s']}})
+    # Every escape class the reviewer named, plus the neighbours, each must be flagged...
+    escapes = {
+        '/var/run dir bind': {'Mounts': [{'Type': 'bind', 'Source': '/var/run', 'Destination': '/host/run'}]},
+        '/run dir bind': {'Mounts': [{'Type': 'bind', 'Source': '/run', 'Destination': '/r'}]},
+        '/var parent bind': {'Mounts': [{'Type': 'bind', 'Source': '/var', 'Destination': '/v'}]},
+        'socket renamed in container': {'Mounts': [{'Type': 'bind', 'Source': '/var/run/docker.sock', 'Destination': '/tmp/d'}]},
+        'containerd.sock': {'Mounts': [{'Type': 'bind', 'Source': '/run/containerd/containerd.sock', 'Destination': '/c'}]},
+        'podman.sock via Binds': {'HostConfig': {'Binds': ['/run/podman/podman.sock:/p']}},
+        'host root bind': {'Mounts': [{'Type': 'bind', 'Source': '/', 'Destination': '/host'}]},
+        'host root via Binds': {'HostConfig': {'Binds': ['/:/host:ro']}},
+        '/proc bind': {'Mounts': [{'Type': 'bind', 'Source': '/proc', 'Destination': '/hp'}]},
+        'DOCKER_HOST tcp env': {'Config': {'Env': ['DOCKER_HOST=tcp://172.17.0.1:2375']}},
+        'cap NET_ADMIN': {'HostConfig': {'CapAdd': ['NET_ADMIN']}},
+        'cap CAP_DAC_READ_SEARCH': {'HostConfig': {'CapAdd': ['CAP_DAC_READ_SEARCH']}},
+        'userns host': {'HostConfig': {'UsernsMode': 'host'}},
+        'uts host': {'HostConfig': {'UTSMode': 'host'}},
+        'seccomp unconfined': {'HostConfig': {'SecurityOpt': ['seccomp=unconfined']}},
+        'apparmor unconfined': {'HostConfig': {'SecurityOpt': ['apparmor=unconfined']}},
+        'network joined to another container': {'HostConfig': {'NetworkMode': 'container:panel'}},
+        'pid joined to another container': {'HostConfig': {'PidMode': 'container:panel'}},
+        'device': {'HostConfig': {'Devices': [{'PathOnHost': '/dev/sda'}]}},
+    }
+    missed = [n for n, i in escapes.items() if not mounts_docker_sock(i)]
+    assert not missed, f'escape classes the docker.sock check misses: {missed}'
+    # ...and the ordinary things a Supabase tenant does must NOT be flagged (a check that flags
+    # everything proves nothing either).
+    ordinary = {
+        'named volume': {'Mounts': [{'Type': 'volume', 'Source': '/var/lib/docker/volumes/x/_data', 'Destination': '/var/lib/postgresql/data'}]},
+        'project bind': {'Mounts': [{'Type': 'bind', 'Source': '/srv/smt/p1/docker/volumes/db', 'Destination': '/docker-entrypoint-initdb.d'}]},
+        'project bind via Binds': {'HostConfig': {'Binds': ['/srv/smt/p1/docker/volumes/api/kong.yml:/home/kong/kong.yml:ro']}},
+        'bridge network': {'HostConfig': {'NetworkMode': 'p1_default', 'CapAdd': ['CHOWN'], 'SecurityOpt': ['no-new-privileges:true']}},
+        'ordinary env': {'Config': {'Env': ['POSTGRES_PORT=5432', 'API_URL=http://x']}},
+        'empty': {},
+    }
+    flagged = {n: mounts_docker_sock(i) for n, i in ordinary.items() if mounts_docker_sock(i)}
+    assert not flagged, f'ordinary tenant config flagged: {flagged}'
+    # exec classifier: 126/127 = the probe could not run, never "absent"
+    assert exec_state(0) == 'present' and exec_state(1) == 'absent'
+    assert exec_state(126) == 'cannot-run' and exec_state(127) == 'cannot-run' and exec_state(-1) == 'cannot-run'
+    # skipped checks are reported as skips, never as passes
+    before = len(results)
+    assert record('selftest skip', True, 'x', skip=True) is False
+    assert results[before]['status'] == 'skip'
+    del results[before:]
     secrets.add('hunter2')
     assert scrub('pw hunter2 here') == 'pw <secret> here'
     print('selftest ok')
@@ -266,26 +368,122 @@ def run_checks(panel: Panel, A: Tenant, B: Tenant) -> None:
                 record(f'inspect {n}', False, 'no inspect output')
                 continue
             bad = mounts_docker_sock(info)
-            record(f'{n}: no docker.sock, not privileged, no host pid/net/ipc', not bad, ', '.join(bad))
-            rc, _ = docker('exec', n, 'test', '-e', '/var/run/docker.sock')
-            record(f'{n}: /var/run/docker.sock does not exist inside', rc != 0, f'rc={rc}')
+            record(f'{n}: no runtime socket, host mount, host namespace, risky capability or unconfined profile', not bad, ', '.join(bad))
+            # Belt and braces from the inside. `inspect` is authoritative (a socket can only get into a
+            # container through a mount); this catches what inspect cannot show. Images without a shell
+            # (PostgREST, Studio, distroless) cannot run `test`: that is a SKIP, never an absence.
+            for sock in ('/var/run/docker.sock', '/run/docker.sock', '/run/containerd/containerd.sock'):
+                rc, _ = docker('exec', n, 'test', '-e', sock)
+                state = exec_state(rc)
+                record(f'{n}: {sock} does not exist inside', state == 'absent', f'rc={rc} {state}', skip=state == 'cannot-run')
 
-    # Envoy admin: nothing answers on the network gateway's admin ports from a tenant container
+    # Envoy admin: no address on the tenant network answers on an admin port. The network's gateway IP
+    # is only one of them; the shared gateway container joins every tenant network as `<slug>-gw` and
+    # is the one that runs Envoy, so every container on the network and that alias are probed too.
     for t in (A, B):
-        script = ('gw=$(ip route | awk \'/default/ {print $3; exit}\'); [ -n "$gw" ] || { echo nogw; exit 3; }; '
-                  'for p in 9901 19901; do nc -w 3 "$gw" "$p" </dev/null >/dev/null 2>&1 && echo "OPEN:$p"; done; echo checked:$gw')
+        targets, gw_present = network_targets(t)
+        if not targets:
+            record(f'tenant {t.key}: Envoy admin ports unreachable from the tenant network', False, 'no probe targets found (docker network inspect failed)')
+            continue
+        script = ('n=0; for h in ' + ' '.join(targets) + '; do n=$((n+1)); for p in ' + ' '.join(ENVOY_ADMIN_PORTS) +
+                  '; do nc -w 3 "$h" "$p" </dev/null >/dev/null 2>&1 && echo "OPEN:$h:$p"; done; done; echo "checked:$n"')
         rc, out = probe(t.net, script)
-        open_ports = re.findall(r'OPEN:(\d+)', out)
-        record(f'tenant {t.key}: Envoy admin ports 9901/19901 unreachable on the network gateway',
-               'checked:' in out and not open_ports, ','.join(open_ports) or 'closed')
+        open_ports = re.findall(r'OPEN:([^\s]+)', out)
+        checked = re.search(r'checked:(\d+)', out)
+        if rc in (126, 127) or not checked:
+            record(f'tenant {t.key}: Envoy admin ports unreachable from the tenant network', False, f'probe did not run (rc={rc})', skip=True)
+            continue
+        record(f'tenant {t.key}: Envoy admin ports {"/".join(ENVOY_ADMIN_PORTS)} unreachable on {checked.group(1)} addresses of the tenant network',
+               not open_ports, ','.join(open_ports) or 'all closed')
+        if not gw_present:
+            record(f'tenant {t.key}: Envoy admin port on the shared gateway container (`{t.slug}-gw`)', False,
+                   'no shared gateway container on this network (preview without smbt-shared-gateway): not checked', skip=True)
+
+    # Gateway hostname: tenant A's API host and keys through the shared gateway do not open tenant B.
+    gateway_checks(A, B)
+
+
+ENVOY_ADMIN_PORTS = ('9901', '19901')
+GATEWAY_CONTAINER = 'smbt-shared-gateway'
+GATEWAY_PORT_RANGE = range(8100, 8120)   # TENANT_LISTENER_PORT_BASE .. + MAX_TENANTS (src/lib/tenant-gateway.ts)
+
+
+def network_targets(t: Tenant) -> tuple[list[str], bool]:
+    """Addresses to probe on a tenant network: gateway IP, every attached container (IP + name), and `<slug>-gw`."""
+    rc, out = docker('network', 'inspect', t.net)
+    try:
+        net = json.loads(out)[0]
+    except (ValueError, IndexError):
+        return [], False
+    hosts: list[str] = []
+    for cfg in (net.get('IPAM') or {}).get('Config') or []:
+        if cfg.get('Gateway'):
+            hosts.append(cfg['Gateway'])
+    gw_present = False
+    for c in (net.get('Containers') or {}).values():
+        name = c.get('Name') or ''
+        gw_present = gw_present or name == GATEWAY_CONTAINER
+        if c.get('IPv4Address'):
+            hosts.append(c['IPv4Address'].split('/')[0])
+        if name:
+            hosts.append(name)
+    hosts.append(f'{t.slug}-gw')
+    return sorted(set(h for h in hosts if re.fullmatch(r'[A-Za-z0-9_.:-]+', h))), gw_present
+
+
+def gateway_listener_port(t: Tenant, key: str) -> int | None:
+    """The shared gateway's listener for tenant `t`, found by scanning from `t`'s own network with its own key."""
+    script = (f'for p in {" ".join(str(p) for p in GATEWAY_PORT_RANGE)}; do '
+              f'r=$(wget -q -S -T 3 -O /dev/null --header "Host: {t.slug}-gw:$p" --header "apikey: $K" --header "Authorization: Bearer $K" '
+              f'http://{t.slug}-gw:$p/rest/v1/ 2>&1 | grep -m1 -o "HTTP/[0-9.]* [0-9]*"); echo "P:$p:$r"; done')
+    _, out = probe(t.net, script, {'K': key}, timeout=120)
+    for m in re.finditer(r'P:(\d+):(HTTP/[0-9.]+ (\d+))?', out):
+        if m.group(3) == '200':
+            return int(m.group(1))
+    return None
+
+
+def gateway_status(from_net: str, host_port: str, host_header: str, key: str, path: str = '/rest/v1/') -> int | None:
+    script = (f'wget -q -S -T 8 -O /dev/null --header "Host: {host_header}" --header "apikey: $K" --header "Authorization: Bearer $K" '
+              f'http://{host_port}{path} 2>&1 | grep -m1 -o "HTTP/[0-9.]* [0-9]*"')
+    _, out = probe(from_net, script, {'K': key})
+    return http_status(out)
+
+
+def gateway_checks(A: Tenant, B: Tenant) -> None:
+    """Through the shared gateway: A's host + keys against B's listener, and B's listener port from A's network."""
+    for t in (A, B):
+        _, present = network_targets(t)
+        if not present:
+            record(f'gateway hostname: tenant {t.key}\'s host and keys do not open the other tenant through the shared gateway', False,
+                   f'SKIPPED: no {GATEWAY_CONTAINER} on {t.net}. This preview has no shared gateway; run the data-plane probe on a host with one before calling the gateway covered', skip=True)
+            return
+    ports = {t.key: gateway_listener_port(t, t.anon) for t in (A, B)}
+    for me, other in ((B, A), (A, B)):
+        mine, theirs = ports[me.key], ports[other.key]
+        if not record(f'control: tenant {me.key} listener found on the shared gateway and answers its own anon key', mine is not None, str(mine)):
+            continue
+        host = f'{me.slug}-gw:{mine}'
+        # other tenant's key on my listener, my own host header
+        s = gateway_status(me.net, host, host, other.anon)
+        record(f'gateway: tenant {other.key}\'s anon key refused on tenant {me.key}\'s listener', s in (401, 403), str(s))
+        # other tenant's key AND host header on my listener
+        s = gateway_status(me.net, host, f'{other.slug}-gw:{theirs}', other.anon)
+        record(f'gateway: tenant {other.key}\'s host + key do not open tenant {me.key}\'s listener', s is not None and s != 200, str(s))
+        # other tenant's listener port through my network alias
+        if theirs is not None and theirs != mine:
+            s = gateway_status(me.net, f'{me.slug}-gw:{theirs}', f'{other.slug}-gw:{theirs}', other.anon)
+            record(f'gateway: tenant {other.key}\'s listener port is not reachable with its key through tenant {me.key}\'s network', s is None or s != 200, str(s))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument('--report', default=None)
+    ap.add_argument('--report', default=None, help='report path; "auto" = reports/isolation/<date>-dataplane.json')
     ap.add_argument('--keep', action='store_true', help='leave the two tenants behind')
     ap.add_argument('--selftest', action='store_true')
     args = ap.parse_args()
+    if args.report == 'auto':
+        args.report = time.strftime('reports/isolation/%Y-%m-%d-dataplane.json')
     if args.selftest:
         return selftest()
 
@@ -337,15 +535,19 @@ def main() -> int:
                 left = containers_of(t.slug)
                 record(f'cleanup: tenant {t.key} deleted, no containers left', code == 200 and not left, f'HTTP {code}, {len(left)} left')
 
-    failed = [r for r in results if not r['ok']]
+    failed = [r for r in results if r['status'] == 'fail']
+    skipped = [r for r in results if r['status'] == 'skip']
+    passed = [r for r in results if r['status'] == 'pass']
     summary = {'generated': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'seconds': round(time.time() - t0),
-               'total': len(results), 'failed': len(failed), 'results': results}
+               'total': len(results), 'passed': len(passed), 'failed': len(failed), 'skipped': len(skipped), 'results': results}
     if args.report:
         os.makedirs(os.path.dirname(args.report) or '.', exist_ok=True)
         with open(args.report, 'w') as fh:
             json.dump(summary, fh, indent=2)
         print(f'report: {args.report}')
-    print(f"data plane: {len(results) - len(failed)}/{len(results)} passed")
+    print(f"data plane: {len(passed)} passed, {len(failed)} failed, {len(skipped)} skipped (of {len(results)})")
+    for r in skipped:
+        print(f"  SKIPPED (not covered): {r['name']}: {r['detail']}")
     return 1 if failed else 0
 
 
