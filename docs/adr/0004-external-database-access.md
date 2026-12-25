@@ -117,8 +117,13 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   RSA or ECDSA signature, a key of RSA 2048+ or EC P-256/P-384 (EdDSA is refused: the supabase CLI's
   Go TLS rejects it, which would break `db push`), a subjectAltName entry that matches
   `EXTERNAL_DB_HOST` label by label (what `sslmode=verify-full` checks; the CN does not count), no
-  unknown critical extension, keyUsage with digitalSignature and EKU with serverAuth when present,
-  every chain block parseable, and a validity period that includes now. Anything else, and a dangling link, a link loop or a
+  unknown critical extension, keyUsage with digitalSignature and EKU with serverAuth when present
+  (`anyExtendedKeyUsage` alone and nsCertType without SSL server are refused, as OpenSSL does for a
+  server), a validity period that includes now, and a served chain in which every link is checked as
+  a verify-full client does (each certificate issued the one before it, CA:TRUE, keyCertSign,
+  nsCertType SSL CA, path length, plain dNSName constraints that allow the host, no unknown critical
+  extension, SHA-2 and an allowed key, valid dates; a leaf that is not self-signed needs its issuer
+  after it, nothing may follow a self-signed certificate). Anything else, and a dangling link, a link loop or a
   directory, is refused with the path named (no file content in the message) and the working pooler
   keeps running. The checked bytes are copied into the panel's own `tls-operator/` directory next to
   `pooler.env` (key 0600) and those copies are what the pooler mounts, because the Docker host

@@ -78,7 +78,16 @@ would cut live connections.
   refused: the supabase CLI or libpq rejects them), a SAN entry for `EXTERNAL_DB_HOST` matched label
   by label (the CN alone does not count; a wildcard must be a whole first label, like `*.example.com`),
   no unknown critical extension, keyUsage with digitalSignature and extendedKeyUsage with serverAuth
-  when present, every CERTIFICATE block in the file valid, and inside its validity period. Anything else, a dangling link or a directory is refused with the path named
+  when present (`anyExtendedKeyUsage` alone and an `nsCertType` without SSL server are refused, as
+  OpenSSL refuses them for a server), and inside its validity period. The certificate file is served
+  as the chain, so give it the full chain, leaf first (`fullchain.pem`, not `cert.pem`). Every link
+  is checked as a verify-full client checks it: each certificate must have issued the one before
+  it (name, key id and signature), be a CA (`CA:TRUE`, keyCertSign, serverAuth if it has an EKU,
+  `nsCertType` with SSL CA), be inside its validity period, and have a SHA-2 signature and an allowed
+  key; path length and plain DNS name constraints must allow the host; an unknown critical extension
+  or a constraint of another type is refused. The chain ends at the first self-signed certificate, or
+  at an intermediate whose root the client already trusts; a leaf that is not self-signed and has no
+  issuer after it is refused. Anything else, a dangling link or a directory is refused with the path named
   and the running pooler is left alone. The checked bytes are copied to
   `<DATA_PATH>/shared/pooler/tls-operator/` and the pooler mounts those copies, so the files only
   need to be readable by the panel (a file bind works) and the Docker host never reads your path. A
