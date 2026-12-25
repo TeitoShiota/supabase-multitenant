@@ -40,7 +40,7 @@
  * (e.g. a remote daemon with its own path mapping).
  */
 import * as crypto from 'crypto'
-import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { existsSync, lstatSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import * as http from 'http'
 import * as os from 'os'
 import * as path from 'path'
@@ -362,9 +362,40 @@ async function classifyBindSource(options: DockerInspectOptions, source: string)
   return 'unknown'
 }
 
+/**
+ * The first component of `p` (from the root down) that is a symbolic link the panel cannot follow to
+ * its end, or null. Such a link is not "a path that does not exist yet": the HOST follows the link
+ * text on its own filesystem and binds whatever it has there, so nothing the panel sees about it
+ * (not even its nearest existing ancestor) is evidence. Covers the path itself, an ancestor, and any
+ * hop of a chain (a chain that dangles anywhere makes its first link fail to resolve).
+ */
+export function unresolvableLink(p: string): string | null {
+  const abs = path.posix.resolve(p)
+  let current = ''
+  for (const part of abs.split('/').filter(Boolean)) {
+    current = `${current}/${part}`
+    let link: boolean
+    try {
+      link = lstatSync(current).isSymbolicLink()
+    } catch {
+      // does not exist at all: nothing below it exists either, so no link can lie below it
+      return null
+    }
+    if (!link) continue
+    try {
+      statSync(current)
+    } catch {
+      return current
+    }
+  }
+  return null
+}
+
 /** `dir`, or its nearest existing ancestor directory: a directory that is not created yet cannot be a stale mount. */
 export function existingDir(dir: string): string | null {
   let d = path.posix.resolve(dir)
+  // a dangling link in the way is not a missing directory (see unresolvableLink): cannot be verified
+  if (unresolvableLink(d) !== null) return null
   for (;;) {
     try {
       if (statSync(d).isDirectory()) return d

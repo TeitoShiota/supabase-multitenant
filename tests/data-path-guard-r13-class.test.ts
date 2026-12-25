@@ -161,7 +161,7 @@ describe('file source: every hop of the file itself is probed by its link text',
   })
 
   it('a chain through relative links, all inside the data dirs: ok', async () => {
-    fs.symlinkSync('../../../../../real/x.sql', path.join(dockerDir, 'volumes', 'hop.sql'))
+    fs.symlinkSync('../../../../real/x.sql', path.join(dockerDir, 'volumes', 'hop.sql'))
     fs.symlinkSync('../hop.sql', file())
     await expect(call([file()], host([ghost]))).resolves.toBeUndefined()
   })

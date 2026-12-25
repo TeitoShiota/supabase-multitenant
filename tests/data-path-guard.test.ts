@@ -430,11 +430,11 @@ describe('against a real unix-socket docker API', () => {
       expect(fs.readdirSync(data)).toEqual([])
     })
 
-    it('a dangling symlink in the way is not a directory: probed through its parent', async () => {
+    it('a dangling symlink in the way cannot be verified: the host would follow its text (nothing asked)', async () => {
       fs.symlinkSync('/nonexistent-smt-target', path.join(data, 'projects'))
       handler = realisticDaemon((source) => fs.existsSync(source))
-      expect(await dockerHostSees({ socketPath: sock })(path.join(data, 'projects'))).toBe('yes')
-      expect(path.dirname(JSON.parse(requests[1].body).HostConfig.Mounts[0].Source)).toBe(data)
+      expect(await dockerHostSees({ socketPath: sock })(path.join(data, 'projects'))).toBe('unknown')
+      expect(requests).toHaveLength(0)
     })
 
     it('a path with spaces, unicode and quote characters works and stays inside the directory', async () => {

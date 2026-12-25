@@ -21,6 +21,7 @@ import {
   assertComposeBinds,
   bindDirsToProbe,
   bindSourcesFromConfig,
+  planBindChecks,
 } from '../src/lib/compose-binds'
 import { DataPathError, dockerHostSees, type GuardDeps, type HostSees } from '../src/lib/data-path-guard'
 
@@ -115,10 +116,11 @@ describe('bindDirsToProbe: which directory the host is asked about', () => {
     expect(bindDirsToProbe([missing], roots())).toEqual([missing])
   })
 
-  it('a dangling symlink source is passed on as it is', () => {
+  it('a dangling symlink source is not probed: it is refused (the host follows the link text)', () => {
     const link = path.join(dockerDir, 'volumes', 'link')
     fs.symlinkSync('/nonexistent-smt-target', link)
-    expect(bindDirsToProbe([link], roots())).toEqual([link])
+    expect(bindDirsToProbe([link], roots())).toEqual([])
+    expect(planBindChecks([link], roots(), []).refusals).toHaveLength(1)
   })
 
   it('many sources in one directory give one probe', () => {

@@ -30,7 +30,7 @@ import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSy
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 
-import { assertDataPathDirs, DataPathError, ownMountPoints, probeDirs, type GuardDeps } from './data-path-guard'
+import { assertDataPathDirs, DataPathError, ownMountPoints, probeDirs, unresolvableLink, type GuardDeps } from './data-path-guard'
 
 const execFileAsync = promisify(execFile)
 
@@ -163,6 +163,13 @@ export function planBindChecks(sources: string[], roots: string[], ownMounts: st
     if (!normRoots.some((root) => inside(lexical, root))) continue
     if (tooManyLinks(lexical)) {
       refusals.push(`${lexical} (too many symbolic links: the host cannot resolve it either)`)
+      continue
+    }
+    // A link that dangles in the panel is not a source that is "missing, Docker creates it": the host
+    // follows the link text and binds whatever it has there. Nothing the panel sees proves that.
+    const dangling = unresolvableLink(lexical)
+    if (dangling !== null) {
+      refusals.push(`${lexical} (${dangling === lexical ? 'it is' : `${dangling} is`} a symbolic link that does not resolve in the panel; the host would follow it on its own filesystem)`)
       continue
     }
     const real = realOf(lexical)

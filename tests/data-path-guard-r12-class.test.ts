@@ -195,7 +195,8 @@ describe('class 1: symlinks the panel resolves and the host resolves on its own'
     expect(() => bindDirsToProbe([loopA, loopB], [data, dockerDir])).not.toThrow()
     const dangling = path.join(dockerDir, 'volumes', 'dangling')
     fs.symlinkSync('/nonexistent-smt-target', dangling)
-    expect(bindDirsToProbe([dangling], [data, dockerDir])).toEqual([dangling])
+    expect(bindDirsToProbe([dangling], [data, dockerDir])).toEqual([])
+    expect(planBindChecks([dangling], [data, dockerDir], []).refusals).toHaveLength(1)
   })
 
   it('a source outside the data dirs that is a symlink is still the operator\'s choice: not probed', () => {
