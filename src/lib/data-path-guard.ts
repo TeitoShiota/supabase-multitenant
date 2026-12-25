@@ -116,10 +116,19 @@ function norm(p: string): string {
   return path.posix.normalize(p).replace(/(.)\/+$/, '$1')
 }
 
-/** True when `child` is `dir` itself or below it (whole path segments, not a string prefix). */
-function isUnder(child: string, dir: string): boolean {
-  return child === dir || child.startsWith(dir === '/' ? '/' : `${dir}/`)
+/**
+ * True when `child` is `dir` itself or below it. One owner for every "at or below" decision: it
+ * compares whole path segments of the resolved paths, so `data..x` is not below `data` and a child
+ * named `..x` is below its parent. A `..` segment is resolved first, never read as a name.
+ */
+export function isAtOrBelow(child: string, dir: string): boolean {
+  const c = path.posix.resolve('/', child)
+  const d = path.posix.resolve('/', dir)
+  if (d === '/') return true
+  return c === d || c.startsWith(`${d}/`)
 }
+
+const isUnder = isAtOrBelow
 
 const octal = (f: string) => f.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8)))
 

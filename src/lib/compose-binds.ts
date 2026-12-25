@@ -30,7 +30,7 @@ import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSy
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 
-import { assertDataPathDirs, DataPathError, ownMountPoints, probeDirs, unresolvableLink, type GuardDeps } from './data-path-guard'
+import { assertDataPathDirs, DataPathError, isAtOrBelow, ownMountPoints, probeDirs, unresolvableLink, type GuardDeps } from './data-path-guard'
 
 const execFileAsync = promisify(execFile)
 
@@ -91,10 +91,7 @@ export function bindSourcesFromConfig(config: unknown): string[] {
   return [...found]
 }
 
-const inside = (p: string, root: string): boolean => {
-  const rel = path.posix.relative(root, p)
-  return rel === '' || (!rel.startsWith('..') && !path.posix.isAbsolute(rel))
-}
+const inside = isAtOrBelow
 
 /** Realpath of `p`; for a path that does not exist (yet) the realpath of its nearest existing ancestor plus the rest. */
 function realOf(p: string): string {
