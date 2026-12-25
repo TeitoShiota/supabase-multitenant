@@ -28,4 +28,4 @@
     key: "{{ smt_backup_authorized_pubkey }}"
     exclusive: true
     key_options: >-
-      restrict,from="{{ smt_backup_source_ip }}",command="{{ smt_backup_rrsync }} -wo {{ smt_backup_target_dir }}"
+      restrict,from="{{ smt_backup_source_ip }}",command="{{ smt_backup_rrsync }} -wo -no-del -no-overwrite {{ smt_backup_target_dir }}"

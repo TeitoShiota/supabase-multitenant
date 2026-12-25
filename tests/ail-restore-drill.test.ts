@@ -126,6 +126,22 @@ describe('ail-restore-drill.sh', () => {
     expect(dockerCalls()).toEqual([])
   })
 
+  it.each(['-x-1788963289601', '--1788963289601', '-'])(
+    'accepts a project whose slug starts with a dash (%j): the panel makes those from names like "Ørestad"',
+    (slug) => {
+      const d = path.join(tmp, 'backups', 'dash')
+      mkdirSync(d, { recursive: true })
+      const name = `${slug}_database_20261224T130000Z.dump`
+      writeFileSync(path.join(d, name), 'dump')
+      const r = run(['--dir', d])
+      // It got past argument validation to the docker stage (the stub docker fails there, which is
+      // not a usage error): exit 2 would mean "refused the name".
+      expect(r.stderr).not.toContain('no <slug>_database_<stamp>.dump')
+      expect(r.status).not.toBe(2)
+      expect(run(['--file', path.join(d, name)]).status).not.toBe(2)
+    }
+  )
+
   it('refuses a symlinked dump, directory or sidecar', () => {
     writeSet()
     const link = path.join(tmp, 'link.dump')

@@ -73,7 +73,7 @@ done
 [[ -z $SOURCE || $SOURCE =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || usage "--source is not a container name"
 case "$LOCK" in /*) ;; *) usage "SMT_AIL_LOCK must be an absolute path" ;; esac
 
-NAME_RE='^([a-z0-9][a-z0-9_-]{0,199})_database_([0-9]{8}T[0-9]{6}Z)\.dump$'
+NAME_RE='^([a-z0-9_-]{1,200})_database_([0-9]{8}T[0-9]{6}Z)\.dump$'
 DB_RE='^[A-Za-z_][A-Za-z0-9_]{0,62}$'
 
 if [ -n "$DIR" ]; then

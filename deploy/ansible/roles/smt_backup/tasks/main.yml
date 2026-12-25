@@ -6,6 +6,8 @@
       - smt_backup_user is match('^[a-z_][a-z0-9_-]{0,31}$')
       - smt_backup_target_dir is match('^/[A-Za-z0-9._/-]+$')
       - "'..' not in smt_backup_target_dir"
+      - smt_backup_rsync_path is match('^/[A-Za-z0-9._/-]*$')
+      - "'..' not in smt_backup_rsync_path"
     fail_msg: smt_backup_* variables are missing or unsafe
 
 - name: Receiving side

@@ -4,7 +4,11 @@ smt_backup_side: source
 
 # --- both sides ---------------------------------------------------------------------------------
 smt_backup_user: smtbackup
-smt_backup_target_dir: /srv/smt-backups         # BACKUP_OFFSITE_RSYNC_PATH; one sub-directory per project
+smt_backup_target_dir: /srv/smt-backups         # target side: the directory rrsync is locked to; one sub-directory per project
+# BACKUP_OFFSITE_RSYNC_PATH as the source writes it. rrsync resolves every path relative to the
+# directory it is locked to, so this is "/" (files land in <smt_backup_target_dir>/<slug>/).
+# Writing smt_backup_target_dir here would nest them in <dir>/<dir>/<slug>/.
+smt_backup_rsync_path: /
 
 # --- target side --------------------------------------------------------------------------------
 # Public half of the source's key (a public key is not a secret; it may live in the inventory).
