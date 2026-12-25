@@ -51,7 +51,7 @@ vi.mock('@/lib/api-tokens', () => ({
   apiTokenErrorResponse: (e: { message?: string; status?: number }) =>
     Response.json({ error: e.message }, { status: e.status ?? 500 }),
 }))
-vi.mock('@/lib/paths', () => ({ getProjectsBasePath: () => mocks.dir }))
+vi.mock('@/lib/paths', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.dir }))
 vi.mock('@/lib/compose-config', () => ({ effectiveServiceEnv: async () => null }))
 vi.mock('@/lib/service-groups', () => ({
   recreateServices: mocks.recreate,

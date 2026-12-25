@@ -35,7 +35,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/db", () => ({
   prisma: { project: { findUnique: mocks.projectFind }, projectEnvVar: { upsert: mocks.upsert }, $transaction: (ops: Promise<unknown>[]) => Promise.all(ops) },
 }));
-vi.mock("@/lib/paths", () => ({ getProjectsBasePath: () => mocks.dir }));
+vi.mock("@/lib/paths", async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.dir }));
 vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate, projectIsUp: async () => true, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }));
 vi.mock("@/lib/compose-config", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/compose-config")>();
@@ -71,7 +71,10 @@ const LIST = `services:\n  auth:\n    image: supabase/gotrue:v2.200.0\n    envir
 
 /** The five managed values auth gets, as compose renders them; an unset key is GoTrue's default. */
 async function runs(): Promise<Record<string, string>> {
-  const env = (await effectiveServiceEnv(docker(), "auth")) ?? {};
+  const asked = await effectiveServiceEnv(docker(), "auth");
+  // null = compose was not asked (or could not render): every answer below would be the panel's own fallback.
+  expect(asked, "docker compose config must answer, or this test checks nothing").not.toBeNull();
+  const env = asked ?? {};
   const norm = (k: string, v: string | undefined) => {
     if (v === undefined || v === "") return GOTRUE_DEFAULT[k];
     if (k === M) return String(Number(v));

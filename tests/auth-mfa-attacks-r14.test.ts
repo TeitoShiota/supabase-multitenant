@@ -58,7 +58,7 @@ vi.mock('@/lib/db', () => ({
     $transaction: (a: unknown) => transaction(a),
   },
 }))
-vi.mock('@/lib/paths', () => ({ getProjectsBasePath: () => mocks.base }))
+vi.mock('@/lib/paths', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.base }))
 vi.mock('@/lib/compose-config', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/compose-config')>()),
   effectiveServiceEnv: mocks.effective,

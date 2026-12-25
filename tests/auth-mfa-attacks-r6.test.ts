@@ -39,7 +39,7 @@ vi.mock("@/lib/db", () => ({
     projectEnvVar: { upsert: mocks.upsert }, $transaction: (ops: Promise<unknown>[]) => Promise.all(ops),
   },
 }));
-vi.mock("@/lib/paths", () => ({ getProjectsBasePath: () => mocks.dir }));
+vi.mock("@/lib/paths", async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.dir }));
 vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate, projectIsUp: async () => true, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }));
 
 import { readMfa, saveMfa } from "@/lib/auth-provider-settings";

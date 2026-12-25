@@ -40,7 +40,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/db", () => ({
   prisma: { project: { findUnique: mocks.projectFind }, projectEnvVar: { upsert: mocks.upsert }, $transaction: (ops: Promise<unknown>[]) => Promise.all(ops) },
 }));
-vi.mock("@/lib/paths", () => ({ getProjectsBasePath: () => mocks.dir }));
+vi.mock("@/lib/paths", async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.dir }));
 vi.mock("@/lib/service-groups", () => ({
   recreateServices: mocks.recreate,
   projectIsUp: async () => true,
@@ -78,7 +78,10 @@ const STOCK_PHONE = `      # ${PE}: \${MFA_PHONE_ENROLL_ENABLED}\n      # ${PV}:
 
 /** What auth gets per managed key: GoTrue's default when unset, a normalised value, or INVALID:<raw>. */
 async function runs(): Promise<Record<string, string>> {
-  const env = (await effectiveServiceEnv(docker(), "auth")) ?? {};
+  const asked = await effectiveServiceEnv(docker(), "auth");
+  // null = compose was not asked (or could not render): every answer below would be the panel's own fallback.
+  expect(asked, "docker compose config must answer, or this test checks nothing").not.toBeNull();
+  const env = asked ?? {};
   const norm = (k: string, v: string | undefined) => {
     if (v === undefined || v === "") return GOTRUE_DEFAULT[k];
     if (k === M) return /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(v) ? String(Number(v)) : `INVALID:${v}`;

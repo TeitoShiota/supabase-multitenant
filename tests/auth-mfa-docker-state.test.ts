@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/db', () => ({
   prisma: { project: { findUnique: mocks.projectFind }, projectEnvVar: { upsert: mocks.upsert }, $transaction: (ops: Promise<unknown>[]) => Promise.all(ops) },
 }))
-vi.mock('@/lib/paths', () => ({ getProjectsBasePath: () => mocks.dir }))
+vi.mock('@/lib/paths', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/paths')>()), getProjectsBasePath: () => mocks.dir }))
 vi.mock('@/lib/compose-config', () => ({ effectiveServiceEnv: async () => null }))
 vi.mock('@/lib/service-groups', () => ({
   recreateServices: mocks.recreate,
