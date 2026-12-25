@@ -308,7 +308,8 @@ through the panel, then probes from inside Docker: tenant A's database password 
 JWTs are refused by tenant B's Postgres, PostgREST and GoTrue (while B's own are accepted, as a
 control), B's database is unreachable from A's network, no tenant container has anything beyond what
 a tenant may have (an allowlist: binds under its own project dir, its own plain volumes, default
-capabilities, no devices, private namespaces; so no `docker.sock` under any name), every optional
+capabilities, no devices, private namespaces, and a kernel mount table in which every row is explained
+by a declared mount or a runtime default; so no `docker.sock` under any name), every optional
 service group is enabled first so the edge runtime, realtime and storage are probed too, and nothing
 answers on the Envoy admin ports of the
 network gateway. Credentials reach the probes through `docker run -e NAME` and are scrubbed from
