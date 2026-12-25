@@ -18,7 +18,7 @@ vi.mock('@/lib/db', () => ({
   prisma: { project: { findUnique: mocks.projectFind }, projectEnvVar: { upsert: mocks.upsert } },
 }))
 vi.mock('@/lib/paths', () => ({ getProjectsBasePath: () => mocks.dir }))
-vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate }))
+vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }))
 vi.mock('@/lib/access', () => ({
   requireProjectPermission: mocks.requirePerm,
   recordAudit: mocks.recordAudit,
@@ -46,7 +46,7 @@ beforeEach(async () => {
   await fsp.writeFile(path.join(docker, '.env'), 'POSTGRES_PASSWORD=keepme\nJWT_SECRET=keepme2\n')
   await fsp.writeFile(path.join(docker, 'docker-compose.yml'), COMPOSE)
   envVars = []
-  mocks.projectFind.mockReset().mockImplementation(async () => ({ slug: 'acme', envVars: [...envVars] }))
+  mocks.projectFind.mockReset().mockImplementation(async () => ({ slug: 'acme', status: 'active', envVars: [...envVars] }))
   mocks.upsert.mockReset().mockImplementation(async (a: { create: { key: string; value: string } }) => {
     envVars = [...envVars.filter((e) => e.key !== a.create.key), { key: a.create.key, value: a.create.value }]
   })

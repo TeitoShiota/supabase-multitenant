@@ -36,7 +36,7 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 vi.mock("@/lib/paths", () => ({ getProjectsBasePath: () => mocks.dir }));
-vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate }));
+vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }));
 
 import { readMfa, saveMfa } from "@/lib/auth-provider-settings";
 
@@ -88,7 +88,7 @@ beforeEach(async () => {
   envVars = [];
   mocks.projectFind
     .mockReset()
-    .mockImplementation(async () => ({ slug: "acme", envVars: [...envVars] }));
+    .mockImplementation(async () => ({ slug: "acme", status: "active", envVars: [...envVars] }));
   mocks.upsert
     .mockReset()
     .mockImplementation(async (a: { create: { key: string; value: string } }) => {

@@ -22,7 +22,7 @@ vi.mock("@/lib/db", () => ({
   prisma: { project: { findUnique: mocks.projectFind }, projectEnvVar: { upsert: mocks.upsert } },
 }));
 vi.mock("@/lib/paths", () => ({ getProjectsBasePath: () => mocks.dir }));
-vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate }));
+vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }));
 vi.mock("@/lib/compose-config", () => ({ effectiveServiceEnv: mocks.effective }));
 
 import { parseComposeEnvFile } from "@/lib/auth-providers";
@@ -40,7 +40,7 @@ beforeEach(async () => {
   await fsp.mkdir(docker(), { recursive: true });
   await fsp.writeFile(path.join(docker(), "docker-compose.yml"), COMPOSE);
   await fsp.writeFile(path.join(docker(), ".env"), ENV);
-  mocks.projectFind.mockReset().mockResolvedValue({ slug: "acme", envVars: [] });
+  mocks.projectFind.mockReset().mockResolvedValue({ slug: "acme", status: "active", envVars: [] });
   mocks.upsert.mockReset().mockResolvedValue(undefined);
   mocks.recreate.mockReset().mockResolvedValue(["auth"]);
   mocks.effective.mockReset().mockResolvedValue(null);

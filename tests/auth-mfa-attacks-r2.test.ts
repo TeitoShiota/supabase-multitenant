@@ -26,7 +26,7 @@ vi.mock('@/lib/db', () => ({
   },
 }))
 vi.mock('@/lib/paths', () => ({ getProjectsBasePath: () => mocks.dir }))
-vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate }))
+vi.mock('@/lib/service-groups', () => ({ recreateServices: mocks.recreate, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }))
 
 import { saveMfa } from '@/lib/auth-provider-settings'
 import { ensureAuthMfaEnv, mfaView } from '@/lib/auth-providers'
@@ -100,7 +100,7 @@ beforeEach(async () => {
   mocks.dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'smt-mfa-attack-r2-'))
   await fsp.mkdir(docker(), { recursive: true })
   await setup(STOCK, {})
-  mocks.projectFind.mockReset().mockImplementation(async () => ({ slug: 'acme', envVars: [...envVars] }))
+  mocks.projectFind.mockReset().mockImplementation(async () => ({ slug: 'acme', status: 'active', envVars: [...envVars] }))
   mocks.upsert.mockReset().mockImplementation(async (a: { create: { key: string; value: string } }) => {
     envVars = [...envVars.filter((e) => e.key !== a.create.key), { key: a.create.key, value: a.create.value }]
   })

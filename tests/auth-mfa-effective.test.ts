@@ -25,7 +25,7 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 vi.mock("@/lib/paths", () => ({ getProjectsBasePath: () => mocks.dir }));
-vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate }));
+vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }));
 
 import { readMfa, saveMfa } from "@/lib/auth-provider-settings";
 
@@ -112,7 +112,7 @@ async function setup(files: Record<string, string>, envText = "POSTGRES_PASSWORD
 beforeEach(async () => {
   mocks.dir = await fsp.mkdtemp(path.join(os.tmpdir(), "smt-mfa-eff-"));
   await fsp.mkdir(docker(), { recursive: true });
-  mocks.projectFind.mockReset().mockImplementation(async () => ({ slug: "acme", envVars: [] }));
+  mocks.projectFind.mockReset().mockImplementation(async () => ({ slug: "acme", status: "active", envVars: [] }));
   mocks.upsert.mockReset().mockResolvedValue(undefined);
   mocks.recreate.mockReset().mockResolvedValue(["auth"]);
 });

@@ -36,7 +36,7 @@ vi.mock("@/lib/db", () => ({
   prisma: { project: { findUnique: mocks.projectFind }, projectEnvVar: { upsert: mocks.upsert } },
 }));
 vi.mock("@/lib/paths", () => ({ getProjectsBasePath: () => mocks.dir }));
-vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate }));
+vi.mock("@/lib/service-groups", () => ({ recreateServices: mocks.recreate, runUnlessDeleting: async (_d: string, fn: () => Promise<unknown>) => fn(), ServiceGroupError: class ServiceGroupError extends Error {} }));
 vi.mock("@/lib/compose-config", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/compose-config")>();
   mocks.effective.mockImplementation(real.effectiveServiceEnv);
@@ -108,7 +108,7 @@ async function attack(compose: string, env: string, body: Record<string, unknown
 beforeEach(async () => {
   mocks.dir = await fsp.mkdtemp(path.join(os.tmpdir(), "smt-mfa-attack-r8-"));
   await fsp.mkdir(docker(), { recursive: true });
-  mocks.projectFind.mockReset().mockResolvedValue({ slug: "acme", envVars: [] });
+  mocks.projectFind.mockReset().mockResolvedValue({ slug: "acme", status: "active", envVars: [] });
   mocks.upsert.mockReset().mockResolvedValue(undefined);
   mocks.recreate.mockReset().mockResolvedValue(["auth"]);
 });

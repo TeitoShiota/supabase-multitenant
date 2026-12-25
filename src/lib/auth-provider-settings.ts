@@ -26,7 +26,7 @@ import { prisma } from '@/lib/db'
 import { mergeEnvFile } from '@/lib/env-file'
 import { writeSecretFile } from '@/lib/secret-file'
 import { getProjectsBasePath } from '@/lib/paths'
-import { recreateServices } from '@/lib/service-groups'
+import { ServiceGroupError, recreateServices, runUnlessDeleting } from '@/lib/service-groups'
 
 /**
  * A project's social sign-in providers: read from, and applied to, the project's own environment.
@@ -35,13 +35,47 @@ import { recreateServices } from '@/lib/service-groups'
  * environment, so the secret has to live in the project's `.env`. It is never returned to a client.
  */
 
-async function projectEnv(projectId: string): Promise<{ slug: string; env: Record<string, string> } | null> {
+async function projectEnv(
+  projectId: string
+): Promise<{ slug: string; status: string | undefined; env: Record<string, string> } | null> {
   const project = await prisma.project.findUnique({
     where: { id: projectId },
-    select: { slug: true, envVars: { select: { key: true, value: true } } },
+    select: { slug: true, status: true, envVars: { select: { key: true, value: true } } },
   })
   if (!project) return null
-  return { slug: project.slug, env: Object.fromEntries(project.envVars.map((e) => [e.key, e.value])) }
+  return {
+    slug: project.slug,
+    status: project.status,
+    env: Object.fromEntries(project.envVars.map((e) => [e.key, e.value])),
+  }
+}
+
+type Refused = { ok: false; error: string; status: number }
+
+/**
+ * A save recreates auth (`up -d --no-deps auth`), which STARTS a stopped container, and a paused
+ * project resumes with `compose start`, which would not apply new settings. So settings are only
+ * saved on an active project, and never while a delete owns it. Returns the refusal, or null.
+ */
+function lifecycleRefusal(status: string | undefined): Refused | null {
+  if (status === 'active') return null
+  return {
+    ok: false,
+    status: 409,
+    error: `This project is ${status ?? 'not active'}; resume it before changing auth settings. Nothing was changed.`,
+  }
+}
+
+/** Run a save in the project's lifecycle slot; a delete in progress turns it into a refusal. */
+async function inLifecycle<T extends { ok: boolean }>(dockerDir: string, task: () => Promise<T>): Promise<T | Refused> {
+  try {
+    return await runUnlessDeleting(dockerDir, task)
+  } catch (err) {
+    if (err instanceof ServiceGroupError) {
+      return { ok: false, status: 409, error: 'The project is being deleted; nothing was changed.' }
+    }
+    throw err
+  }
 }
 
 export async function readProviders(projectId: string): Promise<ProviderView[] | null> {
@@ -55,12 +89,20 @@ export type SaveProviderResult =
   | { ok: false; error: string; status: number }
 
 export function saveProvider(projectId: string, input: ProviderInput): Promise<SaveProviderResult> {
-  return serialised(projectId, () => applyProvider(projectId, input))
+  return serialised(projectId, async () => {
+    const first = await projectEnv(projectId)
+    if (!first) return { ok: false, error: 'No such project', status: 404 } as const
+    const dockerDir = path.join(getProjectsBasePath(), first.slug, 'docker')
+    return inLifecycle(dockerDir, () => applyProvider(projectId, input, dockerDir))
+  })
 }
 
-async function applyProvider(projectId: string, input: ProviderInput): Promise<SaveProviderResult> {
+async function applyProvider(projectId: string, input: ProviderInput, dockerDir: string): Promise<SaveProviderResult> {
+  // Read again inside the project's lifecycle slot: a pause queued ahead of this save has run by now.
   const found = await projectEnv(projectId)
   if (!found) return { ok: false, error: 'No such project', status: 404 }
+  const refused = lifecycleRefusal(found.status)
+  if (refused) return refused
 
   const keys = providerKeys(input.provider)
   const invalid = validateProviderInput(input, {
@@ -86,7 +128,6 @@ async function applyProvider(projectId: string, input: ProviderInput): Promise<S
     })
   }
 
-  const dockerDir = path.join(getProjectsBasePath(), found.slug, 'docker')
   await mergeEnvFile(path.join(dockerDir, '.env'), entries)
 
   // A project made before this feature has an auth service that would drop these variables.
@@ -100,7 +141,7 @@ async function applyProvider(projectId: string, input: ProviderInput): Promise<S
   }
 
   // Only the auth container is recreated; the database and the API stay up.
-  const recreated = await recreateServices(dockerDir, ['auth'])
+  const recreated = await recreateServices(dockerDir, ['auth'], undefined, { alreadyLocked: true })
 
   const providers = providerViews(
     { ...found.env, ...Object.fromEntries(Object.entries(entries).filter(([, v]) => v !== null) as [string, string][]) },
@@ -196,6 +237,46 @@ function viewFromRendered(rendered: Record<string, string>): MfaView {
   )
 }
 
+const PARSE_BOOL = new Set(['1', 't', 'T', 'TRUE', 'true', 'True', '0', 'f', 'F', 'FALSE', 'false', 'False'])
+const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/
+
+/**
+ * The managed keys whose RAW rendered value auth cannot start with or the panel cannot show: a bool
+ * that is not a Go `strconv.ParseBool` form (`on`, `yes`, `"true "`), or a cap that is not a finite
+ * decimal (`inf`, `NaN`, `" 3"`). The view maps these to the default, so views alone cannot see them.
+ */
+function unusableRendered(rendered: Record<string, string>): string[] {
+  return Object.values(mfaKeys).filter((k) => {
+    const v = rendered[k]
+    if (v === undefined || v === '') return false
+    if (k === mfaKeys.maxFactors) return !DECIMAL.test(v) || !Number.isFinite(Number(v))
+    return !PARSE_BOOL.has(v)
+  })
+}
+
+const GOTRUE_DEFAULT: Record<string, string> = {
+  [mfaKeys.totpEnroll]: 'true',
+  [mfaKeys.totpVerify]: 'true',
+  [mfaKeys.maxFactors]: '10',
+  [mfaKeys.phoneEnroll]: 'false',
+  [mfaKeys.phoneVerify]: 'false',
+}
+
+/** What GoTrue ends up with for a rendered value: unset or empty is its default, bools and numbers canonical. */
+function effectiveValue(key: string, raw: string | undefined): string {
+  if (raw === undefined || raw === '') return GOTRUE_DEFAULT[key]
+  if (key === mfaKeys.maxFactors) return DECIMAL.test(raw) ? String(Number(raw)) : `invalid:${raw}`
+  if (!PARSE_BOOL.has(raw)) return `invalid:${raw}`
+  return ['1', 't', 'T', 'TRUE', 'true', 'True'].includes(raw) ? 'true' : 'false'
+}
+
+/** The managed keys (not in `except`) that run differently after the write than before it. */
+function changedEffective(before: Record<string, string>, after: Record<string, string>, except: string[]): string[] {
+  return Object.values(mfaKeys).filter(
+    (k) => !except.includes(k) && effectiveValue(k, before[k]) !== effectiveValue(k, after[k])
+  )
+}
+
 /** The settings of `want` that `got` (what compose renders for auth) does not match. */
 function mfaMismatch(got: MfaView, want: Partial<Record<keyof MfaView, unknown>>): string[] {
   return (Object.keys(want) as (keyof MfaView)[]).filter((k) => got[k] !== want[k]).map(String)
@@ -227,10 +308,21 @@ const MFA_SETTING_KEYS = ['totpEnrollEnabled', 'totpVerifyEnabled', 'maxEnrolled
 
 export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult> {
   return serialised(projectId, async () => {
+    const first = await projectEnv(projectId)
+    if (!first) return { ok: false, error: 'No such project', status: 404 } as const
+    const dockerDir = path.join(getProjectsBasePath(), first.slug, 'docker')
+    return inLifecycle(dockerDir, () => applyMfa(projectId, body, dockerDir))
+  })
+}
+
+async function applyMfa(projectId: string, body: unknown, dockerDir: string): Promise<SaveMfaResult> {
+  {
+    // Read again inside the project's lifecycle slot: a pause queued ahead of this save has run by now.
     const found = await projectEnv(projectId)
     if (!found) return { ok: false, error: 'No such project', status: 404 } as const
+    const refused = lifecycleRefusal(found.status)
+    if (refused) return refused
 
-    const dockerDir = path.join(getProjectsBasePath(), found.slug, 'docker')
     const composePath = path.join(dockerDir, 'docker-compose.yml')
 
     // A project made before this feature has an auth service that would drop these variables.
@@ -306,11 +398,27 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     const envPath = path.join(dockerDir, '.env')
     const originalEnv = await readOptional(envPath).catch(() => null)
     const originalCompose = compose === null ? null : crlf ? compose.replace(/\n/g, '\r\n') : compose
+    // What this save wrote into .env, so a restore can tell its own lines from a concurrent change.
+    let writtenEnv: string | null = null
     const restore = async () => {
       try {
         if (originalCompose !== null && ensured !== compose) await fs.writeFile(composePath, originalCompose)
-        if (originalEnv === null) await fs.rm(envPath, { force: true })
-        else await writeSecretFile(envPath, originalEnv)
+        const current = await readOptional(envPath)
+        if (current === writtenEnv) {
+          // Nobody touched .env since this save: put it back byte for byte.
+          if (originalEnv === null) await fs.rm(envPath, { force: true })
+          else await writeSecretFile(envPath, originalEnv)
+        } else if (current !== null) {
+          // Something else changed .env meanwhile (a key rotation): undo only the keys this save wrote.
+          const was = parseComposeEnvFile(originalEnv ?? '', {})
+          const lineOf = (k: string) => (originalEnv ?? '').split('\n').find((l) => l.startsWith(`${k}=`))
+          const back: Record<string, string | null> = {}
+          for (const k of Object.keys(entries)) {
+            const line = lineOf(k)
+            back[k] = line === undefined || !(k in was) ? null : line.slice(k.length + 1)
+          }
+          await mergeEnvFile(envPath, back)
+        }
       } catch (err) {
         console.error('MFA save: cannot restore the project files', (err as NodeJS.ErrnoException).code)
       }
@@ -326,6 +434,7 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     }
     try {
       await mergeEnvFile(envPath, entries)
+      writtenEnv = await readOptional(envPath)
     } catch (err) {
       console.error('MFA save: cannot write .env', (err as NodeJS.ErrnoException).code)
       await restore()
@@ -356,6 +465,15 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
       got = mfaViewFromCompose(ensured, await projectVars(dockerDir)).view
     }
     const bad = mfaMismatch(got, want)
+    if (rendered) {
+      // Raw strings, not views: a view turns an unparsable value into the default and hides it. The keys
+      // that were not sent must render exactly what they rendered before.
+      bad.push(...unusableRendered(rendered))
+      if (running) {
+        const sentKeys = sent.map((k) => mfaEnvEntries(checked.value, [k])).flatMap((e) => Object.keys(e))
+        bad.push(...changedEffective(running, rendered, sentKeys))
+      }
+    }
     if (bad.length > 0 || (got.totpEnrollEnabled && !got.totpVerifyEnabled)) {
       await restore()
       return {
@@ -374,7 +492,7 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
       })
     }
 
-    const recreated = await recreateServices(dockerDir, ['auth'])
+    const recreated = await recreateServices(dockerDir, ['auth'], undefined, { alreadyLocked: true })
     return { ok: true, mfa: got, recreated } as const
-  })
+  }
 }

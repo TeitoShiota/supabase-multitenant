@@ -140,14 +140,16 @@ export async function stopServices(
 export async function recreateServices(
   projectDir: string,
   services: string[],
-  timeoutMs = 120000
+  timeoutMs = 120000,
+  options: { alreadyLocked?: boolean } = {}
 ): Promise<string[]> {
   const present = await composeServicesPresent(projectDir, timeoutMs)
   const target = services.filter((s) => present.has(s))
   if (target.length > 0) {
-    await withProjectLock(projectDir, () =>
-      compose(projectDir, ['up', '-d', '--no-deps', ...target], timeoutMs)
-    )
+    const up = () => compose(projectDir, ['up', '-d', '--no-deps', ...target], timeoutMs)
+    // A caller that already holds the project's lifecycle slot (`runUnlessDeleting`) must not queue
+    // behind itself: the slot is not re-entrant.
+    await (options.alreadyLocked ? up() : withProjectLock(projectDir, up))
   }
   return target
 }
