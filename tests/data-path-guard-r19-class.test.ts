@@ -117,3 +117,29 @@ describe("launchers: the same-path data bind is :rslave (a host mount made after
     expect(r).toMatch(/is not a shared or slave mount/i);
   });
 });
+
+describe("every same-path data bind, found per file rather than by one spelling (round 20)", () => {
+  // a data bind is `<p>:<p>` where both sides are the same path or the same ${VAR}, as -v or a compose list entry
+  const SAME = /(?:^\s*-v\s+|^\s*-\s+)"?([^\s":]*\/[^\s":]*|\$\{[A-Z_]+\}):\1(?::[a-z,]+)?"?/;
+  const files = ["install.sh", "scripts/smt", "docs/TESTING.md", "docker-compose.yml", "deploy/coolify/supabase-multitenant.yml", "README.md"];
+  for (const f of files) {
+    it(`${f}: every same-path bind except the docker socket carries :rslave`, () => {
+      const hits = readFileSync(f, "utf8").split("\n").map((l) => ({ l, m: SAME.exec(l) })).filter((x) => x.m && !x.m[1].includes("docker.sock") && !x.m[1].startsWith("/var/run"));
+      expect(hits.length, f).toBeGreaterThan(0);
+      for (const h of hits) expect(h.l, f).toMatch(/:rslave\b/);
+    });
+  }
+  it("the Coolify metadata compose decodes to the YAML byte for byte", () => {
+    const meta = JSON.parse(readFileSync("deploy/coolify/metadata.json", "utf8")) as { compose: string };
+    const decoded = Buffer.from(meta.compose, "base64").toString("utf8");
+    expect(decoded).toBe(readFileSync("deploy/coolify/supabase-multitenant.yml", "utf8"));
+    expect(decoded).toMatch(/- \/data:\/data:rslave/);
+  });
+  it("README tells users to make the mount point named by Docker shared, and to persist it", () => {
+    const r = readFileSync("README.md", "utf8");
+    expect(r).toMatch(/is mounted on/);
+    expect(r).toMatch(/not mount point/);
+    expect(r).toMatch(/fstab/);
+    expect(r).not.toMatch(/make-rshared <dir>` once/);
+  });
+});

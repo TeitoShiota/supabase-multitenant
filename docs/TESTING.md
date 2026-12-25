@@ -92,7 +92,7 @@ docker run -d \
   -e NEXTAUTH_SECRET="test-secret-key-for-development-only" \
   -e NEXTAUTH_URL="http://localhost:3000" \
   -e DATA_PATH=/tmp/supabase-multitenant-test \
-  -v /tmp/supabase-multitenant-test:/tmp/supabase-multitenant-test \
+  -v /tmp/supabase-multitenant-test:/tmp/supabase-multitenant-test:rslave \
   -v /var/run/docker.sock:/var/run/docker.sock \
   supabase-multitenant:local
 
