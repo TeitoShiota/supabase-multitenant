@@ -22,8 +22,9 @@ export const SECRET_FILE_MODE = 0o600
  * it) of the file it replaces; a new file gets 0644.
  */
 export async function writeFileAtomic(target: string, content: string, mode?: number): Promise<void> {
-  // A symlinked target is written through, not replaced by a regular file.
-  const filePath = await fs.realpath(target).catch(() => target)
+  // A symlinked target is written through, not replaced by a regular file. A link that cannot be
+  // resolved (dangling, looping) is never replaced: it throws instead of falling back to the lexical path.
+  const filePath = await realpathOrAbsent(target)
   const existing = await fs.stat(filePath).catch(() => null)
   const fileMode = mode ?? (existing ? existing.mode & 0o777 : 0o644)
   const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${randomBytes(6).toString('hex')}.tmp`)
@@ -42,6 +43,61 @@ export async function writeFileAtomic(target: string, content: string, mode?: nu
     await fs.rm(tmp, { force: true }).catch(() => undefined)
     throw err
   }
+}
+
+/** A project file that is a link which does not resolve, or whose real path leaves the project dir. */
+export class UnresolvedProjectFileError extends Error {
+  constructor(file: string, reason: string) {
+    super(`${path.basename(file)}: ${reason}`)
+    this.name = 'UnresolvedProjectFileError'
+  }
+}
+
+async function lstatOrNull(file: string) {
+  try {
+    return await fs.lstat(file)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw err
+  }
+}
+
+/** The real path of `target`, or `target` itself when nothing (not even a link) is there. */
+async function realpathOrAbsent(target: string): Promise<string> {
+  try {
+    return await fs.realpath(target)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ELOOP') throw new UnresolvedProjectFileError(target, 'is a link that loops')
+    if (code !== 'ENOENT') throw err
+    // realpath also reports ENOENT for a dangling link (leaf or intermediate dir): only an absent leaf is absent.
+    if (await lstatOrNull(target)) throw new UnresolvedProjectFileError(target, 'is a link that does not resolve')
+    return target
+  }
+}
+
+/**
+ * Resolve a file of a project's docker dir to the path that is really read and written.
+ * Returns null when the file is absent. Throws UnresolvedProjectFileError for a dangling or looping
+ * link, and for a link whose real path is outside the real path of the dir (another project's files).
+ * The lexical and the resolved form are both used: a dir that is itself a link is fine.
+ */
+export async function resolveProjectFile(file: string): Promise<string | null> {
+  const root = await fs.realpath(path.dirname(file))
+  let real: string
+  try {
+    real = await fs.realpath(file)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ELOOP') throw new UnresolvedProjectFileError(file, 'is a link that loops')
+    if (code !== 'ENOENT') throw err
+    if (!(await lstatOrNull(file))) return null
+    throw new UnresolvedProjectFileError(file, 'is a link that does not resolve')
+  }
+  if (real !== root && !real.startsWith(root + path.sep)) {
+    throw new UnresolvedProjectFileError(file, 'resolves outside the project directory')
+  }
+  return real
 }
 
 export async function writeSecretFile(filePath: string, content: string): Promise<void> {

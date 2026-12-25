@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises'
 
-import { writeSecretFile } from './secret-file'
+import { resolveProjectFile, writeSecretFile } from './secret-file'
 
 /**
  * Edit individual variables in a `.env` file, leaving everything else alone.
@@ -18,11 +18,15 @@ export async function mergeEnvFile(
   // Only a missing file counts as an empty one. Any other read error (EMFILE, EIO, EACCES) must not
   // turn into "there was no .env": the write below would replace the project's secrets with only the
   // lines handed in here.
+  // A link that does not resolve, or resolves outside the project dir, is refused, not read as absent.
   let before: string | null = null
-  try {
-    before = await fs.readFile(envFilePath, 'utf8')
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+  const real = await resolveProjectFile(envFilePath)
+  if (real !== null) {
+    try {
+      before = await fs.readFile(real, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    }
   }
   const existing = before ?? ''
 

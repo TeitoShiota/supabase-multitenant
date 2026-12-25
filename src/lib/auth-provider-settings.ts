@@ -24,7 +24,7 @@ import {
 import { effectiveServiceEnv } from '@/lib/compose-config'
 import { prisma } from '@/lib/db'
 import { mergeEnvFile } from '@/lib/env-file'
-import { writeFileAtomic, writeSecretFile } from '@/lib/secret-file'
+import { resolveProjectFile, writeFileAtomic, writeSecretFile } from '@/lib/secret-file'
 import { getProjectsBasePath } from '@/lib/paths'
 import { ServiceGroupError, projectIsUp, recreateServices, runUnlessDeleting } from '@/lib/service-groups'
 
@@ -235,8 +235,11 @@ async function applyProvider(projectId: string, input: ProviderInput, dockerDir:
 }
 
 async function readOptional(file: string): Promise<string | null> {
+  // Dangling/looping links and links out of the project dir throw: they are not "absent".
+  const real = await resolveProjectFile(file)
+  if (real === null) return null
   try {
-    return await fs.readFile(file, 'utf8')
+    return await fs.readFile(real, 'utf8')
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw err
