@@ -80,15 +80,20 @@ would cut live connections.
   no unknown critical extension, keyUsage with digitalSignature and extendedKeyUsage with serverAuth
   when present (`anyExtendedKeyUsage` alone and an `nsCertType` without SSL server are refused, as
   OpenSSL refuses them for a server), and inside its validity period. The certificate file is served
-  as the chain, so give it the full chain, leaf first (`fullchain.pem`, not `cert.pem`). Every link
-  is checked as a verify-full client checks it: each certificate must have issued the one before
-  it (name, key id and signature), be a CA (`CA:TRUE`, keyCertSign, serverAuth if it has an EKU,
-  `nsCertType` with SSL CA), be inside its validity period, and have a SHA-2 signature and an allowed
-  key; path length and plain DNS name constraints must allow the host; an unknown critical extension
-  or a constraint of another type is refused. The chain ends at the first self-signed certificate, or
-  at an intermediate whose root the client already trusts; a leaf that is not self-signed and has no
-  issuer after it is refused. Anything else, a dangling link or a directory is refused with the path named
-  and the running pooler is left alone. The checked bytes are copied to
+  as the chain, so give it the full chain, leaf first (`fullchain.pem`, not `cert.pem`). The path
+  is judged by `openssl verify -purpose sslserver` for `EXTERNAL_DB_HOST` (the library behind psql),
+  with the self-signed blocks, and the blocks whose issuer is not in the file, as trust anchors. Block
+  order, repeated blocks and a cross-signed copy of the root therefore do not matter, as they do not
+  to a client. Blocks that are neither the leaf nor self-signed also need a SHA-2 signature and an
+  allowed key. A certificate that is not self-signed and has no issuer after it is refused (use
+  `fullchain.pem`). A cross-signed copy of a root only helps a client that trusts the older root when
+  the self-signed root is left out of the file: with the self-signed root first, OpenSSL takes it as
+  the first matching issuer and an old-root-only client fails with `unknown CA`.
+  What the check does not do: it does not match the root against a trust store (the client supplies
+  the root), it does not check revocation, and it covers libpq/OpenSSL and the supabase CLI only (a
+  Go client refuses a negative serial number; RSA-PSS signed certificates are refused here although
+  both clients accept them). Anything else, a dangling link or a directory is refused with the path
+  named and the running pooler is left alone. The checked bytes are copied to
   `<DATA_PATH>/shared/pooler/tls-operator/` and the pooler mounts those copies, so the files only
   need to be readable by the panel (a file bind works) and the Docker host never reads your path. A
   renewal is picked up by the next deploy or sync; run the sync from your renewal hook. The previous

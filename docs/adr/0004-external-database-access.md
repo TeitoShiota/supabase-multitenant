@@ -114,16 +114,27 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   call. The pooler migrates only when it starts: a volume found without its tables gets the pooler
   restarted once. Operator TLS files are checked against an allow-list before anything is replaced:
   PEM text (no byte order mark, no DER), an unencrypted key that belongs to the certificate, a SHA-2
-  RSA or ECDSA signature, a key of RSA 2048+ or EC P-256/P-384 (EdDSA is refused: the supabase CLI's
-  Go TLS rejects it, which would break `db push`), a subjectAltName entry that matches
+  RSA or ECDSA signature, a key of RSA 2048+ or EC P-256/P-384 (EdDSA is refused: the supabase CLI 2.122.1
+  refuses every connection to an Ed25519 or Ed448 server certificate, which would break `db push`), a subjectAltName entry that matches
   `EXTERNAL_DB_HOST` label by label (what `sslmode=verify-full` checks; the CN does not count), no
   unknown critical extension, keyUsage with digitalSignature and EKU with serverAuth when present
   (`anyExtendedKeyUsage` alone and nsCertType without SSL server are refused, as OpenSSL does for a
-  server), a validity period that includes now, and a served chain in which every link is checked as
-  a verify-full client does (each certificate issued the one before it, CA:TRUE, keyCertSign,
-  nsCertType SSL CA, path length, plain dNSName constraints that allow the host, no unknown critical
-  extension, SHA-2 and an allowed key, valid dates; a leaf that is not self-signed needs its issuer
-  after it, nothing may follow a self-signed certificate). Anything else, and a dangling link, a link loop or a
+  server), a validity period that includes now, and a served chain whose path is judged by one
+  `openssl verify -purpose sslserver -verify_hostname <host> -auth_level 2 -partial_chain` call, the
+  library libpq uses (trust anchors: every self-signed block and every block whose issuer is not in
+  the file; blocks that are neither leaf nor self-signed also need a SHA-2 signature and an allowed
+  key; a leaf that is not self-signed needs an issuer after it). An earlier version re-implemented
+  those path rules by hand (rounds 7 to 9) and was wrong in both directions: it let through chains
+  clients refuse and refused chains clients accept (reordered intermediates, a critical
+  certificatePolicies extension, repeated blocks, mixed name constraints, the five blocks a public CA
+  serves). Considered and not done: a verify-full handshake against the new pooler before the previous
+  one is dropped. It would judge the real served bytes, but it needs a second listener and a trust
+  anchor for the client, and it still replaces a working pooler to find out. Residual risk: the root is
+  not matched against a trust store, there is no revocation check, only libpq/OpenSSL and the supabase
+  CLI are covered (the CLI accepts a negative serial number that Go's x509 refuses), RSA-PSS signed
+  certificates stay refused although both clients accept them, and a single CA-issued certificate
+  without its issuer stays refused. A cross-signed root helps an old-root-only client only when the
+  self-signed root is left out of the file. Anything else, and a dangling link, a link loop or a
   directory, is refused with the path named (no file content in the message) and the working pooler
   keeps running. The checked bytes are copied into the panel's own `tls-operator/` directory next to
   `pooler.env` (key 0600) and those copies are what the pooler mounts, because the Docker host
