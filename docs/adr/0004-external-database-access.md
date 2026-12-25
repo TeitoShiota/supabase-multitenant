@@ -114,8 +114,11 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   call. The pooler migrates only when it starts: a volume found without its tables gets the pooler
   restarted once. Operator TLS files are checked against an allow-list before anything is replaced:
   PEM text (no byte order mark, no DER), an unencrypted key that belongs to the certificate, a SHA-2
-  or EdDSA signature, a name that matches `EXTERNAL_DB_HOST` (what `sslmode=verify-full` checks) and
-  a validity period that includes now. Anything else, and a dangling link, a link loop or a
+  RSA or ECDSA signature, a key of RSA 2048+ or EC P-256/P-384 (EdDSA is refused: the supabase CLI's
+  Go TLS rejects it, which would break `db push`), a subjectAltName entry that matches
+  `EXTERNAL_DB_HOST` label by label (what `sslmode=verify-full` checks; the CN does not count), no
+  unknown critical extension, keyUsage with digitalSignature and EKU with serverAuth when present,
+  every chain block parseable, and a validity period that includes now. Anything else, and a dangling link, a link loop or a
   directory, is refused with the path named (no file content in the message) and the working pooler
   keeps running. The checked bytes are copied into the panel's own `tls-operator/` directory next to
   `pooler.env` (key 0600) and those copies are what the pooler mounts, because the Docker host

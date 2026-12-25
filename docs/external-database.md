@@ -74,8 +74,11 @@ would cut live connections.
   `POST /api/external-db/sync`, and restarts the pooler once if its tables are gone.
 - The certificate and key are checked before the running pooler is touched. They must be PEM text
   (no DER, no byte order mark), the key unencrypted and matching, the signature SHA-256 or stronger,
-  the certificate valid for `EXTERNAL_DB_HOST` (a SAN entry; the CN alone does not count) and inside
-  its validity period. Anything else, a dangling link or a directory is refused with the path named
+  the key RSA 2048 or larger or EC P-256 / P-384 (Ed25519, secp256k1, brainpool and P-521 are
+  refused: the supabase CLI or libpq rejects them), a SAN entry for `EXTERNAL_DB_HOST` matched label
+  by label (the CN alone does not count; a wildcard must be a whole first label, like `*.example.com`),
+  no unknown critical extension, keyUsage with digitalSignature and extendedKeyUsage with serverAuth
+  when present, every CERTIFICATE block in the file valid, and inside its validity period. Anything else, a dangling link or a directory is refused with the path named
   and the running pooler is left alone. The checked bytes are copied to
   `<DATA_PATH>/shared/pooler/tls-operator/` and the pooler mounts those copies, so the files only
   need to be readable by the panel (a file bind works) and the Docker host never reads your path. A
