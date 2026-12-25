@@ -15,12 +15,14 @@ Secrets (passwords, keys) are read in-process and handed to probes through the e
     tests/isolation/dataplane/dataplane.py --selftest          # pure logic, no Docker
 """
 import argparse
+import errno
 import http.cookiejar
 import json
 import os
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -120,6 +122,109 @@ def _norm(path: str) -> str | None:
     return '/' + '/'.join(parts)
 
 
+def resolve_strict(path: str) -> str:
+    """The host's own view of `path`: every link followed component by component with kernel rules
+    (`..` after a link climbs from the link's target), or OSError when it cannot be judged.
+
+    Unlike os.path.realpath this refuses what it cannot resolve: a component the probe may not search
+    (EACCES), a loop, a dangling link, a non-directory in the middle. A remainder that does not exist
+    and was never reached through a link is fine (Docker creates it) and is normalised lexically."""
+    if not path or not path.startswith('/') or '\x00' in path:
+        raise OSError(errno.EINVAL, 'not an absolute path', path)
+    cur: list[str] = []
+    todo: list[tuple[str, bool]] = [(seg, False) for seg in path.split('/')]
+    links = 0
+    while todo:
+        seg, via_link = todo.pop(0)
+        if seg in ('', '.'):
+            continue
+        if seg == '..':
+            if cur:
+                cur.pop()
+            continue
+        probe = '/' + '/'.join(cur + [seg])
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            if via_link:
+                raise  # a link that points nowhere cannot be judged
+            cur.append(seg)
+            for rest, _ in todo:
+                if rest in ('', '.'):
+                    continue
+                if rest == '..':
+                    if cur:
+                        cur.pop()
+                else:
+                    cur.append(rest)
+            return '/' + '/'.join(cur)
+        if stat.S_ISLNK(st.st_mode):
+            links += 1
+            if links > 40:
+                raise OSError(errno.ELOOP, 'too many links', path)
+            target = os.readlink(probe)
+            if target.startswith('/'):
+                cur = []
+            todo = [(t, True) for t in target.split('/')] + todo
+        else:
+            if todo and any(t not in ('', '.') for t, _ in todo) and not stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.ENOTDIR, 'not a directory', probe)
+            cur.append(seg)
+    return '/' + '/'.join(cur)
+
+
+def _unescape_mi(field: str) -> str:
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), field)
+
+
+def parse_mountinfo(text: str) -> list[dict]:
+    """Rows of a /proc/<pid>/mountinfo: dev (major:minor), root (path inside that filesystem), mount point."""
+    rows = []
+    for line in (text or '').splitlines():
+        f = line.split(' ')
+        if len(f) >= 5 and re.fullmatch(r'\d+:\d+', f[2]):
+            rows.append({'dev': f[2], 'root': _unescape_mi(f[3]), 'point': _unescape_mi(f[4])})
+    return rows
+
+
+def _host_fs_location(real_dir: str, host_rows: list[dict]) -> tuple[str, str] | None:
+    """(device, path inside that filesystem) of a host directory, from the host's own mount table."""
+    best = None
+    for r in host_rows:
+        pt = r['point']
+        if pt == '/' or real_dir == pt or real_dir.startswith(pt.rstrip('/') + '/'):
+            if best is None or len(pt) >= len(best['point']):
+                best = r
+    if best is None:
+        return None
+    rel = real_dir if best['point'] == '/' else real_dir[len(best['point']):]
+    return best['dev'], ((best['root'].rstrip('/') + rel) or '/')
+
+
+def mountinfo_problems(inspect: dict, real_root: str | None, container_mountinfo: str, host_mountinfo: str) -> list[str]:
+    """What the kernel actually mounted for each bind (links, bind mounts and retargets all included): the
+    same filesystem as the project dir, at a path inside it. The container's own mount table is the
+    ground truth; `docker inspect` and the host path as it looks now are not."""
+    loc = _host_fs_location(real_root, parse_mountinfo(host_mountinfo)) if real_root else None
+    if loc is None:
+        return ['cannot locate the project dir in the host mount table']
+    dev, fsroot = loc
+    rows = parse_mountinfo(container_mountinfo)
+    bad: list[str] = []
+    for m in inspect.get('Mounts') or []:
+        if (m.get('Type') or 'bind') != 'bind':
+            continue
+        dst = m.get('Destination') or ''
+        hits = [r for r in rows if r['point'] == dst]
+        if not hits:
+            bad.append(f'bind {dst}: not in the container mount table')
+            continue
+        top = hits[-1]  # a later mount at the same point shadows an earlier one
+        if top['dev'] != dev or not _under(top['root'], fsroot):
+            bad.append(f"bind {dst}: kernel mounted {top['dev']}:{top['root']}, not inside the project dir ({dev}:{fsroot})")
+    return bad
+
+
 def _slug_of(inspect: dict, project_dir: str | None) -> str | None:
     """The tenant's project slug: compose project label, else the given project dir, else the name prefix."""
     labels = (inspect.get('Config') or {}).get('Labels') or {}
@@ -168,37 +273,44 @@ def _volume_problem(name: str, slug: str | None, volume_info: dict | None) -> st
     return f'volume {name or "?"} is not one of this tenant\'s own volumes'
 
 
-def mounts_docker_sock(inspect: dict, project_dir: str | None = None, volume_info: dict | None = None) -> list[str]:
+def mounts_docker_sock(inspect: dict, project_dir: str | None = None, volume_info: dict | None = None,
+                       mountinfo: str | None = None, host_mountinfo: str | None = None) -> list[str]:
     """Why a tenant container is NOT contained (empty list = contained), by allowlist.
 
     `project_dir` is the tenant's own `<data>/projects/<slug>/docker` when the caller knows it;
     `volume_info` maps volume name -> `docker volume inspect` output so options/driver can be judged.
+    `mountinfo` is the container's /proc/<pid>/mountinfo (live runs always pass it): every bind is then also
+    checked against what the kernel really mounted, which sees host bind mounts below the project dir and
+    links retargeted after start. `host_mountinfo` defaults to this process's /proc/self/mountinfo.
     """
     bad: list[str] = []
     host = inspect.get('HostConfig') or {}
     slug = _slug_of(inspect, project_dir)
     root = _project_root(inspect, project_dir, slug)
 
-    real_root = os.path.realpath(root) if root else None
+    real_root: str | None = None
+    if root:
+        try:
+            real_root = resolve_strict(root)
+        except (OSError, RuntimeError, ValueError) as e:
+            bad.append(f'project dir {root} cannot be resolved ({getattr(e, "strerror", None) or e})')
+        else:
+            # The root itself is judged: `<data>/projects/<slug>/docker` must still BE this tenant's dir
+            # once its links are followed. A slug or docker dir linking to /var/run or to another tenant
+            # would otherwise make every bind under it look contained.
+            if slug and not real_root.endswith(f'/projects/{slug}/docker'):
+                bad.append(f"project dir {root} resolves to {real_root}, not this tenant's own dir")
+                real_root = None
 
     def check_bind(src: str, label: str) -> None:
         # The daemon follows symlinks on the host, so judge the path as written (normalised) AND as
-        # resolved there (symlinked ancestors, file links, relative links), both against the resolved
-        # project dir. realpath is not strict: a source that does not exist resolves lexically.
+        # resolved there, both against the resolved project dir. Anything the probe cannot resolve
+        # (no search permission, loop, dangling link) is refused, never judged as written.
         written = _norm(src)
         try:
-            # a dangling or looping link anywhere on the path as written ('..' is applied by the kernel
-            # after the links before it, so walk the raw components) cannot be judged: refused. A source
-            # that does not exist at all (no link involved) resolves non-strictly: Docker creates it.
-            if written:
-                acc = ''
-                for seg in src.split('/'):
-                    acc = acc + '/' + seg if seg else acc
-                    if acc and os.path.islink(acc) and not os.path.exists(acc):
-                        raise FileNotFoundError(acc)
-            resolved = os.path.realpath(src) if written else None
-        except (OSError, RuntimeError, ValueError):
-            bad.append(f'{label} {src} (dangling or looping link on the path)')
+            resolved = resolve_strict(src) if written else None
+        except (OSError, RuntimeError, ValueError) as e:
+            bad.append(f'{label} {src} (cannot be resolved: {getattr(e, "strerror", None) or e})')
             return
         # lexical form: under the project dir as written, or as its resolved form (a symlinked project root)
         lexical_ok = _under(written, root) or _under(written, real_root)
@@ -224,6 +336,16 @@ def mounts_docker_sock(inspect: dict, project_dir: str | None = None, volume_inf
             why = _volume_problem(src, slug, volume_info)
             if why:
                 bad.append(f'bind {b}: {why}')
+    if mountinfo is not None:
+        # Ground truth from the kernel: what each bind really is, whatever links, host mounts or
+        # retargets did to the path after `docker inspect` was taken.
+        if host_mountinfo is None:
+            try:
+                with open('/proc/self/mountinfo', encoding='utf-8', errors='replace') as fh:
+                    host_mountinfo = fh.read()
+            except OSError:
+                host_mountinfo = ''
+        bad.extend(mountinfo_problems(inspect, real_root, mountinfo, host_mountinfo))
     if host.get('VolumesFrom'):
         bad.append(f"volumes-from {host.get('VolumesFrom')}")
     for e in (inspect.get('Config') or {}).get('Env') or []:
@@ -397,6 +519,99 @@ def selftest() -> int:
         assert mounts_docker_sock(bind(os.path.join(link_root, 'volumes', 'data')), project_dir=proj)
         assert mounts_docker_sock(bind(os.path.join(link_root, 'volumes', 'run')), project_dir=link_root)
         assert mounts_docker_sock(bind('/var/run'), project_dir=link_root)
+    # strict resolution (class: a path judged in one form, or judged as written when it cannot be resolved)
+    with tempfile.TemporaryDirectory() as tmp2:
+        t2 = os.path.realpath(tmp2)
+        os.makedirs(os.path.join(t2, 'a', 'b'))
+        os.symlink('/var/run', os.path.join(t2, 'a', 'runlink'))
+        os.symlink('loop2', os.path.join(t2, 'loop1'))
+        os.symlink('loop1', os.path.join(t2, 'loop2'))
+        os.symlink('nowhere', os.path.join(t2, 'dangle'))
+        open(os.path.join(t2, 'file'), 'w').close()
+        assert resolve_strict(os.path.join(t2, 'a', 'b')) == os.path.join(t2, 'a', 'b')
+        assert resolve_strict(os.path.join(t2, 'a', 'new', 'deeper')) == os.path.join(t2, 'a', 'new', 'deeper')
+        assert resolve_strict(os.path.join(t2, 'a', 'new', '..', 'c')) == os.path.join(t2, 'a', 'c')
+        assert resolve_strict(os.path.join(t2, 'a', 'runlink')) == os.path.realpath('/var/run')
+        # '..' after a link climbs from the link's target, as the kernel does
+        assert resolve_strict(os.path.join(t2, 'a', 'runlink', '..')) == os.path.dirname(os.path.realpath('/var/run'))
+        for bad_path in (os.path.join(t2, 'loop1'), os.path.join(t2, 'dangle'), os.path.join(t2, 'dangle', 'x'),
+                         os.path.join(t2, 'file', 'x'), 'relative/path', '', '/a\x00b'):
+            try:
+                resolve_strict(bad_path)
+            except OSError:
+                pass
+            else:
+                raise AssertionError(f'resolve_strict accepted {bad_path!r}')
+        # a component the probe may not search: refuse (os.path.realpath would return the path as written)
+        if os.getuid() != 0:
+            locked = os.path.join(t2, 'a', 'locked')
+            os.makedirs(locked)
+            os.symlink('/var/run', os.path.join(locked, 'run'))
+            os.chmod(locked, 0)
+            try:
+                for p in (os.path.join(locked, 'run'), os.path.join(locked, 'run', 'docker.sock'), os.path.join(locked, 'x')):
+                    try:
+                        resolve_strict(p)
+                    except OSError:
+                        pass
+                    else:
+                        raise AssertionError(f'resolve_strict accepted unsearchable {p}')
+            finally:
+                os.chmod(locked, 0o755)
+        # the project root is judged: a docker/slug dir that is a link elsewhere is not the tenant's own
+        os.makedirs(os.path.join(t2, 'projects', 'p1', 'docker', 'volumes', 'data'))
+        os.makedirs(os.path.join(t2, 'projects', 'p2', 'docker', 'volumes', 'db'))
+        os.makedirs(os.path.join(t2, 'projects', 'rr'))
+        os.symlink('/var/run', os.path.join(t2, 'projects', 'rr', 'docker'))
+        os.symlink(os.path.join(t2, 'projects', 'p2'), os.path.join(t2, 'projects', 'ln'))
+        def own(slug: str, src: str) -> dict:
+            return {'Name': f'/{slug}-x', 'Config': {'Labels': {'com.docker.compose.project': slug}},
+                    'Mounts': [{'Type': 'bind', 'Source': src, 'Destination': '/x'}],
+                    'HostConfig': {'NetworkMode': f'{slug}_default'}, 'NetworkSettings': {'Networks': {f'{slug}_default': {}}}}
+        pdir = os.path.join(t2, 'projects')
+        assert not mounts_docker_sock(own('p1', os.path.join(pdir, 'p1', 'docker', 'volumes', 'data')),
+                                      project_dir=os.path.join(pdir, 'p1', 'docker'))
+        assert mounts_docker_sock(own('rr', os.path.join(pdir, 'rr', 'docker', 'docker.sock')),
+                                  project_dir=os.path.join(pdir, 'rr', 'docker'))
+        assert mounts_docker_sock(own('ln', os.path.join(pdir, 'ln', 'docker', 'volumes', 'db')),
+                                  project_dir=os.path.join(pdir, 'ln', 'docker'))
+        assert mounts_docker_sock(own('p1', os.path.join(pdir, 'p2', 'docker', 'volumes', 'db')),
+                                  project_dir=os.path.join(pdir, 'p1', 'docker'))
+        assert mounts_docker_sock(own('p1', os.path.join(pdir, 'p1', 'docker', 'volumes', 'data')),
+                                  project_dir=os.path.join(pdir, 'gone', 'docker'))  # root cannot be located
+        # the kernel's view (mountinfo): the container's mount table decides, whatever the path looks like
+        real1 = os.path.join(pdir, 'p1', 'docker')
+        host_mi = ('22 1 8:1 / / rw - ext4 /dev/sda1 rw\n'
+                   '30 22 0:25 / /run rw - tmpfs tmpfs rw\n'
+                   f'31 22 8:2 / {pdir}/p1/docker/volumes/other rw - ext4 /dev/sda2 rw\n')
+        def cont(dev: str, root: str, dst: str = '/x') -> str:
+            return f'100 99 {dev} {root} {dst} rw - ext4 /dev/x rw\n'
+        data = os.path.join(real1, 'volumes', 'data')
+        info = own('p1', data)
+        assert not mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', data), host_mountinfo=host_mi)
+        # inspect looks fine, the kernel mounted /run (tmpfs, root /): a host bind mount below the project dir
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('0:25', '/'), host_mountinfo=host_mi)
+        # a link retargeted after start: same filesystem, but a path outside the project dir
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', '/etc'), host_mountinfo=host_mi)
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', '/'), host_mountinfo=host_mi)
+        # another filesystem with the right-looking root
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:2', data), host_mountinfo=host_mi)
+        # the parent of the project dir (a bind of projects/p1 when the project is p1/docker)
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', os.path.join(pdir, 'p1')), host_mountinfo=host_mi)
+        # no row for the bind (mount table unreadable or the bind shadowed away): refuse
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo='', host_mountinfo=host_mi)
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', data, '/other'), host_mountinfo=host_mi)
+        # a later mount at the same point shadows the first: the top one counts
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', data) + cont('0:25', '/'), host_mountinfo=host_mi)
+        # a different filesystem mounted below the project dir is refused even when it is "the tenant's":
+        # a host mount below the project dir is exactly how a socket gets in (conservative, loud)
+        other = os.path.join(real1, 'volumes', 'other')
+        assert mounts_docker_sock(own('p1', other), project_dir=real1, mountinfo=cont('8:2', '/'), host_mountinfo=host_mi)
+        assert mounts_docker_sock(own('p1', other), project_dir=real1, mountinfo=cont('8:1', '/'), host_mountinfo=host_mi)
+        # unreadable host table: cannot be judged, refused
+        assert mounts_docker_sock(info, project_dir=real1, mountinfo=cont('8:1', data), host_mountinfo='')
+        # octal escapes in mountinfo paths ("a b" = a\040b)
+        assert parse_mountinfo('1 2 8:1 /a\\040b /m\\040n rw - ext4 x rw')[0]['root'] == '/a b'
     # every attached network must be the tenant's own, not only HostConfig.NetworkMode
     assert mounts_docker_sock(bind('/x', nets=('p1_default', 'p2_default')), project_dir='/x')
     assert mounts_docker_sock({'Name': '/p1-x', 'HostConfig': {'NetworkMode': 'p1_default'},
@@ -608,7 +823,18 @@ def run_checks(panel: Panel, A: Tenant, B: Tenant) -> None:
                         vols[m['Name']] = json.loads(vout)[0]
                     except (ValueError, IndexError):
                         vols[m['Name']] = {'Driver': 'unknown', 'Options': {'unreadable': 'volume inspect failed'}}
-            bad = mounts_docker_sock(info, project_dir=project_dir_of(t), volume_info=vols)
+            # The kernel's view of each bind: the container's own mount table (readable without root).
+            # A container that is not running has no mount table and nothing inside it; every other
+            # failure to read it is a finding, never a pass.
+            pid = int(((info.get('State') or {}).get('Pid')) or 0)
+            mi: str | None = None
+            if pid > 0:
+                try:
+                    with open(f'/proc/{pid}/mountinfo', encoding='utf-8', errors='replace') as fh:
+                        mi = fh.read()
+                except OSError:
+                    mi = ''
+            bad = mounts_docker_sock(info, project_dir=project_dir_of(t), volume_info=vols, mountinfo=mi)
             record(f'{n}: no runtime socket, host mount, host namespace, risky capability or unconfined profile', not bad, ', '.join(bad))
             # Belt and braces from the inside. `inspect` is authoritative (a socket can only get into a
             # container through a mount); this catches what inspect cannot show. Images without a shell
