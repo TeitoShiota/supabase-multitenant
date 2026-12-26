@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 
 import { requirePlatformAccess } from '@/lib/api-tokens'
-import { readMfa, saveMfa } from '@/lib/auth-provider-settings'
+import { readMfa, saveMfa, writeAuditFlags } from '@/lib/auth-provider-settings'
 import { prisma } from '@/lib/db'
 import { platformRouteError } from '@/lib/platform-route-error'
 
@@ -38,7 +38,8 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
     // Docker's raw output can carry environment values; the log has it, the caller does not.
     if (!result) return NextResponse.json({ error: 'Could not apply the MFA settings' }, { status: 500 })
     if (!result.ok) {
-      // Files and records were written but auth was not recreated: the change is real, so it is logged.
+      // Files or records were changed and the save still failed: the change is real, so it is logged,
+      // with the reason (recreate failed, or the undo did not complete) and no error text.
       if (result.written) {
         await prisma.auditLog
           .create({
@@ -47,7 +48,7 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
               targetType: 'project',
               targetId: project.id,
               actorId: actor.userId,
-              metadata: { slug: project.slug, requested: body, recreateFailed: true, via: actor.kind },
+              metadata: { slug: project.slug, requested: body, ...writeAuditFlags(result), via: actor.kind },
             },
           })
           .catch(() => undefined)

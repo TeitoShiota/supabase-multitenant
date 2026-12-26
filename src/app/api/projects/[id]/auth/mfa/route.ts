@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 
 import { recordAudit, requireProjectPermission } from '@/lib/access'
-import { readMfa, saveMfa } from '@/lib/auth-provider-settings'
+import { readMfa, saveMfa, writeAuditFlags } from '@/lib/auth-provider-settings'
 
 interface RouteContext {
   params: Promise<{ id: string }>
@@ -39,7 +39,8 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     const body = await request.json().catch(() => null)
     const result = await saveMfa(id, body)
     if (!result.ok) {
-      // Files and records were written but auth was not recreated: the change is real, so it is logged.
+      // Files or records were changed and the save still failed: the change is real, so it is logged,
+      // with the reason (recreate failed, or the undo did not complete) and no error text.
       if (result.written) {
         await recordAudit({
           action: 'project.auth_mfa_write',
@@ -48,7 +49,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
           actorEmail: auth.session.user.email,
           targetType: 'project',
           targetId: id,
-          metadata: { requested: body, recreateFailed: true },
+          metadata: { requested: body, ...writeAuditFlags(result) },
         })
       }
       return NextResponse.json({ error: result.error }, { status: result.status })

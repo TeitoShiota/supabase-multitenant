@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 
 import { requirePlatformAccess } from '@/lib/api-tokens'
-import { readProviders, saveProvider } from '@/lib/auth-provider-settings'
+import { readProviders, saveProvider, writeAuditFlags } from '@/lib/auth-provider-settings'
 import { prisma } from '@/lib/db'
 import { platformRouteError } from '@/lib/platform-route-error'
 
@@ -53,7 +53,8 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
     // An error thrown inside the save can carry host paths or values; the log has it, the caller does not.
     if (!result) return NextResponse.json({ error: 'Could not apply the provider settings' }, { status: 500 })
     if (!result.ok) {
-      // Files and records were written but auth was not recreated: the change is real, so it is logged.
+      // Files or records were changed and the save still failed: the change is real, so it is logged,
+      // with the reason (recreate failed, or the undo did not complete) and no error text.
       if (result.written) {
         await prisma.auditLog
           .create({
@@ -66,7 +67,7 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
                 slug: project.slug,
                 provider: body.provider,
                 enabled: body.enabled,
-                recreateFailed: true,
+                ...writeAuditFlags(result),
                 via: actor.kind,
               },
             },

@@ -56,11 +56,66 @@ async function projectEnv(
   }
 }
 
-/** `written`: files and records were changed before the save failed, so the change belongs in the audit log. */
-type Refused = { ok: false; error: string; status: number; written?: boolean }
+/**
+ * `written`: files and records were changed before the save failed, so the change belongs in the audit log.
+ * It comes with the reason: `recreateFailed` (the save went as far as recreating auth and that failed) or
+ * `undoFailed` (the save was refused or failed, tried to put the files back, and that did not complete).
+ * The audit entry repeats the reason (see `writeAuditFlags`), so a log reader does not take an undo that
+ * failed for a recreate that failed.
+ */
+type Refused = { ok: false; error: string; status: number; written?: boolean; recreateFailed?: boolean; undoFailed?: boolean }
 
 /** An undo that did not put everything back leaves changed files: the result says `written`, so the caller audits it. */
-const unrestored = (restored: boolean): { written?: true } => (restored ? {} : { written: true })
+const unrestored = (restored: boolean): { written?: true; undoFailed?: true } =>
+  restored ? {} : { written: true, undoFailed: true }
+
+/** What the audit entry of a save that failed after writing says about why. No error text, no secret. */
+export function writeAuditFlags(result: { recreateFailed?: boolean; undoFailed?: boolean }): Record<string, true> {
+  return {
+    ...(result.recreateFailed ? { recreateFailed: true } : {}),
+    ...(result.undoFailed ? { undoFailed: true } : {}),
+  }
+}
+
+/**
+ * Recreate auth after the files and records were written. A failure is a 502 that says it was the
+ * recreate: the change is real (`written`) and it is not an undo that failed.
+ */
+async function recreateAuth(dockerDir: string): Promise<string[] | Refused> {
+  try {
+    return await recreateServices(dockerDir, ['auth'], undefined, { alreadyLocked: true })
+  } catch (err) {
+    // Compose's own text names host paths and can quote .env values: the log has it, the caller does not.
+    console.error('Auth settings save failed after the files were written:', err instanceof Error ? err.message : 'error')
+    return {
+      ok: false,
+      status: 502,
+      written: true,
+      recreateFailed: true,
+      error: 'The settings were written but auth could not be recreated. Save again to retry.',
+    }
+  }
+}
+
+const composeChangedRefusal: Refused = {
+  ok: false,
+  status: 409,
+  error: "The project's docker-compose.yml was changed by another request while this was saved. Nothing was changed; save again.",
+}
+
+/**
+ * Put docker-compose.yml back, but only if it is still what this save wrote. Other panel calls (enable a
+ * service group, AI settings, function secrets) rewrite the same file outside the save's slot, and a
+ * whole old file put back over their change would lose it. A file that is no longer ours is left alone
+ * and false is returned, so the caller says the undo did not complete.
+ */
+async function undoComposeWrite(composePath: string, original: string, wrote: string): Promise<boolean> {
+  const now = await readOptional(composePath)
+  if (now === original) return true
+  if (now !== wrote) return false
+  await writeFileAtomic(composePath, original)
+  return true
+}
 
 /**
  * A save recreates auth (`up -d --no-deps auth`), which STARTS a stopped container, and a paused
@@ -143,7 +198,7 @@ export async function readProviders(projectId: string): Promise<ProviderView[] |
 
 export type SaveProviderResult =
   | { ok: true; providers: ProviderView[]; recreated: string[] }
-  | { ok: false; error: string; status: number; written?: boolean }
+  | { ok: false; error: string; status: number; written?: boolean; recreateFailed?: boolean; undoFailed?: boolean }
 
 export function saveProvider(projectId: string, input: ProviderInput): Promise<SaveProviderResult> {
   return serialised(projectId, async () => {
@@ -198,14 +253,20 @@ async function applyProvider(
     return { ok: false, status: 500, error: "Could not read the project's files. Nothing was changed." }
   }
   let composeWritten = false
+  let composeWrote = ''
   // What the merge read and wrote, so the undo can tell this save's lines from a later change.
   let envMerge: { before: string | null; after: string } | null = null
   const restoreFiles = async (): Promise<boolean> => {
     let ok = true
     if (composeWritten && originalCompose !== null) {
-      await writeFileAtomic(composePath, originalCompose).catch(() => {
-        ok = false
-      })
+      await undoComposeWrite(composePath, originalCompose, composeWrote).then(
+        (done) => {
+          if (!done) ok = false
+        },
+        () => {
+          ok = false
+        }
+      )
     }
     if (envMerge) {
       await undoEnvKeys(envPath, envMerge, Object.keys(entries)).catch(() => {
@@ -221,7 +282,7 @@ async function applyProvider(
       ok: false,
       status: 500,
       // An undo that did not put everything back leaves changed files, so the caller audits them.
-      ...(back ? {} : { written: true }),
+      ...unrestored(back),
       error: back
         ? `Could not update the project's ${what}; the project's files were put back.`
         : `Could not update the project's ${what}, and the project's docker-compose.yml and .env may now differ from before; check them.`,
@@ -232,8 +293,17 @@ async function applyProvider(
   if (originalCompose !== null) {
     const ensured = ensureAuthProviderEnv(originalCompose)
     if (ensured !== originalCompose) {
+      // Another panel call may have changed the file since it was read; writing what was derived from the
+      // old read would undo that change. Nothing is written yet, so refuse.
+      try {
+        if ((await readOptional(composePath)) !== originalCompose) return composeChangedRefusal
+      } catch (err) {
+        console.error('Provider save: cannot read the project files', (err as NodeJS.ErrnoException)?.code ?? 'error')
+        return { ok: false, status: 500, error: "Could not read the project's files. Nothing was changed." }
+      }
       try {
         markWritten()
+        composeWrote = ensured
         await writeFileAtomic(composePath, ensured)
         composeWritten = true
       } catch (err) {
@@ -256,7 +326,8 @@ async function applyProvider(
   }
 
   // Only the auth container is recreated; the database and the API stay up.
-  const recreated = await recreateServices(dockerDir, ['auth'], undefined, { alreadyLocked: true })
+  const recreated = await recreateAuth(dockerDir)
+  if (!Array.isArray(recreated)) return recreated
 
   const providers = providerViews(
     { ...found.env, ...Object.fromEntries(Object.entries(entries).filter(([, v]) => v !== null) as [string, string][]) },
@@ -445,7 +516,7 @@ function mfaMismatch(got: MfaView, want: Partial<Record<keyof MfaView, unknown>>
 
 export type SaveMfaResult =
   | { ok: true; mfa: MfaView; recreated: string[] }
-  | { ok: false; error: string; status: number; written?: boolean }
+  | { ok: false; error: string; status: number; written?: boolean; recreateFailed?: boolean; undoFailed?: boolean }
 
 // Saves for one project (provider or MFA) must not interleave their read-merge-write of `.env` and
 // compose, nor their recreate of the auth container.
@@ -495,8 +566,9 @@ async function applyMfa(
     let compose: string | null = null
     let crlf = false
     let vars: Record<string, string>
+    let rawCompose: string | null
     try {
-      const rawCompose = await readOptional(composePath)
+      rawCompose = await readOptional(composePath)
       await assertDistinctProjectFiles(composePath, path.join(dockerDir, '.env'))
       crlf = rawCompose !== null && rawCompose.includes('\r\n')
       compose = rawCompose === null ? null : normaliseEol(rawCompose)
@@ -566,23 +638,39 @@ async function applyMfa(
     const originalCompose = compose === null ? null : crlf ? compose.replace(/\n/g, '\r\n') : compose
     // What the merge read and wrote, so a restore can tell its own lines from a concurrent change.
     let envMerge: { before: string | null; after: string } | null = null
+    // The exact text this save puts in docker-compose.yml, or null when it writes nothing there.
+    const composeWrote =
+      compose !== null && ensured !== compose ? (crlf ? (ensured as string).replace(/\n/g, '\r\n') : (ensured as string)) : null
     const restore = async (): Promise<boolean> => {
       try {
-        if (originalCompose !== null && ensured !== compose) await writeFileAtomic(composePath, originalCompose)
+        // Only while the file is still what this save wrote: another panel call may have changed it since.
+        let composeBack = true
+        if (composeWrote !== null && originalCompose !== null) {
+          composeBack = await undoComposeWrite(composePath, originalCompose, composeWrote)
+        }
         // No merge landed: .env is as it was. Otherwise undo only this save's keys (or, if nobody
         // touched the file since, put it back byte for byte).
         if (envMerge) await undoEnvKeys(envPath, envMerge, Object.keys(entries))
-        return true
+        return composeBack
       } catch (err) {
         console.error('MFA save: cannot restore the project files', (err as NodeJS.ErrnoException).code)
         return false
       }
     }
     const notRestored = " The project's docker-compose.yml and .env may now differ from before; check them."
-    if (compose !== null && ensured !== compose) {
+    if (composeWrote !== null) {
+      // `docker compose config` above can take seconds, and another panel call may have changed the file
+      // meanwhile: writing what was derived from the old read would undo that change. Nothing is written
+      // yet, so refuse.
+      try {
+        if ((await readOptional(composePath)) !== rawCompose) return composeChangedRefusal
+      } catch (err) {
+        console.error('MFA save: cannot read docker-compose.yml', (err as NodeJS.ErrnoException).code)
+        return { ok: false, status: 500, error: "Could not read the project's compose files. Nothing was changed." } as const
+      }
       try {
         markWritten()
-        await writeFileAtomic(composePath, crlf ? (ensured as string).replace(/\n/g, '\r\n') : (ensured as string))
+        await writeFileAtomic(composePath, composeWrote)
       } catch (err) {
         // Permissions or a full disk: auth would still drop the variables, so this is not a success.
         console.error('MFA save: cannot write docker-compose.yml', (err as NodeJS.ErrnoException).code)
@@ -674,7 +762,8 @@ async function applyMfa(
       } as const
     }
 
-    const recreated = await recreateServices(dockerDir, ['auth'], undefined, { alreadyLocked: true })
+    const recreated = await recreateAuth(dockerDir)
+    if (!Array.isArray(recreated)) return recreated
     return { ok: true, mfa: got, recreated } as const
   }
 }
