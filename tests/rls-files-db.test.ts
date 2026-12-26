@@ -234,4 +234,81 @@ d('control-plane RLS files on a fresh database', () => {
       expect((r.rows as { id: string }[]).map((x) => x.id)).toEqual([id('org1')])
     })
   })
+
+  // Reviewer attack cases: what a buggy or hostile request path could try with either role.
+  describe('attacks on the boundary', () => {
+    const SIGNIN_TABLES = [
+      'users',
+      'accounts',
+      'sessions',
+      'verification_tokens',
+      'password_reset_tokens',
+      'login_throttles',
+      'panel_settings',
+    ]
+
+    it('smbt_auth reaches no table outside the sign-in set, including ones not named in the file', async () => {
+      const tables = (await db.$queryRawUnsafe(
+        `select tablename from pg_tables where schemaname = 'public' order by tablename`,
+      )) as { tablename: string }[]
+      const others = tables.map((t) => t.tablename).filter((t) => !SIGNIN_TABLES.includes(t))
+      expect(others.length).toBeGreaterThan(10)
+      const reach = (await db.$queryRawUnsafe(
+        `select t from unnest($1::text[]) t
+          where has_table_privilege('${authRole}', format('public.%I', t), 'select,insert,update,delete')`,
+        others,
+      )) as { t: string }[]
+      expect(reach.map((r) => r.t)).toEqual([])
+    })
+
+    it.each([
+      `insert into organizations (id, name, slug, "ownerId") values ('x-${tag}', 'x', 'x-${tag}', 'x')`,
+      `update projects set name = 'x'`,
+      `delete from organization_members`,
+      `insert into audit_logs (id) values ('x-${tag}')`,
+    ])('smbt_auth cannot write tenant data: %s', async (sql) => denied(authRole, sql))
+
+    it.each([
+      `insert into sessions ("sessionToken", "userId", expires) values ('forged-${tag}', '${id('a')}', now() + interval '1 day')`,
+      `update sessions set expires = now() + interval '1 year'`,
+      `delete from login_throttles where key = '${id('throttle')}'`,
+      `update login_throttles set attempts = 0`,
+      `insert into password_reset_tokens (id) values ('x-${tag}')`,
+    ])('smbt_app cannot forge a session or reset a lockout: %s', async (sql) => denied(appRole, sql))
+
+    it.each(['smbt_auth', 'smbt_app'])('%s cannot create objects in public', async (which) => {
+      const role = which === 'smbt_auth' ? authRole : appRole
+      const r = await as(role, `create table pwn_${tag} (x int)`)
+      expect(r.error).toMatch(/permission denied for schema public/)
+    })
+
+    it('both roles are plain: no login, superuser, bypassrls, createrole, createdb', async () => {
+      const rows = (await db.$queryRawUnsafe(
+        `select rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb
+           from pg_roles where rolname in ('${authRole}', '${appRole}')`,
+      )) as Record<string, unknown>[]
+      expect(rows).toHaveLength(2)
+      for (const r of rows) {
+        expect([r.rolcanlogin, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb], String(r.rolname)).toEqual(
+          [false, false, false, false, false],
+        )
+      }
+    })
+
+    it('neither role is a member of the other, so one cannot borrow the other\'s grants', async () => {
+      const r = (await db.$queryRawUnsafe(
+        `select pg_has_role('${appRole}', '${authRole}', 'usage') as app_to_auth,
+                pg_has_role('${authRole}', '${appRole}', 'usage') as auth_to_app`,
+      )) as { app_to_auth: boolean; auth_to_app: boolean }[]
+      expect(r[0]).toEqual({ app_to_auth: false, auth_to_app: false })
+    })
+
+    it('a pre-existing smbt_auth with extra tenant grants keeps them out after the file runs', async () => {
+      // An operator once granted the sign-in role too much by hand. Re-applying must close it.
+      await db.$executeRawUnsafe(`grant select on organizations, project_env_vars to ${authRole}`)
+      await applyFile(FILES[1])
+      await denied(authRole, 'select * from organizations')
+      await denied(authRole, 'select * from project_env_vars')
+    }, 60_000)
+  })
 })
