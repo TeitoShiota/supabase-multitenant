@@ -109,6 +109,9 @@ def main() -> int:
     ap.add_argument('--token', default=None)
     ap.add_argument('--keep', action='store_true', help='leave the project behind for inspection')
     ap.add_argument('--name', default=None, help='project name (default: e2e-<timestamp>)')
+    ap.add_argument('--external-db-host', default=None,
+                    help='also check the external database endpoint (EXTERNAL_DB_HOST of the panel)')
+    ap.add_argument('--external-db-port', type=int, default=5432)
     args = ap.parse_args()
 
     token = args.token or os.environ.get('PLATFORM_API_TOKEN')
@@ -240,6 +243,39 @@ def main() -> int:
 
         rows = count_rows('select')
         record('reads the row back (SELECT)', rows == 1, f'rows={rows}')
+
+        # 5b. external database access (#164, ADR-0004), only when the operator enabled it and told
+        # us where the pooler listens. TLS is required and the project is picked by user name.
+        if args.external_db_host:
+            db_password = (creds.get('database') or {}).get('password')
+            # The project's real database (POSTGRES_DB), never an assumed `postgres`.
+            db_name = (creds.get('database') or {}).get('database') or 'supabase_multitenant'
+            ext_env = dict(os.environ, PGPASSWORD=str(db_password or ''), PGSSLMODE='require')
+
+            def ext_psql(user: str, mode: str = 'require', sql: str = 'select count(*) from e2e_items') -> tuple[int, str]:
+                env = dict(ext_env, PGSSLMODE=mode)
+                r = subprocess.run(
+                    ['docker', 'run', '--rm', '--network', 'host', '-e', 'PGPASSWORD', '-e', 'PGSSLMODE',
+                     'postgres:16-alpine', 'psql', '-h', args.external_db_host, '-p', str(args.external_db_port),
+                     '-U', user, '-d', db_name, '-v', 'ON_ERROR_STOP=1', '-tAc', sql],
+                    capture_output=True, text=True, timeout=120, env=env)
+                return r.returncode, (r.stdout + r.stderr).strip()
+
+            code, out = ext_psql(f'postgres.{project_slug}')
+            record('external endpoint: psql over TLS reads the row', code == 0 and out == '1', out[:80] if code else '')
+            # What `supabase db push` does: create its bookkeeping schema and apply a migration, as the
+            # project's own `postgres` role. Refused with "permission denied for database" / "for schema
+            # public" unless registration left the role CREATE on both.
+            code, out = ext_psql(
+                f'postgres.{project_slug}',
+                sql='create schema if not exists supabase_migrations; '
+                    'create table if not exists supabase_migrations.e2e_push(version text); '
+                    'create table if not exists public.e2e_pushed(i int)')
+            record('external endpoint: DDL as supabase db push does it (create schema and table)', code == 0, out[:120] if code else '')
+            code, _out = ext_psql(f'postgres.{project_slug}', mode='disable')
+            record('external endpoint: a plain (non-TLS) connection is refused', code != 0)
+            code, _out = ext_psql('postgres')
+            record('external endpoint: no tenant in the user name is refused', code != 0)
 
         # 6. API keys on the data plane: anon for reading, service_role for privileged work
         # The schema cache reload is asynchronous, so give it a moment before asserting.

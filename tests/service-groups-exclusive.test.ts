@@ -13,6 +13,11 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/lib/compose-env', () => ({ composeEnv: async () => ({}) }))
+// The optional external database endpoint talks to real docker; these tests are about the project lock.
+vi.mock('@/lib/external-db-apply', () => ({
+  registerTenantOnPooler: async () => ({ status: 'disabled' }),
+  unregisterTenantFromPooler: async () => ({ status: 'disabled' }),
+}))
 vi.mock('node:child_process', async () => {
   const exec = ((cmd: string, opts: unknown, cb: (...a: unknown[]) => void) => {
     cb(new Error('promisified exec only'))

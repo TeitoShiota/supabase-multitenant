@@ -47,8 +47,8 @@ actually needs:
   `RETAINED_SHARED_SERVICES` because they belong on the shared plane but are not hoisted
   yet. Removing a name from that list is how a service gets hoisted; it is a deliberate
   edit, not a per-project difference.
-- **removed:** `api-gw` (replaced by the shared gateway), `supavisor` (nothing refers to
-  it), and the opt-in trio `realtime`, `storage`, `functions`.
+- **removed:** `api-gw` (replaced by the shared gateway), `supavisor` (replaced by one shared
+  pooler, started only when `EXTERNAL_DB_HOST` is set: see `docs/external-database.md`), and the opt-in trio `realtime`, `storage`, `functions`.
 - **repointed:** internal `http://api-gw:8000` calls become
   `http://<slug>-gw:<GATEWAY_LISTENER_PORT>`.
 
