@@ -38,6 +38,12 @@ down() {
 
 up() {
   require_docker
+  # The panel writes project files here, but `docker compose` runs on the host through the socket:
+  # the directory is mounted at the identical path, so it must be absolute.
+  case "$DATA_PATH" in
+    /*) ;;
+    *) echo "SMT_DATA_PATH must be an absolute path (got: $DATA_PATH)." >&2; exit 1 ;;
+  esac
   down >/dev/null 2>&1 || true
   docker network create "$NETWORK" >/dev/null 2>&1 || true
 
@@ -70,8 +76,8 @@ up() {
     -e NEXTAUTH_URL="http://localhost:${PORT}" \
     -e APP_NAME="Supabase Multitenant" \
     -e APP_URL="http://localhost:${PORT}" \
-    -e DATA_PATH="/data" \
-    -v "${DATA_PATH}/panel:/data" \
+    -e DATA_PATH="${DATA_PATH}" \
+    -v "${DATA_PATH}:${DATA_PATH}:rslave" \
     -v /var/run/docker.sock:/var/run/docker.sock \
     "$IMAGE" >/dev/null
 

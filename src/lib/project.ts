@@ -3,6 +3,7 @@ import * as path from 'path'
 import { exec } from 'child_process'
 import { promisify } from 'util'
 import { prisma } from './db'
+import { DataPathError } from './data-path-guard'
 import { writeSecretFile } from './secret-file'
 import { storageEnvVars } from './storage-env'
 import { studioNameEnv } from './studio-names'
@@ -191,11 +192,15 @@ export interface CreatedProjectResources {
 export async function rollbackFailedCreate(created: CreatedProjectResources): Promise<string[]> {
   const { id, slug, projectDir } = created
   const failed: string[] = []
+  // A refusal by the data-path guard means compose was NOT asked to stop anything, so a stack may
+  // still be running from this folder. Removing the folder and the row now would orphan it.
+  let refusedByGuard = false
   const step = async (label: string, run: () => Promise<unknown>) => {
     try {
       await run()
     } catch (error) {
       failed.push(label)
+      if (error instanceof DataPathError) refusedByGuard = true
       console.error(`Rollback of failed project ${slug}: ${label} failed:`, error)
     }
   }
@@ -234,6 +239,14 @@ export async function rollbackFailedCreate(created: CreatedProjectResources): Pr
       })
     })
 
+    if (refusedByGuard) {
+      console.error(
+        `Rollback of failed project ${slug}: the data-path guard refused \`docker compose down\`, so the ` +
+          `folder ${resolved}, the network and the database row are kept. Fix the data path, then delete the project.`
+      )
+      return failed
+    }
+
     // `down` removes the network when it works; this covers a failed `down`. Already gone is the
     // normal case and not an error.
     await step('network remove', async () => {
@@ -253,6 +266,36 @@ export async function rollbackFailedCreate(created: CreatedProjectResources): Pr
   await step('database row', () => prisma.project.delete({ where: { id } }))
 
   return failed
+}
+
+// Longest readable part of a slug. With '-' and a 13-digit ms timestamp the slug stays at 54
+// characters, so `<slug>-studio` is still a valid DNS label (63) and a valid folder/compose name.
+const SLUG_BASE_MAX = 40
+
+/**
+ * The readable part of a project slug: lower case ASCII letters and digits joined by single dashes.
+ * æ/ø/å become ae/oe/aa, other letters lose their diacritics (NFKD), everything else becomes a dash.
+ * Never empty, never starts or ends with a dash.
+ */
+export function slugifyProjectName(name: string): string {
+  const base = name
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/æ/g, 'ae')
+    .replace(/ø/g, 'oe')
+    .replace(/å/g, 'aa')
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+/, '')
+    .slice(0, SLUG_BASE_MAX)
+    .replace(/-+$/, '')
+  return base || 'project'
+}
+
+/** `<name>-<timestamp>`: matches `^[a-z0-9][a-z0-9_-]*$`, what compose namespacing and project names accept. */
+export function projectSlug(name: string, timestamp: number): string {
+  return `${slugifyProjectName(name)}-${timestamp}`
 }
 
 export async function createProject(
@@ -294,7 +337,7 @@ export async function createProject(
     await ensureCoreSeeded(getCoreBasePath())
     // Generate unique slug
     const timestamp = Date.now()
-    const slug = `${name.toLowerCase().replace(/[^a-z0-9]/g, '-')}-${timestamp}`
+    const slug = projectSlug(name, timestamp)
 
     // Create project in database
     const project = await prisma.project.create({
@@ -693,6 +736,7 @@ export async function deployProject(projectId: string) {
             maxBuffer: 1024 * 1024 * 10 // 10MB buffer
           })
         } catch (pullError) {
+          if (pullError instanceof DataPathError) throw pullError
           console.warn('Failed to pull some images, will try to use existing/cached images:', pullError)
           // Continue with deployment even if pull fails
         }
@@ -713,6 +757,7 @@ export async function deployProject(projectId: string) {
       )
 
     } catch (composeError) {
+      if (composeError instanceof DataPathError) throw composeError
       // If the main docker compose command fails, provide better error message
       const errorMessage = composeError instanceof Error ? composeError.message : 'Unknown Docker error'
 
@@ -741,7 +786,8 @@ export async function deployProject(projectId: string) {
       const containers = JSON.parse(`[${stdout.trim().split('\n').join(',')}]`)
       const runningContainers = containers.filter((c: { State: string }) => c.State === 'running')
       console.log(`Deployment successful: ${runningContainers.length} containers running`)
-    } catch {
+    } catch (psError) {
+      if (psError instanceof DataPathError) throw psError
       console.warn('Could not verify container status, but deployment may have succeeded')
     }
 
@@ -893,6 +939,7 @@ export async function resumeProject(projectId: string) {
       try {
         await execAsync('docker compose start', { cwd: projectDir, env: await composeEnv(projectDir) })
       } catch (startError) {
+        if (startError instanceof DataPathError) throw startError
         console.warn('compose start failed, falling back to up -d:', startError)
         await execAsync('docker compose up -d --remove-orphans', {
           cwd: projectDir,
@@ -959,6 +1006,9 @@ export async function deleteProject(
             maxBuffer: 1024 * 1024 * 5, // 5MB buffer
           })
         } catch (dockerError) {
+          // A refusal by the data-path guard is not "containers not running": nothing was stopped,
+          // so removing the directory and the row now would orphan a live stack. Abort the delete.
+          if (dockerError instanceof DataPathError) throw dockerError
           console.warn('Failed to stop Docker containers (they may not be running):', dockerError)
           // Continue with deletion even if Docker cleanup fails
         }

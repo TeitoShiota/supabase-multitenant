@@ -16,6 +16,9 @@
 import { promises as fs } from 'fs'
 import * as path from 'path'
 
+import { assertComposeBinds } from './compose-binds'
+import { assertDataPath } from './data-path-guard'
+
 /** Variable names a `.env` file defines: `KEY=…` lines, ignoring blanks and comments. */
 export function envKeysFromText(text: string): string[] {
   return text
@@ -57,8 +60,17 @@ export function envWithoutKeys<T extends Record<string, string | undefined>>(
  *
  * Use at every compose call site, so a create, deploy, pause, resume, service-group change or
  * delete can never inject the panel's configuration into a tenant.
+ *
+ * It is also the one place every compose run passes first, so it refuses (throws a
+ * `DataPathError`) when the data directory is not visible to the host daemon at the same path:
+ * compose would bind-mount paths the host does not have (see data-path-guard.ts).
  */
 export async function composeEnv(dockerDir: string): Promise<NodeJS.ProcessEnv> {
-  return envWithoutKeys(process.env, await projectEnvKeys(dockerDir))
+  const verdict = await assertDataPath(undefined, dockerDir)
+  const env = envWithoutKeys(process.env, await projectEnvKeys(dockerDir))
+  // Only where the guard applies (a panel in a container whose compose directory the host sees):
+  // then also every bind source below it, which the host resolves on its own.
+  if (verdict?.status === 'ok' && verdict.reason === 'host-sees') await assertComposeBinds(dockerDir, env)
+  return env
 }
 

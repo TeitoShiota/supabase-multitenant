@@ -36,7 +36,8 @@ WORKDIR /app
 # docker-cli + docker-compose (v2) are required so deployProject() can
 # `docker compose up` each isolated project stack. The compose plugin ships
 # as the `docker-compose` CLI binary on Alpine.
-RUN apk add --no-cache libc6-compat openssl git curl docker-cli docker-compose
+# rsync + openssh-client: the off-box backup target (src/lib/backup-target.ts) copies over SSH.
+RUN apk add --no-cache libc6-compat openssl git curl docker-cli docker-compose rsync openssh-client
 
 # Install global prisma for the entrypoint script (pinned to match project version)
 RUN npm install -g prisma@6.19.1
@@ -61,7 +62,7 @@ RUN chown -R nextjs:nodejs /app
 
 # Note: We run as root because:
 # 1. Docker socket access requires root
-# 2. Mounted volumes (/data/core, /data/projects) are created as root
+# 2. The mounted data directory (DATA_PATH, same path inside and out) is created as root
 # In a more secure setup, you could use rootless Docker or adjust volume permissions
 
 # Expose port

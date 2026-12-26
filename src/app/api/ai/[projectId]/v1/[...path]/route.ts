@@ -53,16 +53,18 @@ export async function POST(
 
   const token = settings.token
   const apiKey = settings.apiKey
-  if (!token || !apiKey || !settings.provider) {
+  // The token identifies the project. Without it a member of any other project — or a stranger —
+  // could spend this project's credits. This check comes first, and a project with no token answers
+  // exactly like a wrong token: otherwise a stranger can tell which project ids exist and have no AI
+  // configured (409) from those that do (401).
+  if (!token || !timingSafeEqual(presented, token)) {
+    return NextResponse.json({ error: { message: 'Invalid API key' } }, { status: 401 })
+  }
+  if (!apiKey || !settings.provider) {
     return NextResponse.json(
       { error: { message: 'No AI provider is configured for this project.' } },
       { status: 409 }
     )
-  }
-  // The token identifies the project. Without it a member of any other project — or a stranger —
-  // could spend this project's credits.
-  if (!timingSafeEqual(presented, token)) {
-    return NextResponse.json({ error: { message: 'Invalid API key' } }, { status: 401 })
   }
 
   const providerId = settings.provider

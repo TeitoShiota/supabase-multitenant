@@ -358,6 +358,17 @@ def main() -> int:
             contents = sh(f"docker exec -i {project_slug}-db pg_restore -l < /data/backups/{project_slug}/{backup_name}")
             record('the backup contains the table the test wrote',
                    'TABLE public e2e_items' in contents, f'{len(contents.splitlines())} toc lines')
+        # A full backup (the default) is the whole database: other schemas and extensions are in it,
+        # and the roles and a checksum manifest sit next to it so a restore can start from nothing.
+        if ok and backup_name:
+            base = f'/data/backups/{project_slug}/{backup_name}'
+            record('the full backup keeps owners and the auth schema',
+                   'SCHEMA - auth ' in contents and 'EXTENSION' in contents, 'schema auth + extensions in the TOC')
+            sidecars = sh(f'ls {base}.roles.sql {base}.sha256 2>&1').split()
+            record('the roles file and the sha256 manifest sit next to the dump',
+                   sidecars == [f'{base}.roles.sql', f'{base}.sha256'], f'{len(sidecars)} files')
+            digest_ok = sh(f'cd /data/backups/{project_slug} && sha256sum -c {backup_name}.sha256 2>&1 | grep -c ": OK"')
+            record('the manifest verifies the dump and the roles file', digest_ok.strip() == '2', f'{digest_ok.strip()} of 2 OK')
         if ok:
             status, listing = call(args.panel, 'GET', f'/api/platform/projects/{project_id}/backups', token)
             record('the backup is listed for the project',

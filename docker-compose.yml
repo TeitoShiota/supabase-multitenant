@@ -51,7 +51,7 @@ services:
       PLATFORM_SMTP_FROM: ${PLATFORM_SMTP_FROM:-}
       PLATFORM_SMTP_SENDER_NAME: ${PLATFORM_SMTP_SENDER_NAME:-}
     volumes:
-      - /data:/data
+      - /data:/data:rslave
       - /var/run/docker.sock:/var/run/docker.sock
     labels:
       - traefik.enable=true

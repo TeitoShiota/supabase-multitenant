@@ -71,11 +71,15 @@ docker run --rm -p 3000:3000 \
   -e DATABASE_URL="$DATABASE_URL" \
   -e NEXTAUTH_SECRET="$NEXTAUTH_SECRET" \
   -e NEXTAUTH_URL="$NEXTAUTH_URL" \
+  -e DATA_PATH=/etc/supabase-multitenant \
+  -v /etc/supabase-multitenant:/etc/supabase-multitenant:rslave \
   -v /var/run/docker.sock:/var/run/docker.sock \
   webboxes/supabase-multitenant:latest
 ```
 
 > The panel mounts the Docker socket so it can create each project's isolated Supabase stack from its UI. For production, use the [one-line install](#quick-start) to also get Traefik + automatic HTTPS.
+>
+> **The data directory must be mounted at the same path inside and outside the container** (`-v /etc/supabase-multitenant:/etc/supabase-multitenant` with `DATA_PATH=/etc/supabase-multitenant`, never `-v /srv/data:/data`). Add the `:rslave` propagation flag to that bind, as the examples do. Without it, a mount the host makes below the data directory after the panel started (a data disk, a bind over a file) is invisible to the panel but visible to the project services, so the panel writes where the services do not read. The check cannot see such a mount; with `rslave` both sides see it. If Docker answers `is not a shared or slave mount`, the host directory sits on a private mount. The error names that mount (`is mounted on <mountpoint>`): run `mount --make-rshared <mountpoint>` on the mount point Docker names, not on the data directory itself (that fails with `not mount point` when the data directory is a plain directory). The setting does not survive a reboot: persist it with the `rshared` option on that mount in `/etc/fstab`, or with a systemd unit that runs the same command before Docker starts (Docker's default for `/` is already shared). The panel writes each project's files under `DATA_PATH`, but runs `docker compose` on the host through the Docker socket, so the host resolves the same paths. With a different path Docker silently creates empty root-owned directories instead of the config files, and projects fail with errors such as `98-webhooks.sql: Is a directory` or `password authentication failed for user "supabase_auth_admin"`. The panel checks this at startup and before every compose run, and refuses to run on a mismatch. It does not trust its own container configuration for that: it writes an empty `.smt-guard-<random>` file into the directory it is about to use (the data directory and the projects directory at startup, the project's compose directory before each compose call, plus the directory of every bind source in the project's compose file that lies inside the data directories, such as `volumes/db` and `volumes/storage`, which `docker compose config` resolves, and every mount of the panel below such a directory), asks the host daemon whether it finds a file at that same path (a `POST /containers/create` with that file as a bind source and an image that does not exist, which creates nothing), and removes the file again. Nothing is cached, so a data disk mounted or unmounted on the host while the panel runs is caught on the next compose call. A mismatch names the directory, and adds what the container sees and what the daemon lists as hints. If the daemon cannot be asked (socket proxy, remote `DOCKER_HOST`, unwritable data directory) the result is "unverified": a warning at startup and no compose calls until it can be verified. Set `DATA_PATH_GUARD_DISABLED=1` only if the daemon maps paths for you and you have checked them yourself.
 
 ---
 
@@ -179,6 +183,8 @@ The installation script will:
 5. Generate secure passwords automatically
 
 After installation, access `http://YOUR_SERVER_IP:3000` to create your admin account.
+
+> **Upgrading an existing `install.sh` install:** older versions mounted `${DATA_PATH}/core:/data/core` and `${DATA_PATH}/projects:/data/projects` with `DATA_PATH=/data` inside the panel container. The panel now refuses to start with that layout (see the same-path rule under [Docker](#docker) below). Re-run `sh install.sh`: it rewrites `docker-compose.yml` with `${DATA_PATH}:${DATA_PATH}` and `DATA_PATH=<host path>`, and `docker compose up -d` recreates the panel. Nothing on disk moves, because the files already live under that host directory. If you start the panel any other way (your own compose file, `docker run`, Coolify), change the mount to the same path inside and outside, or the container exits at start with a message naming both paths.
 
 ### Local Development
 
@@ -355,7 +361,8 @@ supabase-multitenant/
 | `NEXTAUTH_SECRET` | Session encryption secret | Auto-generated |
 | `NEXTAUTH_URL` | Panel base URL | `http://localhost:3000` |
 | `TRAEFIK_ACME_EMAIL` | Let's Encrypt notification email | `admin@example.com` |
-| `DATA_PATH` | Data storage directory | `/etc/supabase-multitenant` |
+| `DATA_PATH` | Data storage directory. Absolute, and bind-mounted at the **same path** into the panel container (see above) | `/etc/supabase-multitenant` |
+| `DATA_PATH_GUARD_DISABLED` | `1` skips the same-path check | unset |
 | `SUPABASE_MULTITENANT_MODE` | `production` (Docker) or `development` | `development` |
 | `APP_NAME` | Application display name | `Supabase Multitenant` |
 
