@@ -21,6 +21,11 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/lib/compose-env', () => ({ composeEnv: async () => ({}) }))
+// The optional external database endpoint talks to real docker; these tests are about the project lock.
+vi.mock('@/lib/external-db-apply', () => ({
+  registerTenantOnPooler: async () => ({ status: 'disabled' }),
+  unregisterTenantFromPooler: async () => ({ status: 'disabled' }),
+}))
 vi.mock('@/lib/db', () => ({
   prisma: {
     project: {
@@ -87,6 +92,7 @@ import {
   STUDIO_PULL_WAIT_MS,
   applyServiceGroups,
   generationStateSize,
+  recreateServices,
   runUnlessDeleting,
 } from '@/lib/service-groups'
 import { deleteProject, pauseProject, resumeProject } from '@/lib/project'
@@ -129,6 +135,11 @@ const events: Event[] = [
     run: () => runUnlessDeleting(DIR, async () => mocks.calls.push('up -d redeploy')),
   },
   { name: 'second delete', run: () => deleteProject('p1') },
+  {
+    name: 'key rotation recreate',
+    run: () => recreateServices(DIR, ['auth', 'rest', 'storage', 'studio']),
+  },
+  { name: 'studio-name backfill recreate', run: () => recreateServices(DIR, ['studio']) },
 ]
 
 const composeAfter = (index: number) =>
@@ -199,6 +210,58 @@ describe('class: delete lifecycle edges', () => {
     await done
     await expect(enable).rejects.toThrow()
     expect(composeAfter(at)).toEqual([])
+  })
+
+  it('a recreate queued before a delete starts is refused when it gets its turn', async () => {
+    // Something holds the project lock; the recreate queues behind it; the delete starts after.
+    const holder = runUnlessDeleting(
+      DIR,
+      () => new Promise<void>((resolve) => mocks.pending.push(resolve))
+    )
+    const at = mocks.calls.length
+    const refused = expect(recreateServices(DIR, ['auth', 'rest'])).rejects.toThrow(/being deleted/)
+    await vi.advanceTimersByTimeAsync(5)
+    const done = deleteProject('p1')
+    await vi.advanceTimersByTimeAsync(5)
+    for (const r of mocks.pending.splice(0)) r()
+    await holder
+    for (let i = 0; i < 50 && mocks.holdRm.length === 0; i++) await vi.advanceTimersByTimeAsync(1)
+    for (const r of mocks.holdRm.splice(0)) r()
+    await done
+    await refused
+    expect(composeAfter(at).filter((c) => c.startsWith('up '))).toEqual([])
+  })
+
+  it('a recreate queued behind a delete that waits for the project lock is refused and runs no up', async () => {
+    // Something else holds the project lock; the delete queues behind it; the recreate arrives next
+    // and queues behind the delete.
+    const holder = runUnlessDeleting(
+      DIR,
+      () => new Promise<void>((resolve) => mocks.pending.push(resolve))
+    )
+    const done = deleteProject('p1')
+    await vi.advanceTimersByTimeAsync(5)
+    const at = mocks.calls.length
+    const refused = expect(recreateServices(DIR, ['auth', 'rest'])).rejects.toThrow(/being deleted/)
+    for (const r of mocks.pending.splice(0)) r()
+    await holder
+    for (let i = 0; i < 50 && mocks.holdRm.length === 0; i++) await vi.advanceTimersByTimeAsync(1)
+    for (const r of mocks.holdRm.splice(0)) r()
+    await done
+    await refused
+    expect(composeAfter(at).filter((c) => c.startsWith('up '))).toEqual([])
+  })
+
+  it('a recreate refused during a delete says why and works again once the delete ended', async () => {
+    const { done } = await startDelete()
+    await expect(recreateServices(DIR, ['studio'])).rejects.toThrow(/being deleted/)
+    for (const r of mocks.holdRm.splice(0)) r()
+    await done
+    expect(generationStateSize()).toBe(0)
+    // nothing is held any more: a recreate runs, naming only the services asked for, with --no-deps
+    const at = mocks.calls.length
+    expect(await recreateServices(DIR, ['studio'])).toEqual(['studio'])
+    expect(mocks.calls.slice(at)).toContain('up -d --no-deps studio')
   })
 
   it('releases the project when the delete ends, also when its last step fails', async () => {

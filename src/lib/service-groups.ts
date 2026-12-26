@@ -148,9 +148,11 @@ export async function recreateServices(
   const target = services.filter((s) => present.has(s))
   if (target.length > 0) {
     const up = () => compose(projectDir, ['up', '-d', '--no-deps', ...target], timeoutMs)
+    // A delete owns the project until its folder and row are gone: recreating a tenant's
+    // containers after that would leave containers that belong to no project.
     // A caller that already holds the project's lifecycle slot (`runUnlessDeleting`) must not queue
     // behind itself: the slot is not re-entrant.
-    await (options.alreadyLocked ? up() : withProjectLock(projectDir, up))
+    await (options.alreadyLocked ? up() : runUnlessDeleting(projectDir, up))
   }
   return target
 }

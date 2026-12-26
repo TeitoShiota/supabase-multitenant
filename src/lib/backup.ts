@@ -4,6 +4,7 @@ import { createHash } from 'crypto'
 import { exec, spawn } from 'child_process'
 import { promisify } from 'util'
 import { prisma } from './db'
+import { databaseFromEnvLines } from './tenant-database'
 import { getBackupsBasePath, getProjectVolumesPath } from './paths'
 import { receiveDump, parseSha256, isGzipArchive } from './backup-upload'
 import {
@@ -338,11 +339,7 @@ export function dbContainerName(slug: string): string {
  * The value stored in the panel's own database has been seen to disagree with it.
  */
 export function databaseFromContainerEnv(envLines: string[]): string {
-  for (const line of envLines) {
-    const match = /^POSTGRES_DB=(.+)$/.exec(line.trim())
-    if (match && /^[A-Za-z0-9_]+$/.test(match[1])) return match[1]
-  }
-  return 'postgres'
+  return databaseFromEnvLines(envLines)
 }
 
 export async function tenantDatabaseName(slug: string): Promise<string> {

@@ -20,6 +20,19 @@
 -- Applied deliberately, not at boot (#75).
 
 -- ---------------------------------------------------------------------------
+-- The sign-in role.
+--
+-- Created first: the policy on `users` below names it, and a policy cannot name a role that does not
+-- exist yet, so on a fresh database any later placement fails with `role "smbt_auth" does not exist`.
+-- ---------------------------------------------------------------------------
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'smbt_auth') then
+    create role smbt_auth nologin;
+  end if;
+end $$;
+
+-- ---------------------------------------------------------------------------
 -- Is this user visible to the current request's user?
 --
 -- Self-contained and SECURITY DEFINER on purpose. The obvious version of this rule — writing the
@@ -78,15 +91,8 @@ create policy users_visible_to_org_peers on users
 revoke all on accounts, sessions, verification_tokens, password_reset_tokens, login_throttles from smbt_app;
 
 -- ---------------------------------------------------------------------------
--- The sign-in role.
+-- The sign-in role's grants. The role itself is created at the top of this file.
 -- ---------------------------------------------------------------------------
-do $$
-begin
-  if not exists (select 1 from pg_roles where rolname = 'smbt_auth') then
-    create role smbt_auth nologin;
-  end if;
-end $$;
-
 grant usage on schema public to smbt_auth;
 
 -- Exactly what sign-in touches: locate the account, read/rotate credentials, open and close a

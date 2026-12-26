@@ -1,6 +1,7 @@
 'use client'
 
 import { ProjectConnect } from '@/components/project-connect'
+import type { ConnectionStrings } from '@/lib/external-db'
 import { RequestActivityChart } from '@/components/request-activity'
 import type { RequestActivity } from '@/lib/project-requests'
 import { ProjectFunctions } from '@/components/project-functions'
@@ -86,6 +87,7 @@ export function ProjectClient({
   publicUrl,
   internalUrl,
   keys,
+  database,
   backups,
 }: {
   project: Project
@@ -96,6 +98,7 @@ export function ProjectClient({
   publicUrl: string | null
   internalUrl: string | null
   keys: Array<{ key: string; value: string }>
+  database: ConnectionStrings | null
   backups: BackupRow[]
 }) {
   const router = useRouter()
@@ -356,7 +359,11 @@ export function ProjectClient({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {can('env:read') && (
-            <ProjectConnect apiUrl={publicUrl} anonKey={keys.find((k) => k.key === 'ANON_KEY')?.value ?? null} />
+            <ProjectConnect
+              apiUrl={publicUrl}
+              anonKey={keys.find((k) => k.key === 'ANON_KEY')?.value ?? null}
+              database={database}
+            />
           )}
           {organization && (
             <Link
