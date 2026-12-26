@@ -188,8 +188,9 @@ organization (for roles that hold `backup:read`) and the `status` field of
 
 A project's health is the worst of its database and storage backups. Storage archives are optional,
 so they can fail but never make a project `stale`. The error text shown is one scrubbed line (URL
-credentials, `password=`/`token=` style values, bearer tokens and JWTs are masked); file names and
-paths are never part of a status.
+credentials, `password=`/`token=` style values, bearer tokens and JWTs are masked, and absolute host
+paths become `<path>`); file names are never part of a status. The whole text is scrubbed before it
+is cut, and the end of a long error is the part that is kept.
 
 Alerts are off until a channel is set, all through the panel's environment:
 
@@ -200,10 +201,18 @@ Alerts are off until a channel is set, all through the panel's environment:
 | `BACKUP_ALERT_EMAIL_TO` | Comma separated addresses (max 10), sent through the platform SMTP account (`PLATFORM_SMTP_*`), one message each. |
 | `BACKUP_ALERT_REPEAT_HOURS` | How long before the same unresolved problem is announced again (default 24). |
 
+What is announced: a failed backup, a failed off-box copy, `stale` (no backup completed in the
+window: the scheduler stopped, or every attempt dies before it records anything, such as an
+unwritable backup directory or an unreachable database), and an active project older than that window
+that has no database backup at all. A new backup whose off-box copy is still `pending` does not end
+an earlier off-box failure; only a copy that succeeded does.
+
 A problem is announced once, then again every `BACKUP_ALERT_REPEAT_HOURS` while it lasts. A message
 that could not be delivered is not counted as sent: the next pass (scheduler tick or
 `POST /api/system/backups/run`) tries again. A problem that clears and returns is announced at once.
 A broken channel (bad URL, no SMTP account) disables only itself and is logged once at start.
+What was announced is remembered in memory, once per process (the scheduler and the run endpoint
+share it); a panel restart may repeat a message about a problem that is still there.
 
 `POST /api/platform/backups/alert-test` (platform administrator, `admin` scope, one call per 30
 seconds) sends a synthetic message through the configured channels and answers with each channel's

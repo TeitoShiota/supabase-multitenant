@@ -16,7 +16,7 @@
  * goes stale.
  */
 
-import { OFFSITE_ABANDONED, OFFSITE_ERROR_PREFIX } from './backup-offsite'
+import { OFFSITE_ABANDONED, OFFSITE_ERROR_PREFIX, OFFSITE_PENDING } from './backup-offsite'
 
 export const STALE_FACTOR = 2
 /** A dump that has been `running` this long was interrupted (panel restart, killed process). */
@@ -66,20 +66,35 @@ const SECRET_ASSIGNMENT =
 // A JWT (service-role and anon keys, session tokens) is recognisable by its shape alone.
 const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+){1,2}/g
 
-/** Error text goes to a browser and to chat: one line, bounded, with credentials scrubbed. */
+// An absolute path at the start of a word (not the `//host/x` of a URL, not `and/or`, not `1/2`):
+// where the panel keeps its files is for the operator. `:` ends a path (`tar: /x: failed`).
+const HOST_PATH = /(^|[\s"'`(\[=,;])\/[^\s"'`)\]<>,;:]+/g
+
+/** Stored errors are cut to 2000 characters when they are written; anything far beyond is not one. */
+const MAX_SCRUB_INPUT_CHARS = 64 * 1024
+const OVERSIZED_ERROR = 'The backup failed (the error text is too long to show; see the panel log).'
+
+/**
+ * Error text goes to a browser and to chat: one line, bounded, with credentials and host paths
+ * scrubbed. The WHOLE text is scrubbed first and only then cut: cutting first can land inside a
+ * key name or a scheme (`PGPASS|WORD=...`) and leave the secret that follows looking like plain
+ * text. The tail is kept, because that is where tools put the cause. A text too large to be a
+ * stored error is not scrubbed or cut at all (no safe cut exists): it is replaced.
+ */
 export function sanitizeBackupError(value: string | null | undefined): string | null {
   if (typeof value !== 'string' || value.length === 0) return null
+  if (value.length > MAX_SCRUB_INPUT_CHARS) return OVERSIZED_ERROR
   const cleaned = value
-    .slice(-4 * MAX_ERROR_CHARS)
     .replace(URL_CREDENTIALS, '$1***@')
     .replace(AUTH_SCHEME, '$1 ***')
     .replace(SECRET_ASSIGNMENT, '$1$2=***')
     .replace(JWT_SHAPE, '***')
+    .replace(HOST_PATH, '$1<path>')
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim()
   if (cleaned.length === 0) return null
-  return cleaned.length > MAX_ERROR_CHARS ? `${cleaned.slice(0, MAX_ERROR_CHARS - 1)}…` : cleaned
+  return cleaned.length > MAX_ERROR_CHARS ? `…${cleaned.slice(-(MAX_ERROR_CHARS - 1))}` : cleaned
 }
 
 const KNOWN_STATUSES = ['running', 'completed', 'failed']
@@ -97,6 +112,11 @@ function offsiteBroken(error: string | null): boolean {
   return error.startsWith(OFFSITE_ERROR_PREFIX) || error.startsWith(OFFSITE_ABANDONED)
 }
 
+/** The copy was handed to the background and has not finished: it says nothing yet, either way. */
+function offsitePending(error: string | null): boolean {
+  return typeof error === 'string' && error.startsWith(OFFSITE_PENDING)
+}
+
 function summarizeKind(
   kind: BackupStateKind,
   rows: BackupStatusRow[],
@@ -112,6 +132,12 @@ function summarizeKind(
   const newest = dated[0]
   if (!newest) return null
   const newestCompleted = dated.find((entry) => entry.row.status === 'completed')
+  // A fresh backup starts with its off-box copy `pending`. Until that is decided, the verdict on
+  // the copies is the one of the newest backup whose copy IS decided: otherwise every new backup
+  // would read as a recovery from a failing target and the failure would be announced again.
+  const newestDecided = dated.find(
+    (entry) => entry.row.status === 'completed' && !offsitePending(entry.row.error)
+  )
 
   let attempt: KindSummary['lastAttemptStatus']
   let error: string | null = null
@@ -130,9 +156,9 @@ function summarizeKind(
   let state: KindSummary['state']
   if (attempt === 'failed') {
     state = 'failed'
-  } else if (newestCompleted && offsiteBroken(newestCompleted.row.error)) {
+  } else if (newestDecided && offsiteBroken(newestDecided.row.error)) {
     state = 'offsite_failed'
-    error = sanitizeBackupError(newestCompleted.row.error)
+    error = sanitizeBackupError(newestDecided.row.error)
   } else if (attempt === 'running' && !newestCompleted) {
     state = 'running' // the very first backup is in progress: not yet "overdue"
   } else if (
@@ -170,7 +196,7 @@ export function summarizeProjectBackups(
 
 // --- alerts ----------------------------------------------------------------------------------
 
-export type AlertReason = 'backup_failed' | 'offsite_failed'
+export type AlertReason = 'backup_failed' | 'offsite_failed' | 'backup_stale' | 'backup_missing'
 
 export interface AlertCandidate {
   /** Stable identity of the problem: project + kind + reason. */
@@ -181,31 +207,58 @@ export interface AlertCandidate {
   reason: AlertReason
   error: string | null
   lastCompletedAt: string | null
-  lastAttemptAt: string
+  lastAttemptAt: string | null
 }
 
-/** Only failures page someone: a stale or stopped project is on the dashboard, not in chat. */
+export interface AlertProject {
+  projectId: string
+  slug: string
+  /** When the project was created: a project younger than the stale window is not yet overdue. */
+  createdAt: Date | string | number
+  summary: ProjectBackupSummary
+}
+
+/**
+ * What is wrong enough to page someone:
+ *   failed / offsite_failed   a backup or its off-box copy failed
+ *   stale                     nothing completed in the stale window: the scheduler stopped, or every
+ *                             attempt dies before it leaves a row (backup directory unwritable, the
+ *                             database gone, the row cannot be created)
+ *   missing                   an active project older than the stale window with no database backup
+ * A failure that leaves no row cannot show up as `failed`, so `stale` and `missing` are the only
+ * signal for it; they must page, or that whole class stays silent.
+ */
 export function alertCandidates(
-  projects: Array<{ projectId: string; slug: string; summary: ProjectBackupSummary }>
+  projects: AlertProject[],
+  options: { now: number; intervalMs: number }
 ): AlertCandidate[] {
   const out: AlertCandidate[] = []
-  for (const { projectId, slug, summary } of projects) {
-    for (const kind of BACKUP_STATE_KINDS) {
-      const item = summary[kind]
-      if (!item) continue
-      const reason: AlertReason | null =
-        item.state === 'failed' ? 'backup_failed' : item.state === 'offsite_failed' ? 'offsite_failed' : null
-      if (!reason) continue
+  const staleAfterMs = STALE_FACTOR * options.intervalMs
+  for (const { projectId, slug, createdAt, summary } of projects) {
+    const push = (kind: BackupStateKind, reason: AlertReason, item: KindSummary | null, withError: boolean) =>
       out.push({
         key: `${projectId}:${kind}:${reason}`,
         projectId,
         slug,
         kind,
         reason,
-        error: item.lastError,
-        lastCompletedAt: item.lastCompletedAt,
-        lastAttemptAt: item.lastAttemptAt,
+        error: withError ? (item?.lastError ?? null) : null,
+        lastCompletedAt: item?.lastCompletedAt ?? null,
+        lastAttemptAt: item?.lastAttemptAt ?? null,
       })
+    for (const kind of BACKUP_STATE_KINDS) {
+      const item = summary[kind]
+      if (!item) continue
+      if (item.state === 'failed') push(kind, 'backup_failed', item, true)
+      else if (item.state === 'offsite_failed') push(kind, 'offsite_failed', item, true)
+      else if (item.state === 'stale') push(kind, 'backup_stale', item, false)
+    }
+    if (!summary.database) {
+      const created = timeOf(createdAt)
+      // An unreadable creation time counts as old: a bad date must never hide a missing backup.
+      if (!Number.isFinite(created) || options.now - created > staleAfterMs) {
+        push('database', 'backup_missing', null, false)
+      }
     }
   }
   return out

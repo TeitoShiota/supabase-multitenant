@@ -6,41 +6,56 @@
  * Called at the end of every scheduler pass and of a manual/cron run. In-memory memory of what was
  * sent means a panel restart may repeat a message about a problem that is still there; that is
  * the safe direction (a repeat, never a silence).
+ *
+ * The memory and the in-flight pass live in `processState`, not in module variables: the scheduler
+ * (instrumentation bundle) and the run route are separate copies of this module, and each would
+ * otherwise announce the same failure once.
  */
 
 import { prisma } from '@/lib/db'
+import { processState } from '@/lib/process-state'
 import { loadBackupSummaries, backupIntervalMs } from '@/lib/backup-health'
 import { alertingConfigured, parseAlertConfig, sendBackupAlerts } from '@/lib/backup-alerts'
 import { alertCandidates, dueAlerts } from '@/lib/backup-status'
 
-const sent = new Map<string, number>()
-let running: Promise<{ candidates: number; sent: number }> | null = null
-let configReported = false
+type PassResult = { candidates: number; sent: number }
+
+const state = processState('backup-alerts', () => ({
+  sent: new Map<string, number>(),
+  running: null as Promise<PassResult> | null,
+  configReported: false,
+}))
 
 export function resetAlertStateForTests(): void {
-  sent.clear()
-  running = null
-  configReported = false
+  state.sent.clear()
+  state.running = null
+  state.configReported = false
 }
 
-async function runPass(now: number): Promise<{ candidates: number; sent: number }> {
+async function runPass(now: number): Promise<PassResult> {
+  const { sent } = state
   const config = parseAlertConfig()
-  if (!configReported) {
-    configReported = true
+  if (!state.configReported) {
+    state.configReported = true
     for (const problem of config.problems) console.error(`[backup-alerts] ${problem}`)
   }
   if (!alertingConfigured(config)) return { candidates: 0, sent: 0 }
 
-  const projects = await prisma.project.findMany({ where: { status: 'active' }, select: { id: true, slug: true } })
+  const projects = await prisma.project.findMany({
+    where: { status: 'active' },
+    select: { id: true, slug: true, createdAt: true },
+  })
+  const intervalMs = backupIntervalMs()
   const summaries = await loadBackupSummaries(
     projects.map((p) => p.id),
-    { now, intervalMs: backupIntervalMs() }
+    { now, intervalMs }
   )
   const candidates = alertCandidates(
     projects.flatMap((p) => {
       const summary = summaries.get(p.id)
-      return summary ? [{ projectId: p.id, slug: p.slug, summary }] : []
-    })
+      return summary ? [{ projectId: p.id, slug: p.slug, createdAt: p.createdAt, summary }] : []
+    }),
+    { now, intervalMs }
   )
   const due = dueAlerts(candidates, sent, now, config.repeatMs)
   if (due.length === 0) return { candidates: candidates.length, sent: 0 }
@@ -59,15 +74,15 @@ async function runPass(now: number): Promise<{ candidates: number; sent: number 
 }
 
 /** Never throws: an alerting problem must not fail or delay the backup pass that called it. */
-export async function alertPass(now: number = Date.now()): Promise<{ candidates: number; sent: number }> {
-  if (running) return running
-  running = runPass(now)
+export async function alertPass(now: number = Date.now()): Promise<PassResult> {
+  if (state.running) return state.running
+  state.running = runPass(now)
     .catch((error) => {
       console.error(`[backup-alerts] pass failed: ${error instanceof Error ? error.name : 'unknown error'}`)
       return { candidates: 0, sent: 0 }
     })
     .finally(() => {
-      running = null
+      state.running = null
     })
-  return running
+  return state.running
 }

@@ -135,3 +135,73 @@ describe('alertPass', () => {
     expect(r.candidates).toBe(1)
   })
 })
+
+describe('alert memory is shared by every copy of the module (review F1)', () => {
+  it('a second module instance (another Next bundle) does not repeat what the first sent', async () => {
+    await alertPass(T0)
+    expect(h.sends).toHaveLength(1)
+
+    vi.resetModules()
+    const second = await import('../src/lib/backup-alert-runtime')
+    expect(second.alertPass).not.toBe(alertPass)
+    await second.alertPass(T0 + 60_000)
+    expect(h.sends).toHaveLength(1)
+  })
+
+  it('an overlapping pass in another instance joins the one in flight', async () => {
+    vi.resetModules()
+    const second = await import('../src/lib/backup-alert-runtime')
+    await Promise.all([alertPass(T0), second.alertPass(T0)])
+    expect(h.sends).toHaveLength(1)
+  })
+
+  it('the reset helper of one instance clears the memory of all', async () => {
+    await alertPass(T0)
+    vi.resetModules()
+    const second = await import('../src/lib/backup-alert-runtime')
+    second.resetAlertStateForTests()
+    await alertPass(T0 + 60_000)
+    expect(h.sends).toHaveLength(2)
+  })
+})
+
+describe('failures that leave no row still page (review F2)', () => {
+  const staleSummary = {
+    health: 'stale',
+    database: { state: 'stale', lastCompletedAt: '2026-12-01T00:00:00.000Z', lastAttemptAt: '2026-12-01T00:00:00.000Z', lastAttemptStatus: 'completed', lastError: null },
+    storage: null,
+  }
+  const noneSummary = { health: 'none', database: null, storage: null }
+
+  it('a stale project is announced once, then quiet inside the window', async () => {
+    h.summaries.set('p1', staleSummary)
+    await alertPass(T0)
+    expect(h.sends).toHaveLength(1)
+    expect(h.sends[0].map((a) => a.key)).toEqual(['p1:database:backup_stale'])
+    await alertPass(T0 + HOUR)
+    expect(h.sends).toHaveLength(1)
+  })
+
+  it('an old active project with no backup is announced; a young one is not', async () => {
+    h.summaries.set('p1', noneSummary)
+    h.projects = [{ id: 'p1', slug: 'one', createdAt: new Date(T0 - 90 * 24 * HOUR) } as never, { id: 'p2', slug: 'two' }]
+    await alertPass(T0)
+    expect(h.sends[0].map((a) => a.key)).toEqual(['p1:database:backup_missing'])
+
+    h.sends = []
+    resetAlertStateForTests()
+    h.projects = [{ id: 'p1', slug: 'one', createdAt: new Date(T0 - HOUR) } as never]
+    await alertPass(T0)
+    expect(h.sends).toHaveLength(0)
+  })
+
+  it('stale then a completed backup then stale again alerts again at once', async () => {
+    h.summaries.set('p1', staleSummary)
+    await alertPass(T0)
+    h.summaries.set('p1', okSummary)
+    await alertPass(T0 + HOUR)
+    h.summaries.set('p1', staleSummary)
+    await alertPass(T0 + 2 * HOUR)
+    expect(h.sends).toHaveLength(2)
+  })
+})

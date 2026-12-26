@@ -95,6 +95,8 @@ export function alertingConfigured(config: AlertConfig): boolean {
 const REASON_TEXT: Record<AlertCandidate['reason'], string> = {
   backup_failed: 'backup failed',
   offsite_failed: 'off-box copy failed',
+  backup_stale: 'no backup completed in the expected time',
+  backup_missing: 'no backup exists yet',
 }
 
 /** Inside a Markdown code span or fence nothing is a mention, a link or a heading. */

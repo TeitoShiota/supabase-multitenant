@@ -145,25 +145,55 @@ describe('alertCandidates and dueAlerts', () => {
   const offsite = summarize([row({ ageMs: HOUR, error: 'off-box copy failed: see the panel log' })])
   const ok = summarize([row({ ageMs: HOUR })])
   const stale = summarize([row({ ageMs: 50 * HOUR })])
-  const projects = (m: Record<string, ReturnType<typeof summarize>>) =>
-    Object.entries(m).map(([projectId, summary]) => ({ projectId, slug: `slug-${projectId}`, summary }))
+  const projects = (m: Record<string, ReturnType<typeof summarize>>, ageMs = 400 * HOUR) =>
+    Object.entries(m).map(([projectId, summary]) => ({
+      projectId,
+      slug: `slug-${projectId}`,
+      createdAt: NOW - ageMs,
+      summary,
+    }))
+  const judge = (p: ReturnType<typeof projects>) => alertCandidates(p, { now: NOW, intervalMs: INTERVAL })
 
-  it('alerts for failed and offsite_failed, not for ok, stale, running or none', () => {
-    const c = alertCandidates(projects({ a: failed, b: offsite, c: ok, d: stale, e: summarize([]) }))
+  it('alerts for failed, offsite_failed, stale and an old project with no backup; not for ok or running', () => {
+    const running = summarize([row({ ageMs: HOUR, status: 'running' })])
+    const c = judge(projects({ a: failed, b: offsite, c: ok, d: stale, e: summarize([]), f: running }))
     expect(c.map((x) => `${x.slug}:${x.kind}:${x.reason}`).sort()).toEqual([
       'slug-a:database:backup_failed',
       'slug-b:database:offsite_failed',
+      'slug-d:database:backup_stale',
+      'slug-e:database:backup_missing',
     ])
   })
 
+  it('a project younger than the stale window with no backup yet is not "missing"', () => {
+    expect(judge(projects({ e: summarize([]) }, 10 * HOUR))).toEqual([])
+    expect(judge(projects({ e: summarize([]) }, 2 * INTERVAL + HOUR))).toHaveLength(1)
+  })
+
+  it('"missing" is about the database dump: a lone storage archive does not hide it', () => {
+    const onlyStorage = summarize([row({ ageMs: HOUR, kind: 'storage' })])
+    expect(judge(projects({ e: onlyStorage })).map((x) => x.reason)).toEqual(['backup_missing'])
+  })
+
+  it('a stale alert never carries an error text, and says when the last good backup was', () => {
+    const [a] = judge(projects({ d: stale }))
+    expect(a.error).toBeNull()
+    expect(a.lastCompletedAt).toBe(new Date(NOW - 50 * HOUR).toISOString())
+  })
+
+  it('an unreadable project creation time is treated as old (never hides a missing backup)', () => {
+    const [a] = judge([{ projectId: 'x', slug: 's', createdAt: Number.NaN, summary: summarize([]) }])
+    expect(a.reason).toBe('backup_missing')
+  })
+
   it('an alert of one project never carries another project id or slug', () => {
-    const [a] = alertCandidates(projects({ a: failed }))
+    const [a] = judge(projects({ a: failed }))
     expect(a.projectId).toBe('a')
     expect(a.slug).toBe('slug-a')
   })
 
   it('sends once, stays quiet inside the repeat window, repeats after it', () => {
-    const c = alertCandidates(projects({ a: failed }))
+    const c = judge(projects({ a: failed }))
     const sent = new Map<string, number>()
     expect(dueAlerts(c, sent, NOW, 24 * HOUR)).toHaveLength(1)
     sent.set(c[0].key, NOW)
@@ -172,7 +202,7 @@ describe('alertCandidates and dueAlerts', () => {
   })
 
   it('forgets a key whose problem went away, so a new failure alerts again at once', () => {
-    const c = alertCandidates(projects({ a: failed }))
+    const c = judge(projects({ a: failed }))
     const sent = new Map<string, number>([[c[0].key, NOW]])
     dueAlerts([], sent, NOW + HOUR, 24 * HOUR)
     expect(sent.size).toBe(0)
@@ -224,5 +254,143 @@ describe('sanitizeBackupError: what is stored never leaves unscrubbed', () => {
     expect(sanitizeBackupError('')).toBeNull()
     expect(sanitizeBackupError('   \n  ')).toBeNull()
     expect(sanitizeBackupError(42 as never)).toBeNull()
+  })
+})
+
+describe('sanitizeBackupError: scrub the whole text first, then cut (review F3)', () => {
+  const SECRET = 'S3cr3tValue9'
+  const patterns = [
+    `PGPASSWORD=${SECRET}`,
+    `postgres://backup:${SECRET}@db.internal:5432/app`,
+    `Authorization: Bearer ${SECRET}`,
+    `{"password":"${SECRET}"}`,
+    `api_key=${SECRET}`,
+    `--password=${SECRET}`,
+  ]
+
+  // The old code cut to the last 1200 characters before scrubbing: whenever the cut fell inside the
+  // key name or the scheme the secret survived. Slide the cut over every offset of every pattern.
+  it.each(patterns)('no cut position lets %s through', (pattern) => {
+    for (let offset = 0; offset <= pattern.length; offset += 1) {
+      const trailer = 'x '.repeat(Math.max(0, Math.ceil((1200 - (pattern.length - offset)) / 2)))
+      const input = `${'q'.repeat(50)} ${pattern} ${trailer}`
+      expect(sanitizeBackupError(input) ?? '').not.toContain(SECRET)
+    }
+  })
+
+  it.each(patterns)('the secret in %s is gone wherever it sits in a long text', (pattern) => {
+    for (const before of [0, 1, 299, 300, 1199, 1200, 1201, 5000]) {
+      const input = `${'a'.repeat(before)} ${pattern} tail`
+      expect(sanitizeBackupError(input) ?? '').not.toContain(SECRET)
+    }
+  })
+
+  it('keeps the end of a long error, where the cause is, not the start', () => {
+    const out = sanitizeBackupError(`${'noise '.repeat(1000)}pg_dump: error: the real cause`) ?? ''
+    expect(out).toContain('the real cause')
+    expect(out.length).toBeLessThanOrEqual(MAX_ERROR_CHARS)
+  })
+
+  it('a megabyte of input stays fast', () => {
+    const started = Date.now()
+    sanitizeBackupError(`${'password=x '.repeat(100_000)}`)
+    sanitizeBackupError(`${'a-'.repeat(500_000)}`)
+    expect(Date.now() - started).toBeLessThan(2000)
+  })
+})
+
+describe('sanitizeBackupError: host paths are not shown (review F5)', () => {
+  const clean = (v: string) => sanitizeBackupError(v) ?? ''
+
+  it.each([
+    ['storage volume not found at /srv/data/projects/acme/volumes/storage', '/srv/data'],
+    ['tar: /var/lib/panel/backups/x.tar.gz: Cannot write: No space left on device', '/var/lib'],
+    ["tar: './data/../etc': file changed as we read it (/home/lasse/x)", '/home/lasse'],
+    ['open "/root/.ssh/id_ed25519": permission denied', '/root/.ssh'],
+  ])('masks the path in %j', (input, leaked) => {
+    const out = clean(input)
+    expect(out).not.toContain(leaked)
+    expect(out).toContain('<path>')
+  })
+
+  it('leaves URLs, fractions and "and/or" alone', () => {
+    expect(clean('GET https://example.test/health failed, 1/2 and/or retry')).toBe(
+      'GET https://example.test/health failed, 1/2 and/or retry'
+    )
+  })
+})
+
+describe('an off-box copy that is still pending is not a recovery (review F4)', () => {
+  const failedCopy = (ageMs: number) => row({ ageMs, error: 'off-box copy failed: see the panel log' })
+  const pendingCopy = (ageMs: number) => row({ ageMs, error: 'off-box copy pending' })
+
+  it('a new backup whose copy is pending keeps the failure of the previous copy', () => {
+    const s = summarize([pendingCopy(HOUR), failedCopy(7 * HOUR)])
+    expect(s.health).toBe('offsite_failed')
+    expect(s.database?.state).toBe('offsite_failed')
+  })
+
+  it('a pending copy on top of a good one is ok', () => {
+    expect(summarize([pendingCopy(HOUR), row({ ageMs: 7 * HOUR })]).health).toBe('ok')
+  })
+
+  it('a lone pending copy is ok (nothing has failed yet)', () => {
+    expect(summarize([pendingCopy(HOUR)]).health).toBe('ok')
+  })
+
+  it('a decided newer copy wins: success after failure recovers, failure after success alerts', () => {
+    expect(summarize([row({ ageMs: HOUR }), failedCopy(7 * HOUR)]).health).toBe('ok')
+    expect(summarize([failedCopy(HOUR), row({ ageMs: 7 * HOUR })]).health).toBe('offsite_failed')
+  })
+
+  it('the candidate key is the same across pending rows, so the repeat window holds', () => {
+    const a = judgeKeys([failedCopy(7 * HOUR)])
+    const b = judgeKeys([pendingCopy(HOUR), failedCopy(7 * HOUR)])
+    expect(b).toEqual(a)
+    expect(a).toHaveLength(1)
+  })
+
+  function judgeKeys(rows: BackupStatusRow[]) {
+    return alertCandidates(
+      [{ projectId: 'p1', slug: 's', createdAt: NOW - 400 * HOUR, summary: summarize(rows) }],
+      { now: NOW, intervalMs: INTERVAL }
+    ).map((c) => c.key)
+  }
+})
+
+describe('simulation: off-box target down for 24 h, a backup every 6 h (review F4)', () => {
+  it.each([
+    ['repeat window 24 h', 24 * HOUR, 1],
+    ['repeat window 8 h', 8 * HOUR, 3],
+  ])('%s -> %i message(s)', (_name, repeatMs, expected) => {
+    const t0 = Date.parse('2026-12-26T00:00:00Z')
+    const every = 6 * HOUR
+    const rows: BackupStatusRow[] = []
+    const sent = new Map<string, number>()
+    let messages = 0
+    for (let t = t0; t < t0 + 24 * HOUR; t += 15 * 60_000) {
+      if ((t - t0) % every === 0) {
+        rows.push({
+          id: String(t),
+          projectId: 'p',
+          kind: 'database',
+          status: 'completed',
+          error: 'off-box copy pending',
+          createdAt: new Date(t),
+        })
+      }
+      const summary = summarizeProjectBackups(rows, { now: t, intervalMs: every })
+      const candidates = alertCandidates(
+        [{ projectId: 'p', slug: 'p', createdAt: t0 - 400 * HOUR, summary }],
+        { now: t, intervalMs: every }
+      )
+      for (const a of dueAlerts(candidates, sent, t, repeatMs)) {
+        sent.set(a.key, t)
+        messages += 1
+      }
+      // the background copy fails a few minutes after the pass
+      for (const r of rows) if (r.error === 'off-box copy pending') r.error = 'off-box copy failed: see the panel log'
+    }
+    expect(messages).toBe(expected)
   })
 })
