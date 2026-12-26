@@ -133,7 +133,8 @@ on it: session mode (default 5432) and transaction mode (default 6543).
   not matched against a trust store, there is no revocation check, only libpq/OpenSSL and the supabase
   CLI are covered (the CLI accepts a negative serial number that Go's x509 refuses), RSA-PSS signed
   certificates stay refused although both clients accept them, and a single CA-issued certificate
-  without its issuer stays refused. A cross-signed root helps an old-root-only client only when the
+  without its issuer stays refused. A missing intermediate above the last block in the file is not
+  detected (that block counts as a top certificate). A cross-signed root helps an old-root-only client only when the
   self-signed root is left out of the file. Anything else, and a dangling link, a link loop or a
   directory, is refused with the path named (no file content in the message) and the working pooler
   keeps running. The checked bytes are copied into the panel's own `tls-operator/` directory next to

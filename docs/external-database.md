@@ -86,7 +86,8 @@ would cut live connections.
   order, repeated blocks and a cross-signed copy of the root therefore do not matter, as they do not
   to a client. Blocks that are neither the leaf nor self-signed also need a SHA-2 signature and an
   allowed key. A certificate that is not self-signed and has no issuer after it is refused (use
-  `fullchain.pem`). A cross-signed copy of a root only helps a client that trusts the older root when
+  `fullchain.pem`). A missing intermediate above the last block in the file is not detected: that block
+  is treated as a top certificate. A cross-signed copy of a root only helps a client that trusts the older root when
   the self-signed root is left out of the file: with the self-signed root first, OpenSSL takes it as
   the first matching issuer and an old-root-only client fails with `unknown CA`.
   What the check does not do: it does not match the root against a trust store (the client supplies
