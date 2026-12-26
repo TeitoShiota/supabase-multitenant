@@ -141,16 +141,18 @@ export async function stopServices(
 export async function recreateServices(
   projectDir: string,
   services: string[],
-  timeoutMs = 120000
+  timeoutMs = 120000,
+  options: { alreadyLocked?: boolean } = {}
 ): Promise<string[]> {
   const present = await composeServicesPresent(projectDir, timeoutMs)
   const target = services.filter((s) => present.has(s))
   if (target.length > 0) {
+    const up = () => compose(projectDir, ['up', '-d', '--no-deps', ...target], timeoutMs)
     // A delete owns the project until its folder and row are gone: recreating a tenant's
     // containers after that would leave containers that belong to no project.
-    await runUnlessDeleting(projectDir, () =>
-      compose(projectDir, ['up', '-d', '--no-deps', ...target], timeoutMs)
-    )
+    // A caller that already holds the project's lifecycle slot (`runUnlessDeleting`) must not queue
+    // behind itself: the slot is not re-entrant.
+    await (options.alreadyLocked ? up() : runUnlessDeleting(projectDir, up))
   }
   return target
 }
@@ -612,6 +614,19 @@ function downloadTimeoutError(services: string[], detail: string[]): ServiceGrou
     detail,
     true
   )
+}
+
+/**
+ * Is the project's database container running? `status = active` in the panel's table does not say
+ * so: a project is `active` before its first deploy, stays `active` when its containers were stopped
+ * outside the panel, and a pause writes `paused` only after it has released the lifecycle slot.
+ * Anything that would start a single service (`up -d --no-deps auth`) asks Docker first, so it never
+ * leaves that service running alone without its database. A Docker failure propagates: no answer is
+ * not a yes.
+ */
+export async function projectIsUp(projectDir: string, timeoutMs = 60000): Promise<boolean> {
+  const { stdout } = await compose(projectDir, ['ps', '--status', 'running', '--services'], timeoutMs)
+  return stdout.split('\n').some((l) => l.trim() === 'db')
 }
 
 /** Compose service names declared in the project's compose file. */

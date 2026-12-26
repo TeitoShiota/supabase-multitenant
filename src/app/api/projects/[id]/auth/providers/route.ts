@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 
 import { recordAudit, requireProjectPermission } from '@/lib/access'
-import { readProviders, saveProvider } from '@/lib/auth-provider-settings'
+import { readProviders, saveProvider, writeAuditFlags } from '@/lib/auth-provider-settings'
 
 interface RouteContext {
   params: Promise<{ id: string }>
@@ -52,7 +52,22 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
       secret: typeof body.secret === 'string' && body.secret ? body.secret : undefined,
     })
-    if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status })
+    if (!result.ok) {
+      // Files or records were changed and the save still failed: the change is real, so it is logged,
+      // with the reason (recreate failed, or the undo did not complete) and no error text.
+      if (result.written) {
+        await recordAudit({
+          action: 'project.auth_provider_write',
+          organizationId: auth.project.organizationId,
+          actorId: auth.session.user.id,
+          actorEmail: auth.session.user.email,
+          targetType: 'project',
+          targetId: id,
+          metadata: { provider: body.provider, enabled: body.enabled, ...writeAuditFlags(result) },
+        })
+      }
+      return NextResponse.json({ error: result.error }, { status: result.status })
+    }
 
     await recordAudit({
       action: 'project.auth_provider_write',
@@ -68,7 +83,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
   } catch (error) {
     console.error('Save auth provider error:', error)
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Internal server error' },
+      { error: 'Could not apply the provider settings' },
       { status: 500 }
     )
   }
