@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Security Advisor (per project).** Lints the `public` schema of one project's database and lists
+  tables without row level security that `anon`/`authenticated`/`PUBLIC` can reach, policies that
+  are true for every row (including `OR true`, `1 = 1`, `'t'::boolean` and an open `WITH CHECK`),
+  policies that do nothing because RLS is off, and tables with RLS on and no policy. Shown as a
+  "Security Advisor" section on the project page (needs `db:inspect`, like Studio) and served by
+  `GET /api/projects/{id}/security-advisor` and `GET /api/platform/projects/{id}/security-advisor`
+  (admin API token). Read-only: one catalog query in a `begin read only` transaction; the fix SQL
+  is shown, never run. An unreachable database answers 503, never an empty report.
 - **ADR-0003: shared infrastructure plane, per-tenant databases.** The platform is stood up
   **once** — one gateway, one pooler, one dashboard, one imgproxy — and a new project adds only a
   database plus the services that physically cannot multiplex. This supersedes the inherited

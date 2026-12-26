@@ -8,6 +8,7 @@ import { ProjectFunctions } from '@/components/project-functions'
 import { ProjectServices, ProjectStorage } from '@/components/project-storage'
 import { ProjectLogs } from '@/components/project-logs'
 import { ProjectUsage } from '@/components/project-usage'
+import { ProjectSecurityAdvisor } from '@/components/project-security-advisor'
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -51,6 +52,7 @@ const SECTIONS = [
   ['functions', 'Edge Functions'],
   ['logs', 'Logs'],
   ['reports', 'Reports'],
+  ['security', 'Security Advisor'],
   ['settings', 'Project settings'],
 ] as const
 
@@ -126,6 +128,7 @@ export function ProjectClient({
     if (id === 'backups') return can('backup:read')
     if (id === 'functions' || id === 'logs') return can('project:deploy')
     if (id === 'reports') return can('analytics:read')
+    if (id === 'security') return can('db:inspect')
     return true
   })
 
@@ -624,6 +627,7 @@ export function ProjectClient({
       )}
 
       {section === 'reports' && can('analytics:read') && <ProjectUsage projectId={project.id} />}
+      {section === 'security' && can('db:inspect') && <ProjectSecurityAdvisor projectId={project.id} />}
       {section === 'storage' && <ProjectStorage projectId={project.id} canDeploy={can('project:deploy')} />}
       {section === 'functions' && can('project:deploy') && (
         <ProjectFunctions projectId={project.id} apiUrl={publicUrl} />
