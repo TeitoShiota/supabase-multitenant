@@ -190,7 +190,7 @@ A project's health is the worst of its database and storage backups. Storage arc
 so they can fail but never make a project `stale`. The error text shown is one scrubbed line (URL
 credentials, `password=`/`token=` style values, bearer tokens and JWTs are masked, and absolute host
 paths become `<path>`); file names are never part of a status. The whole text is scrubbed before it
-is cut, and the end of a long error is the part that is kept.
+is cut, both when it is stored and when it is shown, and the end of a long error is the part that is kept.
 
 Alerts are off until a channel is set, all through the panel's environment:
 
@@ -211,7 +211,7 @@ A problem is announced once, then again every `BACKUP_ALERT_REPEAT_HOURS` while 
 that could not be delivered is not counted as sent: the next pass (scheduler tick or
 `POST /api/system/backups/run`) tries again. A problem that clears and returns is announced at once.
 A broken channel (bad URL, no SMTP account) disables only itself and is logged once at start.
-What was announced is remembered in memory, once per process (the scheduler and the run endpoint
+What was announced is remembered in memory, once per process, and kept while a retry of that backup is running: a retry in flight is neither a new problem nor a recovery (the scheduler and the run endpoint
 share it); a panel restart may repeat a message about a problem that is still there.
 
 `POST /api/platform/backups/alert-test` (platform administrator, `admin` scope, one call per 30

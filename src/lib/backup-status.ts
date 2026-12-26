@@ -70,25 +70,49 @@ const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+){1,2}/g
 // where the panel keeps its files is for the operator. `:` ends a path (`tar: /x: failed`).
 const HOST_PATH = /(^|[\s"'`(\[=,;])\/[^\s"'`)\]<>,;:]+/g
 
-/** Stored errors are cut to 2000 characters when they are written; anything far beyond is not one. */
+/** Error text is stored cut to this many characters (see `storedBackupError`). */
+export const STORED_ERROR_CAP = 2000
+/**
+ * A stored text that is at the cap was cut at its head. A row written by code that cut BEFORE it
+ * scrubbed can start inside a key or scheme (`SSWORD=<secret>`), which no pattern can recognise any
+ * more. On read the head of such a text is dropped, so what follows the cut never reaches a screen.
+ * Defence in depth: `storedBackupError` no longer writes such rows.
+ */
+const CUT_HEAD_DROP_CHARS = 512
 const MAX_SCRUB_INPUT_CHARS = 64 * 1024
 const OVERSIZED_ERROR = 'The backup failed (the error text is too long to show; see the panel log).'
 
-/**
- * Error text goes to a browser and to chat: one line, bounded, with credentials and host paths
- * scrubbed. The WHOLE text is scrubbed first and only then cut: cutting first can land inside a
- * key name or a scheme (`PGPASS|WORD=...`) and leave the secret that follows looking like plain
- * text. The tail is kept, because that is where tools put the cause. A text too large to be a
- * stored error is not scrubbed or cut at all (no safe cut exists): it is replaced.
- */
-export function sanitizeBackupError(value: string | null | undefined): string | null {
-  if (typeof value !== 'string' || value.length === 0) return null
-  if (value.length > MAX_SCRUB_INPUT_CHARS) return OVERSIZED_ERROR
-  const cleaned = value
+/** Credentials only: URL userinfo, auth schemes, key=value pairs, JWTs. Never cuts or collapses. */
+export function scrubSecrets(text: string): string {
+  return text
     .replace(URL_CREDENTIALS, '$1***@')
     .replace(AUTH_SCHEME, '$1 ***')
     .replace(SECRET_ASSIGNMENT, '$1$2=***')
     .replace(JWT_SHAPE, '***')
+}
+
+/**
+ * What is written to a backup row's `error` column. The WHOLE text is scrubbed first and only
+ * then cut to its tail: cutting first can land inside a key name or a scheme (`PGPASS|WORD=...`)
+ * and leave the secret that follows looking like plain text, for good, in the database.
+ */
+export function storedBackupError(text: string, cap: number = STORED_ERROR_CAP): string {
+  const scrubbed = scrubSecrets(text)
+  return scrubbed.length > cap ? scrubbed.slice(-cap) : scrubbed
+}
+
+/**
+ * Error text goes to a browser and to chat: one line, bounded, with credentials and host paths
+ * scrubbed. The WHOLE text is scrubbed first and only then cut: cutting first can land inside a
+ * key name or a scheme and leave the secret that follows looking like plain text. The tail is
+ * kept, because that is where tools put the cause. A text too large to be a stored error is not
+ * scrubbed or cut at all (no safe cut exists): it is replaced.
+ */
+export function sanitizeBackupError(value: string | null | undefined): string | null {
+  if (typeof value !== 'string' || value.length === 0) return null
+  if (value.length > MAX_SCRUB_INPUT_CHARS) return OVERSIZED_ERROR
+  const text = value.length >= STORED_ERROR_CAP ? value.slice(CUT_HEAD_DROP_CHARS) : value
+  const cleaned = scrubSecrets(text)
     .replace(HOST_PATH, '$1<path>')
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
@@ -249,6 +273,9 @@ export function alertCandidates(
     for (const kind of BACKUP_STATE_KINDS) {
       const item = summary[kind]
       if (!item) continue
+      // An attempt in flight has no verdict yet: it is neither a recovery nor a new problem. Its
+      // kind raises nothing this pass (`undecidedKeyPrefixes` keeps the memory of earlier alerts).
+      if (item.lastAttemptStatus === 'running') continue
       if (item.state === 'failed') push(kind, 'backup_failed', item, true)
       else if (item.state === 'offsite_failed') push(kind, 'offsite_failed', item, true)
       else if (item.state === 'stale') push(kind, 'backup_stale', item, false)
@@ -265,18 +292,37 @@ export function alertCandidates(
 }
 
 /**
+ * Key prefixes (`<project>:<kind>:`) whose newest attempt is still running. Such a kind has no
+ * verdict: it neither raises a problem nor counts as a recovery, so what was already announced
+ * about it must be remembered until the attempt is decided. Otherwise every hourly retry that a
+ * pass happens to see in flight would wipe the memory and the failure would be announced again.
+ */
+export function undecidedKeyPrefixes(projects: AlertProject[]): Set<string> {
+  const out = new Set<string>()
+  for (const { projectId, summary } of projects) {
+    for (const kind of BACKUP_STATE_KINDS) {
+      if (summary[kind]?.lastAttemptStatus === 'running') out.add(`${projectId}:${kind}:`)
+    }
+  }
+  return out
+}
+
+/**
  * Which candidates are owed a message now. `sent` maps a key to the time of its last message; keys
  * whose problem is gone are dropped from it, so the next failure of that project alerts at once
- * instead of waiting out the repeat window of an old one.
+ * instead of waiting out the repeat window of an old one. Keys under an `undecided` prefix are
+ * kept: their kind is mid-attempt and says nothing either way.
  */
 export function dueAlerts<T extends { key: string }>(
   candidates: T[],
   sent: Map<string, number>,
   now: number,
-  repeatMs: number
+  repeatMs: number,
+  undecided: ReadonlySet<string> = new Set()
 ): T[] {
   const live = new Set(candidates.map((candidate) => candidate.key))
-  for (const key of [...sent.keys()]) if (!live.has(key)) sent.delete(key)
+  const isUndecided = (key: string) => [...undecided].some((prefix) => key.startsWith(prefix))
+  for (const key of [...sent.keys()]) if (!live.has(key) && !isUndecided(key)) sent.delete(key)
   return candidates.filter((candidate) => {
     const at = sent.get(candidate.key)
     return at === undefined || now - at >= repeatMs

@@ -16,7 +16,7 @@ import { prisma } from '@/lib/db'
 import { processState } from '@/lib/process-state'
 import { loadBackupSummaries, backupIntervalMs } from '@/lib/backup-health'
 import { alertingConfigured, parseAlertConfig, sendBackupAlerts } from '@/lib/backup-alerts'
-import { alertCandidates, dueAlerts } from '@/lib/backup-status'
+import { alertCandidates, dueAlerts, undecidedKeyPrefixes } from '@/lib/backup-status'
 
 type PassResult = { candidates: number; sent: number }
 
@@ -50,14 +50,16 @@ async function runPass(now: number): Promise<PassResult> {
     projects.map((p) => p.id),
     { now, intervalMs }
   )
-  const candidates = alertCandidates(
-    projects.flatMap((p) => {
-      const summary = summaries.get(p.id)
-      return summary ? [{ projectId: p.id, slug: p.slug, createdAt: p.createdAt, summary }] : []
-    }),
-    { now, intervalMs }
-  )
-  const due = dueAlerts(candidates, sent, now, config.repeatMs)
+  const alertProjects = projects.flatMap((p) => {
+    const summary = summaries.get(p.id)
+    return summary ? [{ projectId: p.id, slug: p.slug, createdAt: p.createdAt, summary }] : []
+  })
+  const candidates = alertCandidates(alertProjects, { now, intervalMs })
+  // No verdict this pass: a kind mid-attempt, or a project whose summary could not be read. What
+  // was announced about them is remembered, not forgotten as if it had recovered.
+  const undecided = undecidedKeyPrefixes(alertProjects)
+  for (const p of projects) if (!summaries.get(p.id)) undecided.add(`${p.id}:`)
+  const due = dueAlerts(candidates, sent, now, config.repeatMs, undecided)
   if (due.length === 0) return { candidates: candidates.length, sent: 0 }
 
   try {
