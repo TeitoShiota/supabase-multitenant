@@ -146,7 +146,9 @@ export async function recreateServices(
   const present = await composeServicesPresent(projectDir, timeoutMs)
   const target = services.filter((s) => present.has(s))
   if (target.length > 0) {
-    await withProjectLock(projectDir, () =>
+    // A delete owns the project until its folder and row are gone: recreating a tenant's
+    // containers after that would leave containers that belong to no project.
+    await runUnlessDeleting(projectDir, () =>
       compose(projectDir, ['up', '-d', '--no-deps', ...target], timeoutMs)
     )
   }

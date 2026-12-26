@@ -8,7 +8,7 @@ import { recordAudit, requireProjectPermission } from '@/lib/access'
 import { prisma } from '@/lib/db'
 import { getProjectsBasePath } from '@/lib/paths'
 import { updateProjectEnvVars } from '@/lib/project'
-import { recreateServices, waitForServicesRunning } from '@/lib/service-groups'
+import { ServiceGroupError, recreateServices, waitForServicesRunning } from '@/lib/service-groups'
 import { generateJwtSecret, mintProjectKeys } from '@/lib/supabase-jwt'
 import { tenantContainerName } from '@/lib/gateway'
 import { syncSharedGateway } from '@/lib/tenant-gateway-apply'
@@ -78,7 +78,14 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ id: st
   }
 
   const projectDir = path.join(getProjectsBasePath(), project.slug, 'docker')
-  const recreated = await recreateServices(projectDir, KEY_AWARE_SERVICES)
+  const recreated = await recreateServices(projectDir, KEY_AWARE_SERVICES).catch((error) => {
+    // A delete owns the project: nothing was recreated, and the project is going away anyway.
+    if (error instanceof ServiceGroupError) return error
+    throw error
+  })
+  if (recreated instanceof ServiceGroupError) {
+    return Response.json({ error: recreated.message }, { status: 409 })
+  }
   // Recreating returns before the containers answer. Waiting here means the caller's very next
   // request sees the new keys rather than a 502 from a gateway pointing at a booting service.
   const readiness = await waitForServicesRunning(
