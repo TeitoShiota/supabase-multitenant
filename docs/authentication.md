@@ -72,8 +72,37 @@ AUTH_GITHUB_SECRET="..."
 
 A refused OAuth sign-in redirects back to the sign-in screen with a reason, taken
 from a fixed set of codes (`no_email`, `email_unverified`, `invite_only`,
-`provider_unverified`) that map to sentences in the login page. The server never
+`provider_unverified`, `mfa_required`) that map to sentences in the login page. The server never
 sends free text.
+
+## Two-factor sign-in (TOTP)
+
+Optional per account, set up under **Account → Two-factor sign-in**; the design is in
+[ADR-0005](adr/0005-panel-totp-mfa.md). Any authenticator app works (6 digits, 30 s). Turning it on
+prints 10 single-use recovery codes, once.
+
+- After a correct password the sign-in page asks for a code; a recovery code works in the same field.
+- A code works once. Guessing is limited by the per-email sign-in limit (5 per 15 minutes).
+- Turning it off or making new recovery codes needs the password **and** a code.
+- Google and GitHub sign-ins that reach an account with two-factor on are refused
+  (`mfa_required`): a provider cannot supply the code. Use the password and code.
+- The setup key and the recovery codes are both keyed from `AUTH_SECRET`. **Changing `AUTH_SECRET`
+  makes enrolled keys and recovery codes unusable** (recovery codes are HMACs, so a stolen database
+  alone cannot be used to guess them). Those users cannot sign in until an operator clears the
+  columns, after which they enrol again:
+  `UPDATE users SET totp_secret = NULL, totp_enabled_at = NULL, totp_last_step = NULL,
+  totp_recovery_hashes = '{}' WHERE email = '…';`
+- Enrolment is refused while no `AUTH_SECRET` is configured.
+
+## Audit-log export
+
+On **Audit log → Export for an audit**, or `GET /api/organizations/<orgId>/audit/export`
+(`audit:read`, same as the viewer). Query: `format=csv|json` (default csv), `from=` (inclusive) and
+`to=` (exclusive) as `2026-12-01` or `2026-12-01T10:00:00Z`, `action=` prefix such as `member.`.
+Newest first, at most 10,000 entries; a cut-short file says so (`truncated` in JSON, header
+`X-Audit-Truncated: true`) and a narrower date range gets the rest. It shows the same redacted
+entries as the viewer, spreadsheet formulas in cells are neutralised, and each export is itself
+logged as `audit.export` with the filter and row count.
 
 ## Password reset
 
