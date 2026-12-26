@@ -170,6 +170,60 @@ opt-in — with neither set the endpoint requires a session and backs up databas
 Failures are isolated per project: one broken project cannot stop the others, and the
 response lists the outcome for each (`207` when any failed).
 
+## Status and failure alerts
+
+Every project shows the state of its last backup: the Overview tile, the project list of its
+organization (for roles that hold `backup:read`) and the `status` field of
+`GET /api/projects/{id}/backups` and `GET /api/platform/projects/{id}/backups`.
+`GET /api/platform/backups/status` lists all projects for a monitor.
+
+| State | Meaning |
+| --- | --- |
+| `ok` | The newest backup completed, and it is not older than twice the schedule interval. |
+| `running` | A backup is in progress (or the very first one has not finished yet). |
+| `stale` | Nothing completed within twice `BACKUP_INTERVAL_HOURS` (default 24). |
+| `failed` | The newest attempt failed, or a running one never finished (killed dump, restarted panel). |
+| `offsite_failed` | The dump is fine but its off-box copy failed or was abandoned. |
+| `none` | No backup exists yet. |
+
+A project's health is the worst of its database and storage backups. Storage archives are optional,
+so they can fail but never make a project `stale`. The error text shown is one scrubbed line (URL
+credentials, `password=`/`token=` style values, bearer tokens and JWTs are masked, and absolute host
+paths become `<path>`); file names are never part of a status. The whole text is scrubbed before it
+is cut, both when it is stored and when it is shown, and the end of a long error is the part that is kept.
+
+Alerts are off until a channel is set, all through the panel's environment:
+
+| Variable | Effect |
+| --- | --- |
+| `BACKUP_ALERT_WEBHOOK_URL` | `https` URL that receives one POST per pass with every new problem. Redirects are not followed. The URL may hold a key: it is never logged or returned. |
+| `BACKUP_ALERT_WEBHOOK_FORMAT` | `json` (default: `{event, total, alerts[], truncated}`) or `text` (`{"text": "..."}`, accepted by Slack-compatible incoming webhooks such as Mattermost's). |
+| `BACKUP_ALERT_EMAIL_TO` | Comma separated addresses (max 10), sent through the platform SMTP account (`PLATFORM_SMTP_*`), one message each. |
+| `BACKUP_ALERT_REPEAT_HOURS` | How long before the same unresolved problem is announced again (default 24). |
+
+What is announced: a failed backup, a failed off-box copy, `stale` (no backup completed in the
+window: the scheduler stopped, or every attempt dies before it records anything, such as an
+unwritable backup directory or an unreachable database), and an active project older than that window
+that has no database backup at all. A new backup whose off-box copy is still `pending` does not end
+an earlier off-box failure; only a copy that succeeded does.
+
+Problems are looked for on their own timer (every `BACKUP_CHECK_MINUTES`), not after the backups, so a
+dump that hangs (for example behind a lock a tenant holds) does not silence the alerts about it. The timer starts
+with the panel, also with `BACKUP_SCHEDULER_DISABLED=1`: if the host cron that drives the backups stops, stale
+and missing backups are still announced. It starts once per process, even when the scheduler is on as well. The
+run endpoint starts its alert pass before the backup loop and runs another after it.
+
+A problem is announced once, then again every `BACKUP_ALERT_REPEAT_HOURS` while it lasts. A message
+that could not be delivered is not counted as sent: the next pass (scheduler tick or
+`POST /api/system/backups/run`) tries again. A problem that clears and returns is announced at once.
+A broken channel (bad URL, no SMTP account) disables only itself and is logged once at start.
+What was announced is remembered in memory, once per process, and kept while a retry of that backup is running: a retry in flight is neither a new problem nor a recovery (the scheduler and the run endpoint
+share it); a panel restart may repeat a message about a problem that is still there.
+
+`POST /api/platform/backups/alert-test` (platform administrator, `admin` scope, one call per 30
+seconds) sends a synthetic message through the configured channels and answers with each channel's
+outcome, so the wiring can be proven before a backup fails.
+
 ## Restore drill — executed 2026-09-10
 
 Per the ticket, the restore was not assumed but **executed once end to end**, against a

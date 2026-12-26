@@ -12,6 +12,7 @@ import {
   backupFootprint,
   type BackupKind,
 } from '@/lib/backup'
+import { loadBackupSummaries } from '@/lib/backup-health'
 
 interface RouteContext {
   params: Promise<{ id: string }>
@@ -23,12 +24,17 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
     const access = await requireProjectPermission(request, id, 'backup:read')
     if (access.response) return access.response
 
-    const [backups, footprint] = await Promise.all([
+    const [backups, footprint, summaries] = await Promise.all([
       listBackups(id),
       backupFootprint(id),
+      loadBackupSummaries([access.project.id]),
     ])
 
-    return NextResponse.json({ backups, footprintBytes: footprint })
+    return NextResponse.json({
+      backups,
+      footprintBytes: footprint,
+      status: summaries.get(access.project.id) ?? null,
+    })
   } catch (error) {
     console.error('List backups error:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })

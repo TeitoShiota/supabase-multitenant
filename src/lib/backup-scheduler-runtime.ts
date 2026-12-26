@@ -9,6 +9,7 @@
  */
 
 import { prisma } from '@/lib/db'
+import { alertPass } from '@/lib/backup-alert-runtime'
 import {
   BackupNotReadyError,
   DEFAULT_RETENTION,
@@ -79,17 +80,46 @@ export async function backupPass(intervalMs: number): Promise<void> {
       return 0
     })
     if (retried > 0) console.log(`[backup-scheduler] copied ${retried} earlier backup(s) off-box`)
+    // Alerts are not sent from here: a hung dump would hold them back. See the alert timer below.
   } finally {
     running = false
   }
 }
 
+let alertStarted = false
+
+/**
+ * The alert timer. It has its own start-once and does not depend on the scheduler: with
+ * BACKUP_SCHEDULER_DISABLED=1 (backups driven by a host cron) nothing else would look for stale or
+ * missing backups once that cron stops. A dump has no timeout either, so alerts must not wait
+ * behind one. The alert pass is a no-op when no channel is configured, never throws and does not
+ * overlap itself.
+ */
+export function startBackupAlertTimerOnce(): (() => void) | null {
+  if (alertStarted) return null
+  alertStarted = true
+  const checkMinutes = Number(process.env.BACKUP_CHECK_MINUTES ?? '') || 15
+  const alertTick = () => void alertPass().catch(() => undefined)
+  // First look shortly after boot (not immediately: let the stack settle), then on the interval.
+  const first = setTimeout(alertTick, 2 * 60 * 1000)
+  const timer = setInterval(alertTick, checkMinutes * 60 * 1000)
+  first.unref?.()
+  timer.unref?.()
+  return () => {
+    clearTimeout(first)
+    clearInterval(timer)
+    alertStarted = false
+  }
+}
+
 export function startBackupSchedulerOnce(): (() => void) | null {
+  // Alerts run whatever the scheduler setting is.
+  const stopAlerts = startBackupAlertTimerOnce()
   if (process.env.BACKUP_SCHEDULER_DISABLED === '1') {
     console.log('[backup-scheduler] disabled by BACKUP_SCHEDULER_DISABLED')
-    return null
+    return stopAlerts
   }
-  if (started) return null
+  if (started) return stopAlerts
   started = true
 
   const hours = Number(process.env.BACKUP_INTERVAL_HOURS ?? '') || DEFAULT_BACKUP_INTERVAL_HOURS
@@ -105,10 +135,10 @@ export function startBackupSchedulerOnce(): (() => void) | null {
   // First look shortly after boot (not immediately: let the stack settle), then on the interval.
   const first = setTimeout(tick, 2 * 60 * 1000)
   const timer = setInterval(tick, checkMinutes * 60 * 1000)
-  first.unref?.()
-  timer.unref?.()
+  for (const handle of [first, timer]) handle.unref?.()
   return () => {
     clearTimeout(first)
     clearInterval(timer)
+    stopAlerts?.()
   }
 }

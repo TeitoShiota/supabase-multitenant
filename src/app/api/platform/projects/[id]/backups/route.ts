@@ -12,6 +12,7 @@ import {
   listBackups,
   pruneBackups,
 } from '@/lib/backup'
+import { loadBackupSummaries } from '@/lib/backup-health'
 import { prisma } from '@/lib/db'
 
 /** Backups of a project: list them, or take one now. */
@@ -21,7 +22,10 @@ export async function GET(request: NextRequest, ctx: { params: Promise<{ id: str
     const { id } = await ctx.params
     const project = await prisma.project.findFirst({ where: { OR: [{ slug: id }, { id }] } })
     if (!project) return NextResponse.json({ error: 'No such project' }, { status: 404 })
-    return NextResponse.json({ backups: await listBackups(project.id) })
+    return NextResponse.json({
+      backups: await listBackups(project.id),
+      status: (await loadBackupSummaries([project.id])).get(project.id) ?? null,
+    })
   } catch (error) {
     return apiTokenErrorResponse(error)
   }

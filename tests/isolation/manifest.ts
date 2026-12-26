@@ -257,6 +257,8 @@ export const manifest: Record<string, Entry> = {
   'GET api/platform/projects/[id]/backups/[backupId]/download': { kind: 'platform', guard: 'admin', calls: (v) => [{ params: { id: v.project.id, backupId: v.backup.id } }] },
   'POST api/platform/projects/[id]/backups/[backupId]/restore': { kind: 'platform', guard: 'admin', calls: (v) => [{ params: { id: v.project.id, backupId: v.backup.id }, body: { overwrite: true } }] },
   'POST api/platform/projects/[id]/backups/import': { kind: 'platform', guard: 'admin', calls: (v) => [{ params: T(v), rawBody: 'PGDMP-evil', query: 'sha256=' + '0'.repeat(64) }] },
+  'GET api/platform/backups/status': { kind: 'platform', guard: 'read', calls: () => [{}] },
+  'POST api/platform/backups/alert-test': { kind: 'platform', guard: 'admin', calls: () => [{ body: {} }] },
   'POST api/platform/projects/[id]/deploy': { kind: 'platform', guard: 'admin', calls: (v) => [{ params: T(v), body: {} }] },
   'GET api/platform/projects/[id]/logs': { kind: 'platform', guard: 'admin', calls: (v) => [{ params: T(v) }] },
   'POST api/platform/projects/[id]/pause': { kind: 'platform', guard: 'admin', calls: (v) => [{ params: T(v) }] },

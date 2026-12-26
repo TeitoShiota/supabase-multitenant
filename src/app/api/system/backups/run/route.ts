@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { getSession } from '@/lib/api-auth'
+import { alertPass } from '@/lib/backup-alert-runtime'
 import {
   DEFAULT_RETENTION,
   createDatabaseBackup,
@@ -49,6 +50,10 @@ export async function POST(request: NextRequest) {
       error?: string
     }> = []
 
+    // Alerts do not wait for the loop: a dump has no timeout, and a hung one must not hold them
+    // back. Started now, awaited before the final pass below. Never throws.
+    const earlyAlerts = alertPass()
+
     for (const project of projects) {
       try {
         const database = await createDatabaseBackup(project)
@@ -71,6 +76,11 @@ export async function POST(request: NextRequest) {
     }
 
     const failed = results.filter((r) => !r.ok)
+
+    // A host cron that drives backups (scheduler disabled) still gets failure alerts, including
+    // the ones this run just produced. Never throws.
+    await earlyAlerts
+    await alertPass()
 
     return NextResponse.json(
       {

@@ -4,6 +4,7 @@ import { createHash } from 'crypto'
 import { exec, spawn } from 'child_process'
 import { promisify } from 'util'
 import { prisma } from './db'
+import { storedBackupError } from './backup-status'
 import { databaseFromEnvLines } from './tenant-database'
 import { getBackupsBasePath, getProjectVolumesPath } from './paths'
 import { receiveDump, parseSha256, isGzipArchive } from './backup-upload'
@@ -487,7 +488,7 @@ export async function createDatabaseBackup(
     await removeBackupFiles(filePath)
     await prisma.projectBackup.update({
       where: { id: row.id },
-      data: { status: 'failed', error: message.slice(-2000) },
+      data: { status: 'failed', error: storedBackupError(message) },
     })
   }
 
@@ -633,7 +634,7 @@ export async function createStorageBackup(project: {
     await fs.rm(filePath, { force: true })
     await prisma.projectBackup.update({
       where: { id: row.id },
-      data: { status: 'failed', error: `storage volume not found at ${volumePath}` },
+      data: { status: 'failed', error: storedBackupError(`storage volume not found at ${volumePath}`) },
     })
     throw new Error(`Storage volume not found for ${project.slug}: ${volumePath}`)
   }
@@ -644,7 +645,7 @@ export async function createStorageBackup(project: {
     await fs.rm(filePath, { force: true })
     await prisma.projectBackup.update({
       where: { id: row.id },
-      data: { status: 'failed', error: stderr.slice(-2000) || `tar exit ${code}` },
+      data: { status: 'failed', error: storedBackupError(stderr) || `tar exit ${code}` },
     })
     throw new Error(`tar failed for ${project.slug}: ${stderr.slice(-400)}`)
   }

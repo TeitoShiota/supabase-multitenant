@@ -9,7 +9,10 @@ import { ProjectServices, ProjectStorage } from '@/components/project-storage'
 import { ProjectLogs } from '@/components/project-logs'
 import { ProjectUsage } from '@/components/project-usage'
 import { ProjectSecurityAdvisor } from '@/components/project-security-advisor'
-import { useEffect, useState } from 'react'
+import { BackupStatusBadge } from '@/components/backup-status-badge'
+import type { ProjectBackupSummary } from '@/lib/backup-status'
+import { formatBackupTime } from '@/lib/backup-status-view'
+import { useEffect, useState, type ReactNode } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { AlertTriangle, Check, Copy, Database, ExternalLink, Eye, EyeOff, KeyRound, Loader2, Pause, Play, RotateCcw, Save, Settings, Trash2, ShieldCheck, Users, Download, Upload } from 'lucide-react'
@@ -91,6 +94,7 @@ export function ProjectClient({
   keys,
   database,
   backups,
+  backupStatus,
 }: {
   project: Project
   organization: { id: string; name: string } | null
@@ -102,6 +106,8 @@ export function ProjectClient({
   keys: Array<{ key: string; value: string }>
   database: ConnectionStrings | null
   backups: BackupRow[]
+  /** The last-backup state; null when the viewer may not read backups or nothing is known. */
+  backupStatus: ProjectBackupSummary | null
 }) {
   const router = useRouter()
   const can = (p: string) => permissions.includes(p)
@@ -394,18 +400,29 @@ export function ProjectClient({
 
       {section === 'overview' && (
         <div className="mb-6 grid gap-3 sm:grid-cols-3">
-          {[
-            ['Status', project.status],
+          {(
             [
-              'Last backup',
-              !can('backup:read')
-                ? 'Not visible to your role'
-                : backups[0]
-                  ? new Date(backups[0].createdAt).toLocaleString()
-                  : 'No backups yet',
-            ],
-            ['Hosting', 'Self-hosted'],
-          ].map(([label, value]) => (
+              ['Status', project.status],
+              [
+                'Last backup',
+                !can('backup:read') ? (
+                  'Not visible to your role'
+                ) : (
+                  <span className="flex flex-wrap items-center gap-2">
+                    <BackupStatusBadge summary={backupStatus} />
+                    <span className="text-xs text-muted-foreground">
+                      {backupStatus?.database?.lastCompletedAt
+                        ? formatBackupTime(backupStatus.database.lastCompletedAt)
+                        : backups[0]
+                          ? new Date(backups[0].createdAt).toLocaleString()
+                          : 'No backups yet'}
+                    </span>
+                  </span>
+                ),
+              ],
+              ['Hosting', 'Self-hosted'],
+            ] as Array<[string, ReactNode]>
+          ).map(([label, value]) => (
             <div key={label} className="rounded-xl border border-border bg-card px-4 py-3">
               <div className="text-xs uppercase tracking-wide text-muted-foreground">{label}</div>
               <div className="mt-1 text-sm text-foreground">{value}</div>

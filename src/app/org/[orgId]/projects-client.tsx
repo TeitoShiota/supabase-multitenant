@@ -14,8 +14,18 @@ import {
 } from '@/components/ui/dialog'
 import { Field, Select } from '@/components/form-controls'
 import { OrgSidebar } from '@/components/org-sidebar'
+import { BackupStatusBadge } from '@/components/backup-status-badge'
+import type { ProjectBackupSummary } from '@/lib/backup-status'
 
-export type ProjectRow = { id: string; name: string; region: string; status: string; createdAt: string }
+export type ProjectRow = {
+  id: string
+  name: string
+  region: string
+  status: string
+  createdAt: string
+  /** Present only when the viewer holds `backup:read`; never filled in for anyone else. */
+  backup?: ProjectBackupSummary | null
+}
 
 function statusLabel(status: string) {
   if (status === 'paused') return 'Project is paused'
@@ -207,6 +217,11 @@ export function OrgProjects({
                       }`}
                     />
                     {statusLabel(p.status)}
+                    {p.backup !== undefined ? (
+                      <span className="ml-auto">
+                        <BackupStatusBadge summary={p.backup} />
+                      </span>
+                    ) : null}
                   </p>
                 </Link>
               ))}
@@ -239,7 +254,14 @@ export function OrgProjects({
                             Self-hosted{p.region ? ` · ${p.region}` : ''}
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-muted-foreground">{statusLabel(p.status)}</td>
+                        <td className="px-4 py-3 text-muted-foreground">
+                          {statusLabel(p.status)}
+                          {p.backup !== undefined ? (
+                            <span className="ml-2">
+                              <BackupStatusBadge summary={p.backup} />
+                            </span>
+                          ) : null}
+                        </td>
                         <td className="px-4 py-3 text-xs text-muted-foreground">
                           {new Date(p.createdAt).toLocaleDateString()}
                         </td>
