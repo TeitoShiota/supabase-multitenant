@@ -417,7 +417,7 @@ describe.skipIf(!live)('live pooler', () => {
         expect(cellVerdicts.cross.cliOld).not.toBe(0)
       }
       const goodId = dockerOut('inspect', '-f', '{{.Id}}', 'smbt-shared-pooler')
-      sh('docker', ['rm', '-f', 'live-port-blocker'])
+      sh('docker', ['rm', '-f', '-v', 'live-port-blocker'])
       execFileSync('docker', ['run', '-d', '--name', 'live-port-blocker', '-p', '127.0.0.1:17777:7777', 'postgres:16-alpine', 'nc', '-lk', '-p', '7777'])
       try {
         mk('next', [])
@@ -429,7 +429,7 @@ describe.skipIf(!live)('live pooler', () => {
         expect(dockerOut('ps', '-a', '--filter', 'name=smbt-shared-pooler-previous', '--format', '{{.Names}}')).toBe('')
         expect(psql(`postgres.${slug}`, PW, '15432', 'require').status).toBe(0)
       } finally {
-        sh('docker', ['rm', '-f', 'live-port-blocker'])
+        sh('docker', ['rm', '-f', '-v', 'live-port-blocker'])
       }
       await unregisterTenantFromPooler(slugB, deps)
       sh('docker', ['rm', '-f', `${slugB}-db`])
