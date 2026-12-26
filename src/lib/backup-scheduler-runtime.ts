@@ -80,8 +80,7 @@ export async function backupPass(intervalMs: number): Promise<void> {
       return 0
     })
     if (retried > 0) console.log(`[backup-scheduler] copied ${retried} earlier backup(s) off-box`)
-    // Tell someone about what is wrong now (a failed dump, a failed off-box copy). Never throws.
-    await alertPass()
+    // Alerts are not sent from here: a hung dump would hold them back. See the alert timer below.
   } finally {
     running = false
   }
@@ -105,13 +104,20 @@ export function startBackupSchedulerOnce(): (() => void) | null {
     void backupPass(intervalMs).catch((error) =>
       console.error(`[backup-scheduler] pass failed: ${error instanceof Error ? error.message : error}`)
     )
+  // Alerts run on their own timer, never behind the backup loop: a dump has no timeout (pg_dump
+  // waits behind a tenant's lock), and a hung pass must not silence the alerts about it. The
+  // alert pass never throws and does not overlap itself.
+  const alertTick = () => void alertPass().catch(() => undefined)
   // First look shortly after boot (not immediately: let the stack settle), then on the interval.
   const first = setTimeout(tick, 2 * 60 * 1000)
   const timer = setInterval(tick, checkMinutes * 60 * 1000)
-  first.unref?.()
-  timer.unref?.()
+  const alertFirst = setTimeout(alertTick, 2 * 60 * 1000)
+  const alertTimer = setInterval(alertTick, checkMinutes * 60 * 1000)
+  for (const handle of [first, timer, alertFirst, alertTimer]) handle.unref?.()
   return () => {
     clearTimeout(first)
     clearInterval(timer)
+    clearTimeout(alertFirst)
+    clearInterval(alertTimer)
   }
 }

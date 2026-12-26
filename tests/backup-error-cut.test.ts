@@ -81,3 +81,23 @@ describe('read side: a row written by the old cut-then-scrub code does not leak 
     expect(sanitizeBackupError('pg_dump: error: connection refused')).toBe('pg_dump: error: connection refused')
   })
 })
+
+describe('R3-F2: the write side has the same input cap as the read side', () => {
+  it('a 256 Ki-char word is stored fast, not scrubbed quadratically', () => {
+    const started = Date.now()
+    const stored = storedBackupError('key'.repeat(86 * 1024))
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(stored.length).toBeLessThanOrEqual(STORED_ERROR_CAP)
+  })
+
+  it('a text over the cap keeps no part of an unscrubbed secret', () => {
+    const stored = storedBackupError(`PGPASSWORD=hunter2hunter2 ${'x'.repeat(100 * 1024)}`)
+    expect(stored).not.toContain('hunter2')
+    expect(stored.length).toBeLessThanOrEqual(STORED_ERROR_CAP)
+  })
+
+  it('a text at the input cap is still scrubbed', () => {
+    const stored = storedBackupError(`${'x'.repeat(60 * 1024)} PGPASSWORD=hunter2hunter2`)
+    expect(stored).not.toContain('hunter2')
+  })
+})

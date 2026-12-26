@@ -97,6 +97,9 @@ export function scrubSecrets(text: string): string {
  * and leave the secret that follows looking like plain text, for good, in the database.
  */
 export function storedBackupError(text: string, cap: number = STORED_ERROR_CAP): string {
+  // Same input cap as the read side: the scrub patterns are quadratic on one huge word, and a
+  // text that size is not an error message. No safe cut exists, so it is replaced.
+  if (text.length > MAX_SCRUB_INPUT_CHARS) return OVERSIZED_ERROR
   const scrubbed = scrubSecrets(text)
   return scrubbed.length > cap ? scrubbed.slice(-cap) : scrubbed
 }
