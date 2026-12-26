@@ -440,6 +440,14 @@ def main() -> int:
             status, listing = call(args.panel, 'GET', f'/api/platform/projects/{project_id}/backups', token)
             record('the backup is listed for the project',
                    status == 200 and len(listing.get('backups', [])) >= 1, f'HTTP {status}')
+            # The same list carries the status: after a completed backup the project is healthy.
+            state = listing.get('status') if isinstance(listing, dict) else None
+            record('the backup status says ok for a project that was just backed up',
+                   isinstance(state, dict) and state.get('health') == 'ok', f"health={state.get('health') if isinstance(state, dict) else state}")
+            status, overview = call(args.panel, 'GET', '/api/platform/backups/status', token)
+            mine = [p for p in (overview.get('projects', []) if isinstance(overview, dict) else []) if p.get('id') == project_id]
+            record('the all-projects backup status lists this project, without file paths',
+                   status == 200 and len(mine) == 1 and 'filePath' not in json.dumps(overview), f'HTTP {status}')
 
         # 7c. logs (#151): the panel must show what the project's own services said.
         status, svc = call(args.panel, 'GET', f'/api/platform/projects/{project_id}/logs', token)

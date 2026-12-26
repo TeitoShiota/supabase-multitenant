@@ -6,6 +6,7 @@ import { prisma } from '@/lib/db'
 import { displayStatus } from '@/lib/runtime-state'
 import { liveRuntimeStates } from '@/lib/runtime-state-live'
 import { OrgProjects } from './projects-client'
+import { loadBackupSummaries } from '@/lib/backup-health'
 
 export const dynamic = 'force-dynamic'
 
@@ -29,6 +30,11 @@ export default async function OrgPage({ params }: { params: Promise<{ orgId: str
   // The row says what the project should be; the containers say what it is (#161).
   const runtime = await liveRuntimeStates(org.projects.map((p) => p.slug))
 
+  // Backup state is only read, and only sent to the browser, for a viewer who may see backups.
+  const backupSummaries = access.permissions.includes('backup:read')
+    ? await loadBackupSummaries(org.projects.map((p) => p.id))
+    : null
+
   return (
     <div className="min-h-screen bg-background">
       <AppTopbar
@@ -49,6 +55,7 @@ export default async function OrgPage({ params }: { params: Promise<{ orgId: str
           region: p.region ?? '',
           status: displayStatus(p.status, runtime?.[p.slug]),
           createdAt: p.createdAt.toISOString(),
+          ...(backupSummaries ? { backup: backupSummaries.get(p.id) ?? null } : {}),
         }))}
       />
     </div>

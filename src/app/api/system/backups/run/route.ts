@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { getSession } from '@/lib/api-auth'
+import { alertPass } from '@/lib/backup-alert-runtime'
 import {
   DEFAULT_RETENTION,
   createDatabaseBackup,
@@ -71,6 +72,9 @@ export async function POST(request: NextRequest) {
     }
 
     const failed = results.filter((r) => !r.ok)
+
+    // A host cron that drives backups (scheduler disabled) still gets failure alerts. Never throws.
+    await alertPass()
 
     return NextResponse.json(
       {

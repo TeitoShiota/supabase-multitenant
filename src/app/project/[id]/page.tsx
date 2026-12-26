@@ -7,6 +7,7 @@ import { readProjectRequestActivity, type RequestActivity } from '@/lib/project-
 import { loadOrgAccess, type OrgAccess } from '@/lib/access'
 import { prisma } from '@/lib/db'
 import { listBackups, tenantDatabaseName } from '@/lib/backup'
+import { loadBackupSummaries } from '@/lib/backup-health'
 import { connectionStringsForProject } from '@/lib/external-db'
 import { ProjectClient } from './project-client'
 import { displayStatus } from '@/lib/runtime-state'
@@ -98,6 +99,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
 
   // Each section is fetched only if the caller may see it at all.
   const backups = can('backup:read') ? await listBackups(id) : []
+  const backupStatus = can('backup:read') ? (await loadBackupSummaries([project.id])).get(project.id) ?? null : null
 
   /**
    * Only these two keys are ever surfaced. Everything else in a project's env
@@ -184,6 +186,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
         database={database}
         internalUrl={internalUrl}
         keys={keys}
+        backupStatus={backupStatus}
         backups={backups.map((b) => ({
           id: b.id,
           kind: b.kind,

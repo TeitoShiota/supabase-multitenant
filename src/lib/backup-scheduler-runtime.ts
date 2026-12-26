@@ -9,6 +9,7 @@
  */
 
 import { prisma } from '@/lib/db'
+import { alertPass } from '@/lib/backup-alert-runtime'
 import {
   BackupNotReadyError,
   DEFAULT_RETENTION,
@@ -79,6 +80,8 @@ export async function backupPass(intervalMs: number): Promise<void> {
       return 0
     })
     if (retried > 0) console.log(`[backup-scheduler] copied ${retried} earlier backup(s) off-box`)
+    // Tell someone about what is wrong now (a failed dump, a failed off-box copy). Never throws.
+    await alertPass()
   } finally {
     running = false
   }
