@@ -186,7 +186,7 @@ class FakeHost {
             if (identity) return identity
             return fail(`fake: unmodelled metadata statement (extend the fake): ${input.slice(0, 80)}`)
           }
-          return ok(input.startsWith('select has_database_privilege') ? 't\n' : 'GRANT')
+          return ok(input.startsWith('select pg_catalog.has_database_privilege') ? 't\n' : 'GRANT')
         }
         if (rest.includes('curl')) return this.curl(options?.input ?? '')
         return fail(`fake: unmodelled exec ${rest.join(' ')}`)

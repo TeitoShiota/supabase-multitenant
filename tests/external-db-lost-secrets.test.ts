@@ -130,7 +130,7 @@ class FakeHost {
             this.volumePassword = m[1]
             return ok('ALTER ROLE')
           }
-          return ok(input.startsWith('select has_database_privilege') ? 't\n' : 'GRANT')
+          return ok(input.startsWith('select pg_catalog.has_database_privilege') ? 't\n' : 'GRANT')
         }
         return this.curl(options?.input ?? '')
       }

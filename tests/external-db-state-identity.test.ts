@@ -108,7 +108,7 @@ class Host {
             if (/^alter role supavisor/.test(input)) return ok('ALTER ROLE')
             return this.meta.run(input) ?? fail('unmodelled')
           }
-          return ok(input.startsWith('select has_database_privilege') ? 't\n' : 'GRANT')
+          return ok(input.startsWith('select pg_catalog.has_database_privilege') ? 't\n' : 'GRANT')
         }
         const method = /request = "(\w+)"/.exec(input)?.[1]
         const slug = (/url = "([^"]+)"/.exec(input)?.[1] ?? '').split('/').pop() as string

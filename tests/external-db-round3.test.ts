@@ -156,7 +156,7 @@ class FakeHost {
           this.psql.push({ container: target, args: rest, input: options?.input ?? '' })
           if (this.psqlFails) return fail('psql: FATAL: the database system is starting up')
           const input = options?.input ?? ''
-          if (input.startsWith('select has_database_privilege')) return ok(this.canCreate.has(target) ? 't\n' : 'f\n')
+          if (input.startsWith('select pg_catalog.has_database_privilege')) return ok(this.canCreate.has(target) ? 't\n' : 'f\n')
           if (/^grant create on database "[A-Za-z0-9_]+" to postgres;/.test(input)) {
             this.canCreate.add(target)
             return ok('GRANT')

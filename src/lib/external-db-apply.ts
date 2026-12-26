@@ -308,7 +308,7 @@ const SAFE_SIGNATURE_OIDS = new Set([
 const KNOWN_CRITICAL_EXTENSIONS = new Set(['2.5.29.15', '2.5.29.17', '2.5.29.19', '2.5.29.37'])
 const OID_KEY_USAGE = '2.5.29.15'
 const OID_SERVER_AUTH = '1.3.6.1.5.5.7.3.1'
-/** Curves every client in use (libpq/OpenSSL, Go) accepts for a server key. */
+/** Curves that libpq/OpenSSL and the supabase CLI both accepted for a server key when observed (the CLI refused the others). */
 const SAFE_CURVES = new Set(['prime256v1', 'secp384r1'])
 const MIN_RSA_BITS = 2048
 
@@ -479,8 +479,21 @@ async function checkServedChain(certPath: string, certs: X509Certificate[], host
   }
   if (certs.length === 1) refuse(0, 'is not self-signed and no issuing certificate follows it (use the full chain file, e.g. fullchain.pem)')
   const anchors: X509Certificate[] = []
+  // "Its issuer is in the file" is decided by the signature, not by the name: a block that only
+  // shares the issuer's name (another key) does not hide a missing issuer.
+  const issuedByAnother = (c: X509Certificate) =>
+    certs.some((o) => {
+      if (o === c || o.raw.equals(c.raw) || o.subject !== c.issuer) return false
+      try {
+        return c.verify(o.publicKey)
+      } catch {
+        return false
+      }
+    })
   certs.forEach((c, i) => {
     if (i === 0) return
+    // a copy of the leaf is never a trust anchor: with -partial_chain it would verify on its own
+    if (c.raw.equals(leaf.raw)) return
     if (selfSigned(c)) {
       anchors.push(c)
       return
@@ -494,7 +507,7 @@ async function checkServedChain(certPath: string, certs: X509Certificate[], host
       // not on the allow-list
     }
     if (!SAFE_SIGNATURE_OIDS.has(oid)) refuse(i, `uses a signature algorithm that clients refuse (${oid || 'unknown'}): use SHA-256 or stronger`)
-    if (!certs.some((o) => o !== c && o.subject === c.issuer)) anchors.push(c)
+    if (!issuedByAnother(c)) anchors.push(c)
   })
   if (anchors.length === 0) refuse(certs.length - 1, 'has no top certificate: the issuers in the file form a loop')
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'smbt-chain-'))
@@ -521,10 +534,13 @@ async function checkServedChain(certPath: string, certs: X509Certificate[], host
     if (result.code !== 0) {
       // only OpenSSL's own reason and depth, never certificate content
       const reason = result.output.match(/error \d+ at (\d+) depth lookup: ([^\n]*)/)
+      // No "error N at D depth lookup" line means OpenSSL gave no verdict (killed by the time limit,
+      // an option it does not know): that is not a statement about the chain.
+      if (!reason) {
+        throw new ExternalDbConfigError(`The certificate file ${certPath} could not be checked: the openssl command gave no verdict (exit ${result.code})`)
+      }
       throw new ExternalDbConfigError(
-        `The certificate file ${certPath}: the chain does not verify for ${host}` +
-          (reason ? ` (${reason[2].trim()} at depth ${reason[1]})` : '') +
-          ': serve the full chain, leaf first'
+        `The certificate file ${certPath}: the chain does not verify for ${host} (${reason[2].trim()} at depth ${reason[1]}): serve the full chain, leaf first`
       )
     }
   } finally {
@@ -1032,8 +1048,21 @@ async function ensureSharedPoolerUnlocked(config: ExternalDbConfig, deps: Pooler
   // that name behind: put it back when nothing runs under the real name, otherwise drop it.
   const leftover = await inspect(POOLER_PREVIOUS, 'pooler', deps)
   if (leftover?.managed) {
-    if ((await inspect(POOLER_CONTAINER, 'pooler', deps)) !== null) await deps.run('docker', ['rm', '-f', POOLER_PREVIOUS])
-    else await mustDocker(deps, ['rename', POOLER_PREVIOUS, POOLER_CONTAINER], 'restore of the previous pooler')
+    const current = await inspect(POOLER_CONTAINER, 'pooler', deps)
+    // The kept pooler is dropped only once the one that replaced it is known to be healthy. If the
+    // panel died during the health wait, the replacement may never have worked: put the old one back
+    // (the replacement is tried again below, and rolled back again if it still fails).
+    const currentHealthy =
+      current !== null &&
+      current.running &&
+      (await deps.run('docker', ['inspect', '-f', '{{.State.Health.Status}}', POOLER_CONTAINER])).stdout.trim() === 'healthy'
+    if (currentHealthy) {
+      await deps.run('docker', ['rm', '-f', POOLER_PREVIOUS])
+    } else {
+      if (current !== null) await mustDocker(deps, ['rm', '-f', POOLER_CONTAINER], 'removal of the replacement that never became healthy')
+      await mustDocker(deps, ['rename', POOLER_PREVIOUS, POOLER_CONTAINER], 'restore of the previous pooler')
+      await deps.run('docker', ['start', POOLER_CONTAINER])
+    }
   }
   const existing = await inspect(POOLER_CONTAINER, 'pooler', deps)
   if (existing && !existing.managed) {
@@ -1284,8 +1313,8 @@ async function projectDatabase(slug: string, deps: PoolerDeps): Promise<string> 
 async function ensureDatabaseCreate(slug: string, database: string, port: number, deps: PoolerDeps): Promise<void> {
   if (!/^[A-Za-z0-9_]+$/.test(database)) throw new ExternalDbConfigError('Invalid database name')
   const probe =
-    `select has_database_privilege('postgres', '${database}', 'CREATE') ` +
-    `and has_schema_privilege('postgres', 'public', 'CREATE')`
+    `select pg_catalog.has_database_privilege('postgres', '${database}', 'CREATE') ` +
+    `and pg_catalog.has_schema_privilege('postgres', 'public', 'CREATE')`
   const base = ['exec', '-i', `${slug}-db`, 'psql', '-U', 'supabase_admin', '-p', String(port), '-d', database, '-v', 'ON_ERROR_STOP=1']
   const have = await deps.run('docker', [...base, '-tA', '-f', '-'], { input: probe, timeoutMs: 30_000 })
   if (have.code === 0 && have.stdout.trim() === 't') return
