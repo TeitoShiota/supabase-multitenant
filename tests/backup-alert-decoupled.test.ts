@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { prisma } from '@/lib/db'
 
 /**
  * Class: the alert pass depends on a failure-prone step. A dump has no timeout (live: pg_dump waits
@@ -29,6 +30,7 @@ describe('alert pass is independent of the backup loop', () => {
     vi.useFakeTimers()
     vi.resetModules()
     alertPass.mockClear()
+    vi.mocked(prisma.project.findMany).mockClear()
     delete process.env.BACKUP_SCHEDULER_DISABLED
     delete process.env.BACKUP_CHECK_MINUTES
     delete process.env.BACKUP_INTERVAL_HOURS
@@ -72,5 +74,51 @@ describe('alert pass is independent of the backup loop', () => {
     void POST(request as never) // never settles: the dump hangs
     await vi.advanceTimersByTimeAsync(1000)
     expect(alertPass).toHaveBeenCalledTimes(1)
+  })
+
+  it('scheduler disabled (host cron mode), no cron at all: the alert timer still runs over 72 h', async () => {
+    process.env.BACKUP_SCHEDULER_DISABLED = '1'
+    const { startBackupSchedulerOnce } = await import('../src/lib/backup-scheduler-runtime')
+    const stop = startBackupSchedulerOnce()
+    expect(stop).toBeTypeOf('function')
+    await vi.advanceTimersByTimeAsync(72 * 60 * 60 * 1000)
+    // every 15 minutes: 288 ticks plus the early one
+    expect(alertPass.mock.calls.length).toBeGreaterThanOrEqual(280)
+    stop?.()
+    const n = alertPass.mock.calls.length
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000)
+    expect(alertPass.mock.calls.length).toBe(n)
+  })
+
+  it('scheduler disabled: backups are not started, only alerts', async () => {
+    process.env.BACKUP_SCHEDULER_DISABLED = '1'
+    const { startBackupSchedulerOnce } = await import('../src/lib/backup-scheduler-runtime')
+    const stop = startBackupSchedulerOnce()
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000)
+    expect(prisma.project.findMany).not.toHaveBeenCalled()
+    expect(alertPass).toHaveBeenCalled()
+    stop?.()
+  })
+
+  it('no double timer: the alert timer started separately and then the scheduler', async () => {
+    const mod = await import('../src/lib/backup-scheduler-runtime')
+    const stopAlerts = mod.startBackupAlertTimerOnce()
+    const stop = mod.startBackupSchedulerOnce()
+    expect(mod.startBackupAlertTimerOnce()).toBeNull()
+    await vi.advanceTimersByTimeAsync(61 * 60 * 1000)
+    // 15 min ticks for 61 min plus the early one is 5 calls from one timer; 10 would mean two
+    expect(alertPass.mock.calls.length).toBeLessThanOrEqual(5)
+    expect(alertPass.mock.calls.length).toBeGreaterThanOrEqual(4)
+    stop?.()
+    stopAlerts?.()
+  })
+
+  it('scheduler started twice: still one alert timer', async () => {
+    const mod = await import('../src/lib/backup-scheduler-runtime')
+    const stop = mod.startBackupSchedulerOnce()
+    mod.startBackupSchedulerOnce()
+    await vi.advanceTimersByTimeAsync(61 * 60 * 1000)
+    expect(alertPass.mock.calls.length).toBeLessThanOrEqual(5)
+    stop?.()
   })
 })

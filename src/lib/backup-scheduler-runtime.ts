@@ -86,12 +86,40 @@ export async function backupPass(intervalMs: number): Promise<void> {
   }
 }
 
+let alertStarted = false
+
+/**
+ * The alert timer. It has its own start-once and does not depend on the scheduler: with
+ * BACKUP_SCHEDULER_DISABLED=1 (backups driven by a host cron) nothing else would look for stale or
+ * missing backups once that cron stops. A dump has no timeout either, so alerts must not wait
+ * behind one. The alert pass is a no-op when no channel is configured, never throws and does not
+ * overlap itself.
+ */
+export function startBackupAlertTimerOnce(): (() => void) | null {
+  if (alertStarted) return null
+  alertStarted = true
+  const checkMinutes = Number(process.env.BACKUP_CHECK_MINUTES ?? '') || 15
+  const alertTick = () => void alertPass().catch(() => undefined)
+  // First look shortly after boot (not immediately: let the stack settle), then on the interval.
+  const first = setTimeout(alertTick, 2 * 60 * 1000)
+  const timer = setInterval(alertTick, checkMinutes * 60 * 1000)
+  first.unref?.()
+  timer.unref?.()
+  return () => {
+    clearTimeout(first)
+    clearInterval(timer)
+    alertStarted = false
+  }
+}
+
 export function startBackupSchedulerOnce(): (() => void) | null {
+  // Alerts run whatever the scheduler setting is.
+  const stopAlerts = startBackupAlertTimerOnce()
   if (process.env.BACKUP_SCHEDULER_DISABLED === '1') {
     console.log('[backup-scheduler] disabled by BACKUP_SCHEDULER_DISABLED')
-    return null
+    return stopAlerts
   }
-  if (started) return null
+  if (started) return stopAlerts
   started = true
 
   const hours = Number(process.env.BACKUP_INTERVAL_HOURS ?? '') || DEFAULT_BACKUP_INTERVAL_HOURS
@@ -104,20 +132,13 @@ export function startBackupSchedulerOnce(): (() => void) | null {
     void backupPass(intervalMs).catch((error) =>
       console.error(`[backup-scheduler] pass failed: ${error instanceof Error ? error.message : error}`)
     )
-  // Alerts run on their own timer, never behind the backup loop: a dump has no timeout (pg_dump
-  // waits behind a tenant's lock), and a hung pass must not silence the alerts about it. The
-  // alert pass never throws and does not overlap itself.
-  const alertTick = () => void alertPass().catch(() => undefined)
   // First look shortly after boot (not immediately: let the stack settle), then on the interval.
   const first = setTimeout(tick, 2 * 60 * 1000)
   const timer = setInterval(tick, checkMinutes * 60 * 1000)
-  const alertFirst = setTimeout(alertTick, 2 * 60 * 1000)
-  const alertTimer = setInterval(alertTick, checkMinutes * 60 * 1000)
-  for (const handle of [first, timer, alertFirst, alertTimer]) handle.unref?.()
+  for (const handle of [first, timer]) handle.unref?.()
   return () => {
     clearTimeout(first)
     clearInterval(timer)
-    clearTimeout(alertFirst)
-    clearInterval(alertTimer)
+    stopAlerts?.()
   }
 }

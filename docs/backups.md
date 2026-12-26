@@ -207,9 +207,11 @@ unwritable backup directory or an unreachable database), and an active project o
 that has no database backup at all. A new backup whose off-box copy is still `pending` does not end
 an earlier off-box failure; only a copy that succeeded does.
 
-The scheduler checks for problems on its own timer (every `BACKUP_CHECK_MINUTES`), not after its backups, so a
-dump that hangs (for example behind a lock a tenant holds) does not silence the alerts about it. The run endpoint
-starts its alert pass before the backup loop and runs another after it.
+Problems are looked for on their own timer (every `BACKUP_CHECK_MINUTES`), not after the backups, so a
+dump that hangs (for example behind a lock a tenant holds) does not silence the alerts about it. The timer starts
+with the panel, also with `BACKUP_SCHEDULER_DISABLED=1`: if the host cron that drives the backups stops, stale
+and missing backups are still announced. It starts once per process, even when the scheduler is on as well. The
+run endpoint starts its alert pass before the backup loop and runs another after it.
 
 A problem is announced once, then again every `BACKUP_ALERT_REPEAT_HOURS` while it lasts. A message
 that could not be delivered is not counted as sent: the next pass (scheduler tick or
