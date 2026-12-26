@@ -25,7 +25,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * `up -d --no-deps auth`, which STARTS a stopped container: live, after `docker compose stop` (what
  * pauseProject runs) an MFA save leaves auth running with the db stopped. A paused project's resume is
  * `docker compose start`, which does not apply new env, so a save that only writes files would be a
- * 200 that auth never runs. And during a delete (ail/main: `runExclusiveChange(..., { hold: true })`)
+ * 200 that auth never runs. And during a delete (`runExclusiveChange(..., { hold: true })`)
  * the save writes into the folder being removed and starts an orphan auth container.
  */
 
