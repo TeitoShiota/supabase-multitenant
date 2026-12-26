@@ -157,6 +157,7 @@ export const manifest: Record<string, Entry> = {
   'GET api/organizations/[orgId]': { kind: 'tenant', guard: 'org:read', calls: (v) => [{ params: org(v) }] },
   'PATCH api/organizations/[orgId]': { kind: 'tenant', guard: 'org:update', calls: (v) => [{ params: org(v), body: { name: 'pwned' } }] },
   'GET api/organizations/[orgId]/audit': { kind: 'tenant', guard: 'audit:read', calls: (v) => [{ params: org(v) }] },
+  'GET api/organizations/[orgId]/audit/export': { kind: 'tenant', guard: 'audit:read', calls: (v) => [{ params: org(v) }, { params: org(v), query: 'format=json&organizationId=other' }] },
   'GET api/organizations/[orgId]/invitations': { kind: 'tenant', guard: 'member:read', calls: (v) => [{ params: org(v) }] },
   'POST api/organizations/[orgId]/invitations': {
     kind: 'tenant',
@@ -303,6 +304,8 @@ export const manifest: Record<string, Entry> = {
   // ---------------------------------------------------------------- self-scoped (the caller's own data)
   'PATCH api/account': { kind: 'self', guard: 'signed in; edits only the caller', calls: (v) => [{ body: { name: 'x', email: v.users.owner.email } }] },
   'POST api/account/password': { kind: 'self', guard: 'signed in; edits only the caller', calls: (v) => [{ body: { currentPassword: 'x', newPassword: 'Passw0rd!xyz', userId: v.users.owner.id } }] },
+  'GET api/account/mfa': { kind: 'self', guard: 'signed in; reports only the caller', calls: () => [{}] },
+  'POST api/account/mfa': { kind: 'self', guard: 'signed in; acts only on the caller, password (+ code) re-checked', calls: (v) => [{ body: { action: 'start', password: 'x', userId: v.users.owner.id } }, { body: { action: 'disable', password: 'x', code: '123456', userId: v.users.owner.id } }] },
   'GET api/me/landing': { kind: 'self', guard: 'signed in', calls: () => [{}] },
   'GET api/organizations': { kind: 'self', guard: 'signed in; lists only the caller\'s orgs', calls: () => [{}] },
   'POST api/organizations': { kind: 'self', guard: 'signed in; the caller becomes the owner', calls: () => [{ body: { name: 'Brand new org' } }] },

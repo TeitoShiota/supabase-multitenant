@@ -25,11 +25,13 @@ import { isIP } from 'node:net'
 export const LOGIN_LIMITS = {
   email: 5,
   ip: 20,
+  /** Second-factor and MFA-management attempts per account (`mfa` kind), same window and lock. */
+  mfa: 5,
   windowMs: 15 * 60_000,
   lockMs: 15 * 60_000,
 } as const
 
-export type ThrottleKind = 'email' | 'ip'
+export type ThrottleKind = 'email' | 'ip' | 'mfa'
 
 export interface ThrottleRow {
   attempts: number

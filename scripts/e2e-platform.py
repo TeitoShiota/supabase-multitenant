@@ -125,6 +125,10 @@ def main() -> int:
     ap.add_argument('--external-db-host', default=None,
                     help='also check the external database endpoint (EXTERNAL_DB_HOST of the panel)')
     ap.add_argument('--external-db-port', type=int, default=5432)
+    ap.add_argument('--mfa-email', default=None,
+                    help='also run the panel-user MFA + audit export check (scripts/e2e-panel-mfa.py) as this '
+                         'panel account; its password comes from $E2E_PANEL_PASSWORD. The account must have '
+                         'MFA off. A platform token cannot sign in as a person, so this step is opt-in.')
     args = ap.parse_args()
 
     token = args.token or os.environ.get('PLATFORM_API_TOKEN')
@@ -550,6 +554,17 @@ def main() -> int:
             record('the new anon key works and differs from the old one',
                    new_status == 200 and new_anon and new_anon != anon,
                    f'HTTP {new_status}')
+
+        # 8c. panel-user two-factor sign-in and audit-log export (#135), through the real sign-in flow.
+        if args.mfa_email:
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'e2e-panel-mfa.py')
+            proc = subprocess.run([sys.executable, script, '--panel', args.panel, '--email', args.mfa_email],
+                                  capture_output=True, text=True, timeout=300)
+            tail = (proc.stdout.strip().splitlines() or [''])[-1]
+            record('panel MFA sign-in and audit export (scripts/e2e-panel-mfa.py)', proc.returncode == 0,
+                   tail if proc.returncode == 0 else (proc.stdout + proc.stderr)[-400:])
+        else:
+            print('  (skipped) panel MFA + audit export: pass --mfa-email and set E2E_PANEL_PASSWORD to include it')
 
         # 9. teardown: the project, then the organization
         if args.keep:

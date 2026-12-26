@@ -25,6 +25,14 @@ model User {
   password      String? // bcryptjs hash; null for OAuth-only users
   role          String    @default("member") // owner | admin | member
   disabled      Boolean   @default(false)
+
+  // Panel TOTP MFA (docs/adr/0005-panel-totp-mfa.md). `totpSecret` is AES-256-GCM ciphertext; with
+  // no `totpEnabledAt` it is a pending enrolment and never used to sign anyone in.
+  totpSecret         String?   @map("totp_secret")
+  totpEnabledAt      DateTime? @map("totp_enabled_at")
+  totpLastStep       Int?      @map("totp_last_step") // last accepted 30 s step: a code works once
+  totpRecoveryHashes String[]  @default([]) @map("totp_recovery_hashes") // HMACs of unused recovery codes
+
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 

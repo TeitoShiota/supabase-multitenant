@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Check, Copy, KeyRound, Loader2, Plus, Trash2 } from 'lucide-react'
+import { MfaSection } from './mfa-section'
 
 /**
  * Account settings for the signed-in person.
@@ -95,6 +96,7 @@ export function AccountClient({
 
       <ProfileSection user={user} />
       <PasswordSection user={user} minPasswordLength={minPasswordLength} />
+      <MfaSection />
       <TokensSection enabled={canManageTokens} />
     </div>
   )
