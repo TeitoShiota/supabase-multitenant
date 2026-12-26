@@ -82,6 +82,40 @@ export default async function OrgAuditPage({
             <button className="rounded-md border border-border px-3 py-1.5 text-sm">Filter</button>
           </form>
         </div>
+        <details className="mb-4 rounded-xl border border-border bg-card px-4 py-3 text-sm">
+          <summary className="cursor-pointer font-medium text-foreground">Export for an audit</summary>
+          <p className="mt-2 text-muted-foreground">
+            Download this organization&apos;s entries as a file. The export is itself recorded in the log.
+            At most 10,000 entries per file, newest first; narrow the dates to get the rest.
+          </p>
+          {/* A plain GET form: the browser downloads the attachment, no script involved. */}
+          <form
+            className="mt-3 flex flex-wrap items-end gap-3"
+            method="get"
+            action={`/api/organizations/${org.id}/audit/export`}
+          >
+            <label className="text-xs text-muted-foreground">
+              From
+              <input type="date" name="from" className="mt-1 block rounded-md border border-border bg-background px-3 py-1.5 text-sm text-foreground" />
+            </label>
+            <label className="text-xs text-muted-foreground">
+              Up to (not including)
+              <input type="date" name="to" className="mt-1 block rounded-md border border-border bg-background px-3 py-1.5 text-sm text-foreground" />
+            </label>
+            <label className="text-xs text-muted-foreground">
+              Action starts with
+              <input name="action" defaultValue={action ?? ''} placeholder="e.g. member." className="mt-1 block rounded-md border border-border bg-background px-3 py-1.5 text-sm text-foreground" />
+            </label>
+            <label className="text-xs text-muted-foreground">
+              Format
+              <select name="format" defaultValue="csv" className="mt-1 block rounded-md border border-border bg-background px-3 py-1.5 text-sm text-foreground">
+                <option value="csv">CSV</option>
+                <option value="json">JSON</option>
+              </select>
+            </label>
+            <button className="rounded-md border border-border px-3 py-1.5 text-sm">Download</button>
+          </form>
+        </details>
         <div className="overflow-x-auto rounded-xl border border-border bg-card">
           <table className="w-full text-left text-sm">
             <thead className="border-b border-border text-xs uppercase tracking-wide text-muted-foreground">

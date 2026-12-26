@@ -157,6 +157,7 @@ export const manifest: Record<string, Entry> = {
   'GET api/organizations/[orgId]': { kind: 'tenant', guard: 'org:read', calls: (v) => [{ params: org(v) }] },
   'PATCH api/organizations/[orgId]': { kind: 'tenant', guard: 'org:update', calls: (v) => [{ params: org(v), body: { name: 'pwned' } }] },
   'GET api/organizations/[orgId]/audit': { kind: 'tenant', guard: 'audit:read', calls: (v) => [{ params: org(v) }] },
+  'GET api/organizations/[orgId]/audit/export': { kind: 'tenant', guard: 'audit:read', calls: (v) => [{ params: org(v) }, { params: org(v), query: 'format=json&organizationId=other' }] },
   'GET api/organizations/[orgId]/invitations': { kind: 'tenant', guard: 'member:read', calls: (v) => [{ params: org(v) }] },
   'POST api/organizations/[orgId]/invitations': {
     kind: 'tenant',
