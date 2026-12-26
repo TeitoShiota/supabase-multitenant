@@ -303,6 +303,8 @@ export const manifest: Record<string, Entry> = {
   // ---------------------------------------------------------------- self-scoped (the caller's own data)
   'PATCH api/account': { kind: 'self', guard: 'signed in; edits only the caller', calls: (v) => [{ body: { name: 'x', email: v.users.owner.email } }] },
   'POST api/account/password': { kind: 'self', guard: 'signed in; edits only the caller', calls: (v) => [{ body: { currentPassword: 'x', newPassword: 'Passw0rd!xyz', userId: v.users.owner.id } }] },
+  'GET api/account/mfa': { kind: 'self', guard: 'signed in; reports only the caller', calls: () => [{}] },
+  'POST api/account/mfa': { kind: 'self', guard: 'signed in; acts only on the caller, password (+ code) re-checked', calls: (v) => [{ body: { action: 'start', password: 'x', userId: v.users.owner.id } }, { body: { action: 'disable', password: 'x', code: '123456', userId: v.users.owner.id } }] },
   'GET api/me/landing': { kind: 'self', guard: 'signed in', calls: () => [{}] },
   'GET api/organizations': { kind: 'self', guard: 'signed in; lists only the caller\'s orgs', calls: () => [{}] },
   'POST api/organizations': { kind: 'self', guard: 'signed in; the caller becomes the owner', calls: () => [{ body: { name: 'Brand new org' } }] },

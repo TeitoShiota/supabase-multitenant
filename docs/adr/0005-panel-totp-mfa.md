@@ -26,9 +26,10 @@ the people who sign in to the panel itself.
 - **Sign-in:** the password is checked first, so the response never says whether an address has MFA
   unless the password was right. With MFA on and no code the credentials provider answers
   `mfa_required`; the login page then asks for the code. A wrong code answers `invalid_mfa_code`.
-  Every code check costs one attempt from a per-account `mfa` throttle (5 per 15 minutes, same
-  store as the login throttle), and that budget is not given back by an earlier success of the
-  e-mail counter, so a known password does not buy unlimited code guesses.
+  The existing per-e-mail login throttle (5 attempts per 15 minutes) already counts every attempt
+  before the password is checked; it is now forgiven only after the second factor passed, not
+  after the password alone. A known password therefore buys at most 5 code guesses per window
+  (and one code is a 1-in-333 333 guess per try), not an unlimited number.
 - **Single use:** a TOTP step is accepted once (`UPDATE ... WHERE totp_last_step < $step`), a
   recovery code is accepted once (`array_remove ... WHERE $hash = ANY(...)`). Both are one
   conditional statement, so two parallel requests with the same code cannot both succeed.

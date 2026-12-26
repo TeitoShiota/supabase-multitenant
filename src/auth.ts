@@ -9,6 +9,9 @@ import { evaluateOAuthSignIn, isOAuthProviderConfigured } from '@/lib/oauth'
 import { resolveTrustedRedirect } from '@/lib/trusted-redirect'
 import { authorizeCredentials } from '@/lib/credentials-login'
 import { createPrismaThrottleStore } from '@/lib/login-throttle'
+import { createPrismaMfaStore } from '@/lib/panel-mfa-store'
+import { decideOAuthSignIn, oauthSignInNeedsMfa } from '@/lib/oauth-mfa'
+import { authSecretFromEnv, deriveKey } from '@/lib/panel-totp'
 import { resolveCookieDomain } from '@/lib/cookie-domain'
 import { SESSION_COOKIE_NAME } from '@/lib/session-cookie'
 
@@ -48,12 +51,19 @@ const providers: NextAuthConfig['providers'] = [
     credentials: {
       email: { label: 'Email', type: 'email' },
       password: { label: 'Password', type: 'password' },
+      code: { label: 'Authentication code', type: 'text' },
     },
     async authorize(credentials, request) {
+      const mfaStore = createPrismaMfaStore(prisma)
       return authorizeCredentials(credentials, request, {
         store: createPrismaThrottleStore(prisma),
         findUser: (email) => prisma.user.findUnique({ where: { email } }),
         compare: (password, hash) => bcrypt.compare(password, hash),
+        mfa: {
+          key: deriveKey(authSecretFromEnv()),
+          claimStep: mfaStore.claimStep,
+          consumeRecovery: mfaStore.consumeRecovery,
+        },
       })
     },
   }),
@@ -194,13 +204,36 @@ export const authConfig: NextAuthConfig = {
         pendingInvitation,
       })
 
-      if (verdict.allow) {
-        console.log(`[auth] oauth allowed: ${provider} ${normalized} (${verdict.reason})`)
+      // A provider cannot be asked for our second factor, so an identity the gate lets in that
+      // resolves to an account with MFA on is refused too. This runs only after the gate said yes:
+      // an identity the gate refuses must get the gate's answer, or the redirect would tell a
+      // stranger that an address exists and has two-factor on (ADR-0005).
+      const decision = await decideOAuthSignIn(verdict, () =>
+        oauthSignInNeedsMfa(
+          {
+            byEmail: (e) =>
+              prisma.user.findUnique({ where: { email: e }, select: { id: true, totpEnabledAt: true, totpSecret: true } }),
+            byId: (id) =>
+              prisma.user.findUnique({ where: { id }, select: { id: true, totpEnabledAt: true, totpSecret: true } }),
+            byLink: async (p, pid) =>
+              (
+                await prisma.account.findUnique({
+                  where: { provider_providerAccountId: { provider: p, providerAccountId: pid } },
+                  select: { user: { select: { id: true, totpEnabledAt: true, totpSecret: true } } },
+                })
+              )?.user ?? null,
+          },
+          { provider, email, providerAccountId: account?.providerAccountId, userId: user?.id },
+        ),
+      )
+
+      if (decision.allow) {
+        console.log(`[auth] oauth allowed: ${provider} ${normalized} (${decision.reason})`)
         return true
       }
 
-      console.warn(`[auth] oauth refused: ${provider} ${normalized || '(no email)'} — ${verdict.code}`)
-      return oauthDeniedRedirect(verdict.code)
+      console.warn(`[auth] oauth refused: ${provider} ${normalized || '(no email)'} — ${decision.code}`)
+      return oauthDeniedRedirect(decision.code)
     },
     async jwt({ token, user }) {
       if (user) {

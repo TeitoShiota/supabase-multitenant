@@ -22,6 +22,8 @@ const OAUTH_DENY_MESSAGES: Record<string, string> = {
     'This panel is invite-only. Ask an administrator to invite this email address first.',
   provider_unverified:
     'That provider does not confirm email verification, and this address is not verified here.',
+  mfa_required:
+    'This account uses two-factor sign-in, which Google and GitHub cannot provide. Sign in with your password and code instead.',
 }
 
 export default function LoginPage() {
@@ -33,6 +35,9 @@ export default function LoginPage() {
   const [providers, setProviders] = useState<string[]>([])
   const [oauthError, setOauthError] = useState('')
   const [error, setError] = useState('')
+  // Set once the server answered "password right, now the code" (mfa_required).
+  const [needsCode, setNeedsCode] = useState(false)
+  const [code, setCode] = useState('')
   const router = useRouter()
 
   // First run (no users yet) -> send the operator to the setup/register screen.
@@ -86,13 +91,25 @@ export default function LoginPage() {
     setLoading(true)
     setError('')
     try {
-      const result = await signIn('credentials', { email, password, redirect: false })
+      const result = await signIn('credentials', {
+        email,
+        password,
+        ...(needsCode ? { code } : {}),
+        redirect: false,
+      })
       if (result?.error) {
         // Auth.js hands back the error code the server threw; a lockout is not a wrong password.
+        if (result.code === 'mfa_required') {
+          setNeedsCode(true)
+          setCode('')
+          return
+        }
         setError(
           result.code === 'too_many_attempts'
             ? 'Too many sign-in attempts. Try again in up to 15 minutes.'
-            : 'Invalid email or password',
+            : result.code === 'invalid_mfa_code'
+              ? 'That code is not right or was already used. Try the next one, or use a recovery code.'
+              : 'Invalid email or password',
         )
       } else {
         const params = new URLSearchParams(window.location.search)
@@ -230,6 +247,30 @@ export default function LoginPage() {
                 </button>
               </div>
             </div>
+
+            {needsCode && (
+              <div>
+                <label htmlFor="code" className="block text-sm font-medium text-foreground">
+                  Authentication code
+                </label>
+                <input
+                  id="code"
+                  type="text"
+                  inputMode="text"
+                  autoComplete="one-time-code"
+                  autoFocus
+                  required
+                  maxLength={32}
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  aria-describedby="code-help"
+                  className="mt-1.5 w-full rounded-md border border-input bg-surface px-3 py-2 text-sm tracking-widest text-foreground outline-none focus:border-brand focus:ring-2 focus:ring-brand/25"
+                />
+                <p id="code-help" className="mt-1.5 text-xs text-muted-foreground">
+                  The 6-digit code from your authenticator app, or one of your recovery codes.
+                </p>
+              </div>
+            )}
 
             <button
               type="submit"
