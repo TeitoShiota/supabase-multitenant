@@ -463,6 +463,18 @@ def main() -> int:
         record('reports what the containers use', len(usage.get('containers', [])) >= 5 and usage.get('memoryBytes', 0) > 50_000_000,
                f"{len(usage.get('containers', []))} containers, {usage.get('memoryBytes')} bytes")
 
+        # 7e. Security Advisor: the table step 5 created has no RLS and the API roles hold the default
+        # grants, so a real Supabase database must report it as an error. Read-only, changes nothing.
+        status, adv = call(args.panel, 'GET', f'/api/platform/projects/{project_id}/security-advisor', token)
+        report = adv.get('report', {}) if isinstance(adv, dict) else {}
+        flagged = [f for f in report.get('findings', [])
+                   if f.get('table') == 'e2e_items' and f.get('rule') == 'rls_disabled' and f.get('level') == 'error']
+        record('security advisor flags the table that has no RLS',
+               status == 200 and len(flagged) == 1 and report.get('summary', {}).get('error', 0) >= 1,
+               f"HTTP {status} tables={report.get('summary', {}).get('tables')} flagged={len(flagged)}")
+        status, _ = call(args.panel, 'GET', '/api/platform/projects/no-such-project-e2e/security-advisor', token)
+        record('security advisor answers 404 for an unknown project', status == 404, f'HTTP {status}')
+
         # 8b. restore: the people who signed up must survive losing them. Without this a restore
         # brings the tables back and every end user is gone. Delete the user, restore over the
         # project, and require that same user to sign in again with the same password.
