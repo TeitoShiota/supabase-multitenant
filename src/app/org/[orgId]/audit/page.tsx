@@ -104,7 +104,16 @@ export default async function OrgAuditPage({
             </label>
             <label className="text-xs text-muted-foreground">
               Action starts with
-              <input name="action" defaultValue={action ?? ''} placeholder="e.g. member." className="mt-1 block rounded-md border border-border bg-background px-3 py-1.5 text-sm text-foreground" />
+              <input
+                name="action"
+                defaultValue={action ?? ''}
+                placeholder="e.g. member."
+                // Same rule as the route (src/lib/audit-export.ts), so the browser says what is wrong
+                // instead of downloading a JSON error.
+                pattern="[a-z0-9][a-z0-9._:\-]{0,99}"
+                maxLength={100}
+                title="Lower-case letters, digits and . _ : - only, e.g. member."
+                className="mt-1 block rounded-md border border-border bg-background px-3 py-1.5 text-sm text-foreground" />
             </label>
             <label className="text-xs text-muted-foreground">
               Format
