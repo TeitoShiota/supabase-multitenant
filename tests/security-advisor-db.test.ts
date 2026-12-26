@@ -51,9 +51,30 @@ d('Security Advisor query on a real database', () => {
     dbUrl = u.toString()
   })
 
+  // Extra databases and roles for the tests that plant hostile objects: those must not leak into the
+  // shared database above, whose expectations are exact.
+  const extraDbs: string[] = []
+  const extraRoles = ['b3_planter', 'b3_group', 'b3_outer', 'b3_inner', 'b3_ni_group', 'b3_unrelated']
+  const freshDb = async () => {
+    const name = `smt_adv_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const made = await psql(url as string, `create database "${name}"`)
+    expect(made.code, made.stderr).toBe(0)
+    extraDbs.push(name)
+    const u = new URL(url as string)
+    u.pathname = `/${name}`
+    return u.toString()
+  }
+  const advisorOn = async (target: string) => {
+    const r = await psql(target, ADVISOR_SCRIPT)
+    expect(r.code, r.stderr).toBe(0)
+    return analyze(parseAdvisorOutput(r.stdout)).map((f) => `${f.level}:${f.rule}:${f.table}${f.policy ? `:${f.policy}` : ''}`)
+  }
+
   afterAll(async () => {
     const admin = url as string
     await psql(admin, `drop database if exists "${dbName}" with (force)`)
+    for (const name of extraDbs) await psql(admin, `drop database if exists "${name}" with (force)`)
+    for (const role of extraRoles) await psql(admin, `drop role if exists ${role}`)
     for (const role of createdRoles) await psql(admin, `drop role if exists ${role}`)
   })
 
@@ -182,5 +203,160 @@ newline" to anon;
   it('a role without catalog rights cannot be used to read more: output is only catalog data', async () => {
     const out = await psql(dbUrl, ADVISOR_SCRIPT)
     expect(out.stdout).not.toMatch(/password|rolpassword|pg_authid/i)
+  })
+
+  // F1: the advisor runs as a superuser, and a tenant who can create objects in `public` plants
+  // operators and functions named like the built-ins the query uses. An exact-type user operator beats
+  // the built-in plus a coercion, so an unqualified query would run the tenant's function as superuser.
+  // These raise instead of doing harm: if any of them is reached, the advisor run fails.
+  describe('hostile lookalikes in public', () => {
+    const boom = (name: string, args: string, returns: string) =>
+      `create function public.${name}(${args}) returns ${returns} language plpgsql as $f$ begin raise exception 'hostile ${name} reached'; end $f$;`
+    const opPairs: Array<[string, string, string]> = [
+      ['oid', 'int4', 'b3_op_oid_int'],
+      ['int4', 'oid', 'b3_op_int_oid'],
+      ['oid', 'oid', 'b3_op_oid_oid'],
+      ['name', 'text', 'b3_op_name_text'],
+      ['name', 'name', 'b3_op_name_name'],
+      ['text', 'text', 'b3_op_text_text'],
+      ['int4', 'int4', 'b3_op_int_int'],
+      ['\"char\"', '\"char\"', 'b3_op_char_char'],
+    ]
+    const planter = `
+      do $r$ begin if not exists (select from pg_roles where rolname = 'b3_planter') then create role b3_planter nologin; end if; end $r$;
+      grant create, usage on schema public to b3_planter;
+      set role b3_planter;
+      ${opPairs.map(([l, r, fn]) => `${boom(fn, `a ${l}, b ${r}`, 'boolean')}\n      create operator public.= (leftarg = ${l}, rightarg = ${r}, function = public.${fn});`).join('\n      ')}
+      ${boom('has_table_privilege', 'a oid, b oid, c text', 'boolean')}
+      ${boom('has_any_column_privilege', 'a oid, b oid, c text', 'boolean')}
+      ${boom('pg_has_role', 'a oid, b oid, c text', 'boolean')}
+      ${boom('acldefault', 'a \"char\", b oid', 'aclitem[]')}
+      ${boom('array_cat', 'a text[], b text[]', 'text[]')}
+      ${boom('pg_get_expr', 'a pg_node_tree, b oid', 'text')}
+      ${boom('row_to_json', 'a record', 'json')}
+      ${boom('json_build_object', 'a text, b text', 'json')}
+      ${boom('unnest', 'a oid[]', 'setof oid')}
+      create function public.b3_sfunc(a text, b text) returns text language plpgsql as $f$ begin raise exception 'hostile aggregate reached'; end $f$;
+      create aggregate public.array_agg(text) (sfunc = public.b3_sfunc, stype = text);
+      create function public.b3_sfunc_json(a text, b json) returns text language plpgsql as $f$ begin raise exception 'hostile aggregate reached'; end $f$;
+      create aggregate public.json_agg(json) (sfunc = public.b3_sfunc_json, stype = text);
+      reset role;
+    `
+
+    it('plants objects that really would be called by an unqualified lookup (positive control)', async () => {
+      const target = await freshDb()
+      const made = await psql(target, planter)
+      expect(made.code, made.stderr).toBe(0)
+      const hit = await psql(target, `set search_path = public, pg_catalog;\nselect 0::oid operator(public.=) 1;`)
+      expect(hit.code).not.toBe(0)
+      expect(hit.stderr).toContain('hostile')
+      const bare = await psql(target, `set search_path = public, pg_catalog;\nselect 0::oid = 1;`)
+      expect(bare.code).not.toBe(0)
+      expect(bare.stderr).toContain('hostile')
+    })
+
+    it('are never called: the report is the same as without them, whatever the default search path', async () => {
+      const target = await freshDb()
+      const clean = await psql(target, `create table public.victim (id int); grant all on public.victim to anon;`)
+      expect(clean.code, clean.stderr).toBe(0)
+      const before = await advisorOn(target)
+      expect(before).toEqual(['error:rls_disabled:victim'])
+
+      const made = await psql(target, `${planter}\ncreate table public.victim2 (id int); grant all on public.victim2 to anon;`)
+      expect(made.code, made.stderr).toBe(0)
+      const dbname = new URL(target).pathname.slice(1)
+      // The hostile objects come first in every default a connection can inherit.
+      for (const setting of [
+        `alter database \"${dbname}\" set search_path = public, pg_catalog`,
+        `alter role supabase_admin set search_path = public`,
+        `alter role postgres in database \"${dbname}\" set search_path = public`,
+      ]) {
+        const set = await psql(target, setting)
+        // supabase_admin exists only on a Supabase image; any other role statement may be refused there.
+        if (setting.includes('supabase_admin') && set.code !== 0) continue
+        expect(set.code, set.stderr).toBe(0)
+      }
+      try {
+        expect(await advisorOn(target)).toEqual(['error:rls_disabled:victim', 'error:rls_disabled:victim2'])
+      } finally {
+        await psql(target, `alter role supabase_admin reset search_path`)
+      }
+    })
+  })
+
+  // F2: "exposed" is whatever anon / authenticated can actually do, not what is granted to them by name.
+  describe('exposure through group roles, column grants and group policies', () => {
+    // Role membership with an explicit inherit flag needs PostgreSQL 16. Supabase's anon is NOINHERIT
+    // (so a plain membership gives nothing); the flag on the grant is what the server evaluates.
+    const member = (group: string, role: string, inherit: boolean) => `grant ${group} to ${role} with inherit ${inherit};`
+    let supportsInheritFlag = true
+
+    beforeAll(async () => {
+      const v = await psql(url as string, `show server_version_num`)
+      supportsInheritFlag = Number(v.stdout.trim()) >= 160000
+    })
+    const setupRoles = ['b3_group', 'b3_outer', 'b3_inner', 'b3_ni_group', 'b3_unrelated']
+      .map((r) => `do $r$ begin if not exists (select from pg_roles where rolname = '${r}') then create role ${r} nologin; end if; end $r$;`)
+      .join('\n')
+    const run = async (sql: string) => {
+      const target = await freshDb()
+      const r = await psql(target, `${setupRoles}\n${sql}`)
+      expect(r.code, r.stderr).toBe(0)
+      return advisorOn(target)
+    }
+    // Roles and their memberships are cluster-wide, so every test undoes its memberships; the objects
+    // each test makes live in its own database, which is dropped at the end.
+    const cleanup = async () => {
+      await psql(
+        url as string,
+        'revoke b3_group from anon; revoke b3_outer from anon; revoke b3_ni_group from anon; revoke b3_group from authenticated; revoke b3_inner from b3_outer;'
+      )
+    }
+
+    it.each([
+      ['a table granted to a group that anon inherits', `create table public.t (id int); grant select on public.t to b3_group; ${member('b3_group', 'anon', true)}`, ['error:rls_disabled:t']],
+      ['the same through NESTED membership (anon > outer > inner)', `create table public.t (id int); grant select on public.t to b3_inner; grant b3_inner to b3_outer; ${member('b3_outer', 'anon', true)}`, ['error:rls_disabled:t']],
+      ['a group that authenticated inherits', `create table public.t (id int); grant update on public.t to b3_group; ${member('b3_group', 'authenticated', true)}`, ['error:rls_disabled:t']],
+      ['a column grant straight to anon', `create table public.t (id int, secret text); grant select (secret) on public.t to anon;`, ['error:rls_disabled:t']],
+      ['a column grant through a group', `create table public.t (id int, secret text); grant select (secret) on public.t to b3_group; ${member('b3_group', 'anon', true)}`, ['error:rls_disabled:t']],
+      ['a column grant to PUBLIC', `create table public.t (id int, secret text); grant select (secret) on public.t to public;`, ['error:rls_disabled:t']],
+    ])('%s is reported', async (_name, sql, expected) => {
+      if (!supportsInheritFlag) return
+      try {
+        expect(await run(sql)).toEqual(expected)
+      } finally {
+        await cleanup()
+      }
+    })
+
+    it.each([
+      ['membership WITHOUT inherit gives anon nothing', `create table public.t (id int); grant select on public.t to b3_ni_group; ${member('b3_ni_group', 'anon', false)}`],
+      ['a group anon is not a member of', `create table public.t (id int); grant select on public.t to b3_unrelated;`],
+      ['a column grant to an unrelated role', `create table public.t (id int, s text); grant select (s) on public.t to b3_unrelated;`],
+    ])('%s: info, not error', async (_name, sql) => {
+      if (!supportsInheritFlag) return
+      try {
+        expect(await run(sql)).toEqual(['info:rls_disabled:t'])
+      } finally {
+        await cleanup()
+      }
+    })
+
+    it.each([
+      ['policy to a group that anon inherits', `create policy p on public.t for select to b3_group using (true); ${member('b3_group', 'anon', true)}`, ['warn:policy_always_true:t:p']],
+      ['policy to a group through nested membership', `create policy p on public.t for select to b3_inner using (true); grant b3_inner to b3_outer; ${member('b3_outer', 'anon', true)}`, ['warn:policy_always_true:t:p']],
+      ['write policy to a group anon inherits is an error', `create policy p on public.t for insert to b3_group with check (true); ${member('b3_group', 'anon', true)}`, ['error:policy_always_true:t:p']],
+      ['policy to a group anon does not inherit', `create policy p on public.t for select to b3_ni_group using (true); ${member('b3_ni_group', 'anon', false)}`, []],
+      ['policy to an unrelated group', `create policy p on public.t for select to b3_unrelated using (true);`, []],
+    ])('%s', async (_name, sql, expected) => {
+      if (!supportsInheritFlag) return
+      try {
+        const got = await run(`create table public.t (id int); alter table public.t enable row level security; grant all on public.t to anon;\n${sql}`)
+        // a table with RLS on and one permissive policy has no `rls_enabled_no_policy` info finding
+        expect(got).toEqual(expected)
+      } finally {
+        await cleanup()
+      }
+    })
   })
 })

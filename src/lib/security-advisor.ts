@@ -379,41 +379,72 @@ const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
  * only add noise. The `limit`s are one past the cap so a cut can be told from an exact fit.
  */
 export const ADVISOR_QUERY = `with t as (
-  select c.oid as oid, c.relname::text as name, c.relrowsecurity as rls, c.relforcerowsecurity as forced,
-    coalesce((
-      select array_agg(distinct case when a.grantee = 0 then 'public' else r.rolname::text end)
-      from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
-      left join pg_roles r on r.oid = a.grantee
-      where a.grantee = 0 or r.rolname in ('anon', 'authenticated')
-    ), array[]::text[]) as exposed_to
-  from pg_class c
-  join pg_namespace n on n.oid = c.relnamespace
-  where n.nspname = 'public'
-    and c.relkind in ('r', 'p')
+  select c.oid as oid, c.relname::pg_catalog.text as name, c.relrowsecurity as rls, c.relforcerowsecurity as forced,
+    pg_catalog.array_cat(
+      coalesce((
+        select pg_catalog.array_agg(r.rolname::pg_catalog.text order by r.rolname)
+        from pg_catalog.pg_roles r
+        where r.rolname operator(pg_catalog.=) any (array['anon', 'authenticated'])
+          and (
+            pg_catalog.has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+            or pg_catalog.has_any_column_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+          )
+      ), array[]::pg_catalog.text[]),
+      case when exists (
+        select 1 from pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+        where a.grantee operator(pg_catalog.=) 0
+      ) or exists (
+        select 1 from pg_catalog.pg_attribute at, pg_catalog.aclexplode(at.attacl) a
+        where at.attrelid operator(pg_catalog.=) c.oid and at.attacl is not null and a.grantee operator(pg_catalog.=) 0
+      ) then array['public']::pg_catalog.text[] else array[]::pg_catalog.text[] end
+    ) as exposed_to
+  from pg_catalog.pg_class c
+  join pg_catalog.pg_namespace n on n.oid operator(pg_catalog.=) c.relnamespace
+  where n.nspname operator(pg_catalog.=) 'public'
+    and (c.relkind operator(pg_catalog.=) 'r' or c.relkind operator(pg_catalog.=) 'p')
     and not exists (
-      select 1 from pg_depend d
-      where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype = 'e'
+      select 1 from pg_catalog.pg_depend d
+      where d.classid operator(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+        and d.objid operator(pg_catalog.=) c.oid and d.deptype operator(pg_catalog.=) 'e'
     )
   order by c.relname
   limit ${MAX_TABLES + 1}
 ), p as (
-  select t.name as "table", pol.polname::text as name, pol.polpermissive as permissive, pol.polcmd::text as command,
-    case when 0 = any(pol.polroles) then array['public']
-         else array(select r.rolname::text from pg_roles r where r.oid = any(pol.polroles) order by 1) end as roles,
-    pg_get_expr(pol.polqual, pol.polrelid) as "using",
-    pg_get_expr(pol.polwithcheck, pol.polrelid) as "check"
-  from pg_policy pol
-  join t on t.oid = pol.polrelid
+  select t.name as "table", pol.polname::pg_catalog.text as name, pol.polpermissive as permissive, pol.polcmd::pg_catalog.text as command,
+    case when 0 operator(pg_catalog.=) any (pol.polroles) then array['public']::pg_catalog.text[]
+         else array(
+           select x.name from (
+             select r.rolname::pg_catalog.text as name from pg_catalog.pg_roles r where r.oid operator(pg_catalog.=) any (pol.polroles)
+             union
+             select a.rolname::pg_catalog.text from pg_catalog.pg_roles a
+             where a.rolname operator(pg_catalog.=) any (array['anon', 'authenticated'])
+               and exists (
+                 select 1 from pg_catalog.unnest(pol.polroles) m
+                 where case when m operator(pg_catalog.=) 0 then false
+                            when m operator(pg_catalog.=) a.oid then true
+                            else pg_catalog.pg_has_role(a.oid, m, 'USAGE') end
+               )
+           ) x order by 1
+         ) end as roles,
+    pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) as "using",
+    pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) as "check"
+  from pg_catalog.pg_policy pol
+  join t on t.oid operator(pg_catalog.=) pol.polrelid
   order by t.name, pol.polname
   limit ${MAX_POLICIES + 1}
 )
-select json_build_object(
-  'tables', (select coalesce(json_agg(json_build_object('name', name, 'rls', rls, 'forced', forced, 'exposed_to', exposed_to)), '[]'::json) from t),
-  'policies', (select coalesce(json_agg(row_to_json(p)), '[]'::json) from p)
+select pg_catalog.json_build_object(
+  'tables', (select coalesce(pg_catalog.json_agg(pg_catalog.json_build_object('name', name, 'rls', rls, 'forced', forced, 'exposed_to', exposed_to)), '[]'::pg_catalog.json) from t),
+  'policies', (select coalesce(pg_catalog.json_agg(pg_catalog.row_to_json(p)), '[]'::pg_catalog.json) from p)
 )`
 
-/** What goes to psql on stdin: the query inside a read-only transaction that is never committed. */
-export const ADVISOR_SCRIPT = `begin read only;\nset local statement_timeout = '20s';\n${ADVISOR_QUERY};\nrollback;\n`
+/**
+ * What goes to psql on stdin: the query inside a read-only transaction that is never committed.
+ * The query runs as a superuser, and a tenant can create operators and functions in `public`, so the
+ * first statement pins the search path to the catalogs (nothing a tenant made is found by an
+ * unqualified name) and the query also schema-qualifies every operator and function it uses.
+ */
+export const ADVISOR_SCRIPT = `begin read only;\nset local search_path = pg_catalog, pg_temp;\nset local statement_timeout = '20s';\n${ADVISOR_QUERY};\nrollback;\n`
 
 const isString = (v: unknown): v is string => typeof v === 'string'
 const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isString)

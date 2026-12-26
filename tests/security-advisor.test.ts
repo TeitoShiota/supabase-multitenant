@@ -13,6 +13,7 @@ vi.mock('@/lib/backup', async (importOriginal) => ({
 
 import {
   ADVISOR_QUERY,
+  ADVISOR_SCRIPT,
   AdvisorUnavailableError,
   analyze,
   isConstantTrue,
@@ -265,9 +266,32 @@ describe('ADVISOR_QUERY', () => {
     for (const kw of ['insert ', 'update ', 'delete ', 'drop ', 'alter ', 'create ', 'truncate ', 'grant ', 'copy ']) {
       expect(q).not.toContain(kw)
     }
-    expect(q).toContain("nspname = 'public'")
-    expect(q).toContain("deptype = 'e'")
+    expect(q).toContain("nspname operator(pg_catalog.=) 'public'")
+    expect(q).toContain("deptype operator(pg_catalog.=) 'e'")
     expect(ADVISOR_QUERY.trim().endsWith(';')).toBe(false)
+  })
+
+  // The query runs as a superuser and a tenant can create operators and functions in `public`
+  // (one named like a built-in, with exact argument types, beats the built-in). Pin the lookup path
+  // AND name every operator and function: neither alone is the whole defence.
+  it('pins the search path to the catalogs as the first statement after begin', () => {
+    expect(ADVISOR_SCRIPT).toMatch(/^begin read only;\nset local search_path = pg_catalog, pg_temp;\n/)
+  })
+
+  const stripped = () =>
+    ADVISOR_QUERY.replace(/'(?:[^']|'')*'/g, "''")
+      .replace(/"(?:[^"]|"")*"/g, '"x"')
+      .replace(/operator\(pg_catalog\.[^)]*\)/g, ' OP ')
+
+  it('uses no bare operator: every one is operator(pg_catalog.<op>) or a cast', () => {
+    const rest = stripped().replace(/::/g, ' CAST ')
+    expect(rest.match(/[=<>!+\-*/%^|&~@#]+/g) ?? []).toEqual([])
+  })
+
+  it('calls no unqualified function: everything but SQL syntax is pg_catalog.<name>(', () => {
+    const syntax = new Set(['in', 'any', 'exists', 'coalesce', 'as', 'array', 'when', 'and', 'or', 'on', 'by', 'then', 'else', 'from', 'where', 'select', 'not', 'case', 'join', 'union', 'with', 'limit', 'order'])
+    const bare = [...stripped().matchAll(/(?<![\w.])([a-z_][a-z0-9_]*)\s*\(/g)].map((m) => m[1]).filter((n) => !syntax.has(n))
+    expect(bare).toEqual([])
   })
 })
 
