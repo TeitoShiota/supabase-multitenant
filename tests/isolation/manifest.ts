@@ -262,6 +262,7 @@ export const manifest: Record<string, Entry> = {
 
   // ---------------------------------------------------------------- platform-wide (system level)
   'POST api/gateway/sync': { kind: 'platform-wide', guard: 'system administrator (users.role owner|admin)', calls: () => [{ body: {} }], recheckDisabled: true },
+  'POST api/external-db/sync': { kind: 'platform-wide', guard: 'system administrator (users.role owner|admin)', calls: () => [{ body: {} }], recheckDisabled: true },
   'GET api/system/check': { kind: 'platform-wide', guard: 'system administrator', calls: () => [{}], knownGap: 'any signed-in user may run the host Docker check (and `docker pull`)' },
   'GET api/system/metrics': { kind: 'platform-wide', guard: 'system administrator', calls: () => [{}], knownGap: 'any signed-in user may read host-wide container metrics' },
   'GET api/system/backups/run': { kind: 'public', guard: 'none', reason: 'static hint text, no data' },
