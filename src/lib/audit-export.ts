@@ -19,7 +19,7 @@ export interface ExportQuery {
   from: Date | null
   /** Exclusive upper bound on the entry time. */
   to: Date | null
-  /** Action prefix, e.g. `member.` or `account.mfa`. */
+  /** Action prefix, e.g. `member.` or `project.` (account-level events such as `account.mfa.*` have no organization and are never in an org export). */
   action: string | null
 }
 
