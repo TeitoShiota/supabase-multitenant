@@ -119,6 +119,7 @@ model Project {
   envVars         ProjectEnvVar[]
   functionSecrets ProjectFunctionSecret[]
   backups         ProjectBackup[]
+  apiTokens       ApiToken[]
 
   @@map("projects")
 }
@@ -361,12 +362,17 @@ model ApiToken {
   prefix      String
   scope       String    @default("admin")
   createdById String?
+  // Set on a project token (ADR-0006): it acts on this project only, with scope `read` or `write`.
+  // NULL is a platform token. A deleted project takes its tokens with it.
+  projectId   String?
+  project     Project?  @relation(fields: [projectId], references: [id], onDelete: Cascade)
   createdAt   DateTime  @default(now())
   lastUsedAt  DateTime?
   expiresAt   DateTime?
   revokedAt   DateTime?
 
   @@index([createdById])
+  @@index([projectId])
   @@map("api_tokens")
 }
 
