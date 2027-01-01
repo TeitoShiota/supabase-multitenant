@@ -90,7 +90,10 @@ export default async function AdminPage() {
 
   return (
     <div className="min-h-screen bg-background">
-      <AppTopbar crumbs={[{ label: 'System administration' }]} user={user} />
+      <AppTopbar
+        crumbs={[{ label: 'Organizations', href: '/organizations' }, { label: 'System administration' }]}
+        user={user}
+      />
 
       <main className="mx-auto max-w-6xl space-y-10 px-6 py-8">
         <section>
