@@ -57,6 +57,14 @@ Removing a variable stays a session action. Both routes refuse, before any write
 a JSON object, a key that is not an identifier (`[A-Za-z_][A-Za-z0-9_]*`), and a value that is not a
 string or holds a CR, LF or NUL; the 400 names the key and never echoes the value.
 
+Writes to one project are **serialised**. Running CI jobs in parallel is the normal use of a token, and a
+merge is a read, a change and a rename of the same file, so two overlapping merges would each start from
+the old content and the last rename would drop the other one's keys. `mergeEnvFile` now queues per file,
+and `updateProjectEnvVars` and `updateFunctionSecrets` queue per project, so the database upserts and the
+file write are one step and the file ends up holding what the database holds. The queue is in-process,
+which is how the panel runs. Keys named like built-in object properties (`constructor`, `toString`) are
+ordinary variables; the merge looks keys up as own properties only.
+
 **Where it is refused.** A project token is refused (403) by `resolvePlatformActor`, so it can never
 satisfy `requirePlatformAccess` even when its creator is a system administrator. A platform token
 (no `projectId`) is refused by the project routes: it is not given a second, wider way in. If a
