@@ -1,0 +1,76 @@
+# ADR-0006 — Project-scoped API tokens for the functions and env routes
+
+- **Status:** Proposed
+- **Date:** 2027-01-01
+- **Issue:** none yet (proposed text in the PR description)
+
+## Context
+
+A CI job that deploys an edge function or updates a project's variables has no browser, so today it
+cannot call `POST /api/projects/<id>/functions` or `/env`: those routes accept a panel session cookie
+only. The existing API token (`docs/agent-access.md`, #160) is not the answer. It is a **platform**
+credential: it is minted by a system administrator, acts with that administrator's authority and
+reaches every project through `/credentials`, `/sql` and the platform routes. Putting it in a
+pipeline hands the pipeline the whole platform.
+
+What is missing is a credential that can do exactly two things to exactly one project.
+
+## Decision
+
+**A second kind of `api_tokens` row: a token with a `project_id`.** Same storage and format as the
+platform token (`smbt_` + 32 random bytes, only the SHA-256 stored, a short prefix for the list, shown
+once), one new nullable column:
+
+- `api_tokens.project_id` → `projects.id`, `ON DELETE CASCADE`. A deleted project takes its tokens
+  with it. `NULL` keeps today's meaning (platform token), so existing rows and installs are
+  unchanged; `prisma db push` adds a nullable column.
+
+**Scopes, allowlisted.** A project token has scope `read` or `write` (never `admin`). Each scope maps
+to a fixed set of organization permissions:
+
+| Scope | Permissions |
+| --- | --- |
+| `read` | `project:read` |
+| `write` | `project:read`, `project:deploy`, `env:read`, `env:write` |
+
+Anything else (an unknown scope string in the row, a future permission) grants nothing.
+
+**The creator's authority is re-read on every use, not frozen.** The effective permissions of a
+request are the scope's set **intersected with the creator's current permissions in the project's
+organization**. Demoting or removing the creator, or disabling the account, cuts the token at once,
+the same rule the platform token follows. A token therefore never exceeds what its creator holds, and
+minting requires holding every permission of the scope.
+
+**Where it is accepted.** Only the seven handlers of the functions and env routes (function list,
+deploy, read/delete one function, function secrets read/write, project env read/write) call the new
+`requireProjectAccess`, which takes a session **or** a project token. Every other route keeps
+`requireProjectPermission` (session only). A token is bound to one project: a token presented for
+another project id gets the same `404 Project not found` as a missing project, so it cannot be used
+to probe which projects exist.
+
+**Where it is refused.** A project token is refused (403) by `resolvePlatformActor`, so it can never
+satisfy `requirePlatformAccess` even when its creator is a system administrator. A platform token
+(no `project_id`) is refused by the project routes: it is not given a second, wider way in. If a
+`Bearer smbt_…` header is present it decides the request; an unusable token is never rescued by a
+session cookie.
+
+**Managing tokens.** `POST|GET /api/projects/<id>/tokens` and `DELETE /api/projects/<id>/tokens/<tokenId>`,
+all gated by `project:update` in the project's organization (administrators and owners). The caller
+is a panel session, or a platform API token acting as its creator: in both cases the organization
+rights are those the **person** holds in that project's organization, not platform authority, so a
+system administrator who is in no organization cannot mint. A project token cannot mint, list or
+revoke tokens (no self-renewing credentials). Minting needs the caller to hold every permission of
+the requested scope. Expiry is mandatory (default 90 days, at most 365), the name is 1-80 printable
+characters, unknown body fields are refused, and a project holds at most 50 live tokens. Revoking
+sets `revoked_at` (the row stays for the audit trail) and is scoped by project, so a token id of
+another project is a 404. The audit log records mint and revoke, and every deploy or variable write
+made with a token carries the token id.
+
+## Consequences
+
+- A leaked pipeline token reaches one project's functions and variables and nothing else. It can
+  still read that project's variables (which include its service-role key) when it has scope `write`;
+  that is inherent to letting a pipeline set them, and the reason `read` exists without `env:read`.
+- Pipeline tooling (a `supabase functions deploy` wrapper) is a follow-up; this ADR only adds the
+  credential and the route acceptance.
+- No RLS change: `api_tokens` is read by the panel's own role like before.
