@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 
-import { recordAudit, requireProjectPermission } from '@/lib/access'
+import { recordAudit } from '@/lib/access'
+import { requireProjectAccess, viaToken } from '@/lib/project-tokens'
 import {
   EdgeFunctionError,
   deployFunction,
@@ -29,7 +30,7 @@ function failure(error: unknown) {
 /** GET: the project's deployed edge functions and its `_shared` folder (#149, ADR-0004). */
 export async function GET(request: NextRequest, { params }: RouteContext) {
   const { id } = await params
-  const auth = await requireProjectPermission(request, id, 'project:read')
+  const auth = await requireProjectAccess(request, id, 'project:read')
   if ('response' in auth && auth.response) return auth.response
   try {
     const [functions, shared] = await Promise.all([listFunctions(auth.project.slug), sharedInfo(auth.project.slug)])
@@ -89,7 +90,7 @@ function parseUpload(url: URL): Upload | EdgeFunctionError {
 export async function POST(request: NextRequest, { params }: RouteContext) {
   const { id } = await params
   // Authorise before reading a byte of a possibly very large body.
-  const auth = await requireProjectPermission(request, id, 'project:deploy')
+  const auth = await requireProjectAccess(request, id, 'project:deploy')
   if ('response' in auth && auth.response) return auth.response
 
   const contentType = (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
@@ -101,7 +102,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       actorEmail: auth.session.user.email,
       targetType: 'project',
       targetId: id,
-      metadata,
+      metadata: { ...metadata, ...viaToken(auth) },
     })
 
   if (ARCHIVE_TYPES.has(contentType)) {

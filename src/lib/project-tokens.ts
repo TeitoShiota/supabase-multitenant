@@ -72,6 +72,11 @@ async function accessFor(userId: string, project: ProjectRow): Promise<OrgAccess
   return loadOrgAccess(userId, project.organizationId)
 }
 
+/** Audit metadata that names the token behind a request; empty for a session. */
+export function viaToken(auth: { tokenId?: string }): { viaToken?: string } {
+  return auth.tokenId ? { viaToken: auth.tokenId } : {}
+}
+
 function publicProject(p: ProjectRow) {
   return { id: p.id, slug: p.slug, name: p.name, status: p.status, organizationId: p.organizationId }
 }

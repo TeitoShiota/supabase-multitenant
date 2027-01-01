@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { updateProjectEnvVars } from '@/lib/project'
 import { prisma } from '@/lib/db'
-import { recordAudit, requireProjectPermission } from '@/lib/access'
+import { recordAudit } from '@/lib/access'
+import { requireProjectAccess, viaToken } from '@/lib/project-tokens'
 
 interface RouteContext {
   params: Promise<{
@@ -19,7 +20,7 @@ interface RouteContext {
 export async function GET(request: NextRequest, { params }: RouteContext) {
   const { id } = await params
   try {
-    const auth = await requireProjectPermission(request, id, 'env:read')
+    const auth = await requireProjectAccess(request, id, 'env:read')
     if (auth.response) return auth.response
 
     const envVars = await prisma.projectEnvVar.findMany({
@@ -44,7 +45,7 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
 export async function POST(request: NextRequest, { params }: RouteContext) {
   const { id } = await params
   try {
-    const auth = await requireProjectPermission(request, id, 'env:write')
+    const auth = await requireProjectAccess(request, id, 'env:write')
     if (auth.response) return auth.response
 
     const envVars = await request.json()
@@ -74,7 +75,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       actorEmail: auth.session.user.email,
       targetType: 'project',
       targetId: id,
-      metadata: { keys: Object.keys(envVars) },
+      metadata: { keys: Object.keys(envVars), ...viaToken(auth) },
     })
 
     return NextResponse.json({ success: true })

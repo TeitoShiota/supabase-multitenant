@@ -17,11 +17,11 @@ What is missing is a credential that can do exactly two things to exactly one pr
 
 ## Decision
 
-**A second kind of `api_tokens` row: a token with a `project_id`.** Same storage and format as the
+**A second kind of `api_tokens` row: a token with a `projectId`.** Same storage and format as the
 platform token (`smbt_` + 32 random bytes, only the SHA-256 stored, a short prefix for the list, shown
 once), one new nullable column:
 
-- `api_tokens.project_id` → `projects.id`, `ON DELETE CASCADE`. A deleted project takes its tokens
+- `api_tokens.projectId` → `projects.id`, `ON DELETE CASCADE`. A deleted project takes its tokens
   with it. `NULL` keeps today's meaning (platform token), so existing rows and installs are
   unchanged; `prisma db push` adds a nullable column.
 
@@ -41,7 +41,7 @@ organization**. Demoting or removing the creator, or disabling the account, cuts
 the same rule the platform token follows. A token therefore never exceeds what its creator holds, and
 minting requires holding every permission of the scope.
 
-**Where it is accepted.** Only the seven handlers of the functions and env routes (function list,
+**Where it is accepted.** Only the eight handlers of the functions and env routes (function list,
 deploy, read/delete one function, function secrets read/write, project env read/write) call the new
 `requireProjectAccess`, which takes a session **or** a project token. Every other route keeps
 `requireProjectPermission` (session only). A token is bound to one project: a token presented for
@@ -50,7 +50,7 @@ to probe which projects exist.
 
 **Where it is refused.** A project token is refused (403) by `resolvePlatformActor`, so it can never
 satisfy `requirePlatformAccess` even when its creator is a system administrator. A platform token
-(no `project_id`) is refused by the project routes: it is not given a second, wider way in. If a
+(no `projectId`) is refused by the project routes: it is not given a second, wider way in. If a
 `Bearer smbt_…` header is present it decides the request; an unusable token is never rescued by a
 session cookie.
 
@@ -62,7 +62,7 @@ system administrator who is in no organization cannot mint. A project token cann
 revoke tokens (no self-renewing credentials). Minting needs the caller to hold every permission of
 the requested scope. Expiry is mandatory (default 90 days, at most 365), the name is 1-80 printable
 characters, unknown body fields are refused, and a project holds at most 50 live tokens. Revoking
-sets `revoked_at` (the row stays for the audit trail) and is scoped by project, so a token id of
+sets `revokedAt` (the row stays for the audit trail) and is scoped by project, so a token id of
 another project is a 404. The audit log records mint and revoke, and every deploy or variable write
 made with a token carries the token id.
 
