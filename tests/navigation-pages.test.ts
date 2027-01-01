@@ -167,3 +167,30 @@ describe('not-found page', () => {
     expect(html).toContain('Page not found')
   })
 })
+
+describe('error page', () => {
+  const secret = 'PrismaClientKnownRequestError: relation "Project" at /srv/app/db.ts:42 password=hunter2'
+
+  it('links back to Organizations and Home and shows neither the message nor the digest', async () => {
+    const { default: ErrorPage } = await import('@/app/error')
+    const error = Object.assign(new Error(secret), { digest: '734978492' })
+    const html = renderToStaticMarkup(React.createElement(ErrorPage, { error, reset: () => {} }))
+    expect(link(html, '/organizations', 'Back to Organizations')).toBe(true)
+    expect(link(html, '/', 'Home')).toBe(true)
+    expect(html).toContain('Something went wrong')
+    expect(html).toContain('Try again')
+    expect(html).not.toContain('hunter2')
+    expect(html).not.toContain('Prisma')
+    expect(html).not.toContain('db.ts')
+    expect(html).not.toContain('734978492')
+  })
+
+  it('escapes nothing it does not print: hostile message and digest never reach the markup', async () => {
+    const { default: ErrorPage } = await import('@/app/error')
+    const error = Object.assign(new Error('<script>alert(1)</script>æøå'), { digest: '<img src=x onerror=alert(1)>' })
+    const html = renderToStaticMarkup(React.createElement(ErrorPage, { error, reset: () => {} }))
+    expect(html).not.toContain('<script')
+    expect(html).not.toContain('<img src=x')
+    expect(html).not.toContain('æøå')
+  })
+})

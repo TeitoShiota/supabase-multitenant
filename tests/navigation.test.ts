@@ -7,11 +7,11 @@ import { describe, expect, it } from 'vitest'
 /**
  * Navigation pass: no page of the panel is a dead end.
  *
- * The test walks every `page.tsx` under src/app (so a page added later is caught too), and for each
- * route checks that a person can get back:
+ * The test walks every page file (`page.{tsx,ts,jsx,js}`) under src/app (so a page added later is
+ * caught too), and for each route checks that a person can get back:
  *
- *  - `topbar` pages render the shared AppTopbar and at least one of its crumbs is a link to a page
- *    that exists;
+ *  - `topbar` pages render the shared AppTopbar; every linked crumb is a page that exists and the
+ *    crumb just before the current one (the last) is the page's real parent, see PARENT below;
  *  - `brand` pages render the AppTopbar with a single crumb: /organizations is the top level every
  *    other page leads back to, and an invitation may be opened by someone with no session. Their way
  *    out is the brand link the AppTopbar always renders;
@@ -49,11 +49,35 @@ const ROUTES: Record<string, Kind> = {
   '/project/[id]': 'topbar',
 }
 
+/**
+ * The linked crumbs of each page, outermost first: the last one is the page's real parent. Listed by
+ * hand on purpose: "some crumb links somewhere" passes when the org crumb is deleted, because
+ * Organizations is always there.
+ */
+const TRAIL: Record<string, string[]> = {
+  '/account': ['/organizations'],
+  '/admin': ['/organizations'],
+  '/dashboard': ['/organizations'],
+  '/dashboard/create-project': ['/organizations', '/dashboard'],
+  '/dashboard/projects/[id]/configure': ['/organizations', '/org/[orgId]', '/project/[id]'],
+  '/dashboard/settings': ['/organizations'],
+  '/org/[orgId]': ['/organizations'],
+  '/org/[orgId]/audit': ['/organizations', '/org/[orgId]'],
+  '/org/[orgId]/settings': ['/organizations', '/org/[orgId]'],
+  '/org/[orgId]/team': ['/organizations', '/org/[orgId]'],
+  '/org/[orgId]/usage': ['/organizations', '/org/[orgId]'],
+  // A project belongs to its organization (the crumb is left out only for a personal project).
+  '/project/[id]': ['/organizations', '/org/[orgId]'],
+}
+
+/** Every file name Next serves as a page (default pageExtensions). */
+const PAGE_FILE = /^page\.(tsx|ts|jsx|js)$/
+
 function walkPages(dir: string, found: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
     const full = path.join(dir, entry)
     if (statSync(full).isDirectory()) walkPages(full, found)
-    else if (entry === 'page.tsx') found.push(full)
+    else if (PAGE_FILE.test(entry)) found.push(full)
   }
   return found
 }
@@ -78,7 +102,7 @@ function filesOf(pageFile: string): string[] {
     if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) return
     const spec = node.moduleSpecifier.text
     if (!spec.startsWith('./')) return
-    for (const candidate of [`${spec}.tsx`, `${spec}/index.tsx`]) {
+    for (const candidate of ['tsx', 'ts', 'jsx', 'js'].flatMap((ext) => [`${spec}.${ext}`, `${spec}/index.${ext}`])) {
       const full = path.join(path.dirname(pageFile), candidate)
       if (existsSync(full)) files.push(full)
     }
@@ -159,15 +183,25 @@ function topbarCrumbs(files: string[]): Crumb[][] {
 }
 
 /** Does `href` (dynamic parts already replaced by X) name a page that exists? */
+function matchesRoute(pathOnly: string, route: string): boolean {
+  const pattern = route
+    .split('/')
+    .map((seg) => (seg.startsWith('[') ? '[^/]+' : seg.replace(/[.*+?^${}()|\\]/g, '\\$&')))
+    .join('/')
+  return new RegExp(`^${pattern}$`).test(pathOnly)
+}
+
 function pointsAtPage(href: string): boolean {
   const pathOnly = href.split(/[?#]/)[0]
-  return routes.some((route) => {
-    const pattern = route
-      .split('/')
-      .map((seg) => (seg.startsWith('[') ? '[^/]+' : seg.replace(/[.*+?^${}()|\\]/g, '\\$&')))
-      .join('/')
-    return new RegExp(`^${pattern}$`).test(pathOnly)
-  })
+  return routes.some((route) => matchesRoute(pathOnly, route))
+}
+
+/** The route pattern a crumb href points at (the most specific page when several match), or null. */
+function routeOfHref(href: string): string | null {
+  const pathOnly = href.split(/[?#]/)[0]
+  const hits = routes.filter((route) => matchesRoute(pathOnly, route))
+  hits.sort((a, b) => (a.match(/\[/g)?.length ?? 0) - (b.match(/\[/g)?.length ?? 0))
+  return hits[0] ?? null
 }
 
 describe('navigation: the route list', () => {
@@ -194,6 +228,12 @@ describe('navigation: every page has a way back', () => {
         for (const crumbs of bars) {
           const links = crumbs.filter((c) => c.href !== undefined)
           expect(links.length, 'no crumb links anywhere').toBeGreaterThan(0)
+          // The linked crumbs are the route's real trail, so the one before the current page is its parent.
+          expect(TRAIL[route], `TRAIL has no entry for ${route}`).toBeDefined()
+          expect(
+            links.map((c) => (c.href === null ? null : routeOfHref(c.href as string))),
+            `crumb trail of ${route}`,
+          ).toEqual(TRAIL[route])
           for (const link of links) {
             expect(link.href, 'crumb href must be a static path or template').not.toBeNull()
             expect(pointsAtPage(link.href as string), `crumb href ${link.href} is not a page`).toBe(true)
@@ -230,13 +270,29 @@ describe('navigation: every page has a way back', () => {
   }
 })
 
-describe('navigation: a missing page is not a dead end either', () => {
-  it('has a not-found page that links back into the panel', () => {
-    const file = path.join(APP_DIR, 'not-found.tsx')
-    expect(existsSync(file), 'src/app/not-found.tsx').toBe(true)
-    const links = allHrefs([file]).filter((h): h is string => h !== null)
-    expect(links).toContain('/organizations')
-    expect(links).toContain('/')
-    expect(links.every((h) => pointsAtPage(h))).toBe(true)
+/** Links of a root-level fallback page (`not-found`, `error`): any page extension. */
+function fallbackFile(name: string): string | undefined {
+  return ['tsx', 'ts', 'jsx', 'js'].map((ext) => path.join(APP_DIR, `${name}.${ext}`)).find((f) => existsSync(f))
+}
+
+describe('navigation: a missing page or a failing page is not a dead end either', () => {
+  for (const [name, what] of [
+    ['not-found', 'a missing page'],
+    ['error', 'a server error'],
+  ] as const) {
+    it(`has a ${name} page for ${what} that links back into the panel`, () => {
+      const file = fallbackFile(name)
+      expect(file, `src/app/${name}.tsx`).toBeDefined()
+      const links = allHrefs([file as string]).filter((h): h is string => h !== null)
+      expect(links).toContain('/organizations')
+      expect(links).toContain('/')
+      expect(links.every((h) => pointsAtPage(h))).toBe(true)
+    })
+  }
+
+  it('the error page is a client component (Next requires it) and does not print the error', () => {
+    const src = readFileSync(fallbackFile('error') as string, 'utf8')
+    expect(/^['"]use client['"]/.test(src.trimStart()), "'use client' first").toBe(true)
+    expect(/error\.(message|stack|digest)/.test(src), 'error.message/stack/digest must not be rendered').toBe(false)
   })
 })
