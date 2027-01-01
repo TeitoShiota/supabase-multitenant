@@ -1,4 +1,5 @@
 import { promises as fs } from 'fs'
+import { isIPv4 } from 'net'
 import * as path from 'path'
 
 import {
@@ -199,8 +200,59 @@ export interface DomainCheck {
   expected: string[]
 }
 
-/** The addresses this platform answers on: whatever the panel's host resolves to. */
-export async function platformAddresses(): Promise<string[]> {
+/** The most edge addresses taken from the environment; a longer list is a mistake, not a setup. */
+const MAX_EDGE_ADDRESSES = 16
+
+/** An IPv4 a customer's DNS could legitimately point at: not unspecified, loopback, link-local or reserved. */
+function isUsableEdgeAddress(value: string): boolean {
+  if (!isIPv4(value)) return false
+  const [a, b] = value.split('.').map(Number)
+  if (a === 0 || a === 127 || a >= 224) return false
+  return !(a === 169 && b === 254)
+}
+
+/**
+ * The public IPv4 addresses a custom domain must point at, when the operator names them.
+ *
+ * `PLATFORM_EDGE_ADDRESSES` is a comma- or space-separated list. It is for deployments where the
+ * address customers point at is not the one the panel's own host resolves to (the tenant hosts sit
+ * behind a different edge proxy than the panel). Entries that are not plain, routable-looking IPv4
+ * addresses (CIDR, IPv6, hostnames, `0.0.0.0`, loopback) are dropped with a warning, so a typo can
+ * never widen what counts as "verified". Unset, empty or all-invalid means "derive it from the
+ * panel host", which is the behaviour without this setting.
+ */
+export function configuredEdgeAddresses(env: Record<string, string | undefined> = process.env): string[] {
+  const raw = env.PLATFORM_EDGE_ADDRESSES
+  if (raw === undefined || raw.trim() === '') return []
+  const accepted: string[] = []
+  for (const entry of raw.split(/[\s,]+/)) {
+    if (entry === '') continue
+    if (!isUsableEdgeAddress(entry)) {
+      console.warn(`PLATFORM_EDGE_ADDRESSES: ignoring an entry that is not a usable IPv4 address (${entry.length} chars)`)
+      continue
+    }
+    if (!accepted.includes(entry)) accepted.push(entry)
+    if (accepted.length >= MAX_EDGE_ADDRESSES) break
+  }
+  return accepted
+}
+
+/** Whose domain a check is for: the panel's own, or a project's custom domain. */
+export type DomainScope = 'panel' | 'tenant'
+
+/**
+ * The addresses this platform answers on.
+ *
+ * A `tenant` domain (a project's custom API or Studio domain) uses `PLATFORM_EDGE_ADDRESSES` when it
+ * holds at least one usable address. The `panel` scope, the default, always uses whatever the
+ * panel's host resolves to: the panel's own custom domain is served where the panel is, which is
+ * exactly what the edge list says may differ from the tenant edge.
+ */
+export async function platformAddresses(scope: DomainScope = 'panel'): Promise<string[]> {
+  if (scope === 'tenant') {
+    const edge = configuredEdgeAddresses()
+    if (edge.length > 0) return edge
+  }
   const authUrl = process.env.AUTH_URL ?? process.env.NEXTAUTH_URL
   if (!authUrl) return []
   try {
@@ -217,10 +269,11 @@ export async function platformAddresses(): Promise<string[]> {
  *
  * `pending` means DNS has not propagated yet (the name does not resolve), `failed` means it
  * resolves somewhere else, and `verified` means at least one address matches. This is what turns
- * the boolean the UI used to show into a state a person can act on (#152).
+ * the boolean the UI used to show into a state a person can act on (#152). `scope` says whose domain
+ * it is; only `tenant` domains honour `PLATFORM_EDGE_ADDRESSES`.
  */
-export async function verifyDomain(domain: string): Promise<DomainCheck> {
-  const expected = await platformAddresses()
+export async function verifyDomain(domain: string, scope: DomainScope = 'panel'): Promise<DomainCheck> {
+  const expected = await platformAddresses(scope)
   let addresses: string[] = []
   try {
     const dns = await import('dns').then((m) => m.promises)

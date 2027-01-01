@@ -5,6 +5,7 @@ import { getSession, unauthorized } from '@/lib/api-auth'
 import { apiTokenErrorResponse, requirePlatformAccess } from '@/lib/api-tokens'
 import { prisma } from '@/lib/db'
 import {
+  configuredEdgeAddresses,
   getCertificateInfo,
   verifyDomain,
   type CertificateInfo,
@@ -91,7 +92,7 @@ async function describeDomain(domain: string | null): Promise<{
   certificate: CertificateInfo | null
 }> {
   if (!domain) return { status: 'none', check: null, certificate: null }
-  const check = await verifyDomain(domain)
+  const check = await verifyDomain(domain, 'tenant')
   // Only ask for a certificate once the name points here; otherwise every pending domain would
   // pay a four-second handshake timeout on every page load.
   const certificate = check.status === 'verified' ? await getCertificateInfo(domain) : null
@@ -137,7 +138,9 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
       expected,
       // An A record to the platform's address, or a CNAME to the platform's base domain.
       a: expected.map((address) => ({ type: 'A', name: project.domain, value: address })),
-      cname: api.check?.expected.length
+      // The panel host is only a valid CNAME target when it resolves to the addresses above. With an
+      // explicit edge list that is not known, so offer the A records alone.
+      cname: api.check?.expected.length && configuredEdgeAddresses().length === 0
         ? [{ type: 'CNAME', name: project.domain, value: new URL(process.env.AUTH_URL ?? 'https://localhost').hostname }]
         : [],
       resolved: api.check?.addresses ?? [],
@@ -189,8 +192,8 @@ export async function PUT(request: NextRequest, { params }: RouteContext) {
       if (taken) return NextResponse.json({ error: 'Studio domain is already in use' }, { status: 409 })
     }
 
-    const apiCheck = domain ? await verifyDomain(domain) : null
-    const studioCheck = studioDomain ? await verifyDomain(studioDomain) : null
+    const apiCheck = domain ? await verifyDomain(domain, 'tenant') : null
+    const studioCheck = studioDomain ? await verifyDomain(studioDomain, 'tenant') : null
 
     const updated = await prisma.project.update({
       where: { id: project.id },
