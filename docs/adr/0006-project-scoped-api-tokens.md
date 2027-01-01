@@ -48,6 +48,15 @@ deploy, read/delete one function, function secrets read/write, project env read/
 another project id gets the same `404 Project not found` as a missing project, so it cannot be used
 to probe which projects exist.
 
+**Variable writes merge for a token.** The panel editor saves the full set it loaded, so for a session
+a key left out of `POST /api/projects/<id>/env` or `POST /api/projects/<id>/functions/env` is a
+deliberate removal. A pipeline names only what it sets, so a write made with a project token
+**merges**: it upserts the keys in the body and never removes a key, in the database and in the
+file. One CI variable therefore cannot drop the project's JWT secret, database password or API keys.
+Removing a variable stays a session action. Both routes refuse, before any write, a body that is not
+a JSON object, a key that is not an identifier (`[A-Za-z_][A-Za-z0-9_]*`), and a value that is not a
+string or holds a CR, LF or NUL; the 400 names the key and never echoes the value.
+
 **Where it is refused.** A project token is refused (403) by `resolvePlatformActor`, so it can never
 satisfy `requirePlatformAccess` even when its creator is a system administrator. A platform token
 (no `projectId`) is refused by the project routes: it is not given a second, wider way in. If a

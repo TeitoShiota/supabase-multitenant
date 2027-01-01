@@ -91,6 +91,12 @@ It is accepted on exactly eight handlers: `GET|POST /api/projects/<id>/functions
 `GET|POST /api/projects/<id>/env`. Everywhere else it gets 403, including every platform route, and a
 project token cannot mint, list or revoke tokens.
 
+A token write to `POST /api/projects/<id>/env` or `/functions/env` **merges**: it sets the keys in the
+body and leaves every other variable alone, so `{"CI_FLAG":"1"}` adds one variable. A panel session
+still saves the full set, where a missing key is removed, so removing a variable is done in the panel.
+Keys must be identifiers and values single-line strings (no CR, LF or NUL), or the call is a 400 that
+names the key.
+
 ```bash
 # Minted by a person with project:update in the project's organization (a panel session, or an admin platform token):
 curl -sS -X POST https://<panel-host>/api/projects/<id>/tokens \
