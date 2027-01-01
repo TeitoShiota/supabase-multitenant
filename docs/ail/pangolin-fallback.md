@@ -118,10 +118,34 @@ Still needed inside the dedicated base, and **not done by the panel today** (no 
 exists in `src/`): the names `panel` and `pangolin` and any other host Pangolin or the panel already
 owns under that base must be refused. Until the panel refuses them, the Terraform side enforces it
 (precondition in the sketch below), so a colliding project fails `plan` instead of replacing a host.
-Open item for the panel: a reserved-name list for project slugs. Separate card, not part of this one.
+Open items for the panel, each a separate card and not part of this one: a reserved-name list for
+project slugs, and unique API hosts per project (t_d3452ae9, see "Tenant-vs-tenant host collisions").
 
-Before the first apply, also check the generated hosts against what Pangolin already holds under that
-base (`pangolin_resources` for the domain): any API or Studio host that is already a resource is a stop.
+### Tenant-vs-tenant host collisions
+
+A second class, independent of the reserved names: two tenants can be handed the same host.
+`apiHostFor` drops the timestamp from the slug, so the API host is not unique per project:
+
+- projects named `Demo` and `demo` both get `demo.<base>` (and hostnames are case-insensitive);
+- a project named `<victim-slug>-studio` gets `<victim-slug>-studio.<base>` as its API host, which is
+  exactly the victim's Studio host (`studioHostFor` = `<full slug>-studio`).
+
+In plan B that puts two entries with the same `sub` into `smt_hosts`: a duplicate Pangolin resource at
+best, a host routed to the wrong listener at worst. The Terraform precondition in the sketch requires
+every `sub` in `smt_hosts`, API and Studio together and compared lower-case, to be unique, so it also
+catches an API host equal to another entry's Studio host.
+
+The panel side of the same bug is **pre-existing and separate**: in plan A the second project's router
+write replaces the first project's router file, so the first tenant loses both hosts. Tracked as
+**t_d3452ae9**; it is not part of this card. Until it is fixed, plan B's Terraform precondition is the
+only thing that stops one tenant from taking another's host, so it must stay a hard failure.
+
+### Collision check before every plan
+
+Check the generated hosts against what Pangolin already holds under the base (`pangolin_resources` for
+the domain) **before every `terraform plan`**, not only the first one: new tenants and new resources
+appear between applies. Any API or Studio host that is already a resource, and any duplicate `sub` in
+the map, is a stop.
 
 ## Pangolin resources (Terraform sketch, not applied)
 
@@ -137,8 +161,10 @@ locals {
   smt_base     = "smt.ailaering.dk"   # proposal
   smt_reserved = toset(["panel", "pangolin", "studio"])   # hosts the panel/Pangolin own under the base
   smt_tenants = {
-    # slug = { slot, api_sub, studio_sub }
-    # demo = { slot = 0, api_sub = "demo", studio_sub = "demo-studio" }
+    # The key MUST be the panel's full project slug (`p.slug`, the timestamped one the drift query
+    # selects). It goes into X-Studio-Gateway, and the Studio route looks the project up by it.
+    # api_sub is the slug without the timestamp; studio_sub is `<full slug>-studio`.
+    # demo-1767225600000 = { slot = 0, api_sub = "demo", studio_sub = "demo-1767225600000-studio" }
   }
   smt_hosts = merge(
     { for k, t in local.smt_tenants : "${k}-api"    = { sub = t.api_sub,    port = 11130 + t.slot, studio = false, slug = k } },
@@ -161,8 +187,16 @@ resource "pangolin_resource" "smt" {
 
   lifecycle {
     precondition {
-      condition     = !contains(local.smt_reserved, split(".", each.value.sub)[0])
+      condition     = !contains(local.smt_reserved, lower(split(".", each.value.sub)[0]))
       error_message = "SMT tenant host collides with a reserved name; rename the project."
+    }
+    # Tenant-vs-tenant collisions (Finding 3): every sub is unique across API and Studio hosts, so
+    # `Demo`/`demo`, and an API host equal to another tenant's Studio host, fail the plan.
+    precondition {
+      condition = (
+        length(distinct([for h in values(local.smt_hosts) : lower(h.sub)])) == length(local.smt_hosts)
+      )
+      error_message = "Two SMT tenant hosts share a subdomain; rename one of the projects (Finding 3)."
     }
   }
 }
