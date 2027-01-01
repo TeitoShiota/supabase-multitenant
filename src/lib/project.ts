@@ -10,6 +10,7 @@ import { studioNameEnv } from './studio-names'
 import { planEnvWrite } from './env-update'
 import { platformSmtpEnv, smtpMigration } from './platform-smtp'
 import { mergeEnvFile } from './env-file'
+import { withKeyedLock } from './keyed-lock'
 import { removeProjectTraefikConfig } from './traefik'
 import { getCoreBasePath, getProjectsBasePath } from './paths'
 import { composeEnv } from './compose-env'
@@ -575,6 +576,16 @@ export async function updateProjectEnvVars(
   envVars: Record<string, string>,
   options: { removeMissing?: boolean } = {}
 ) {
+  // One write at a time per project: the database upserts and the `.env` merge are one step, so two
+  // pipeline jobs cannot leave a file that differs from the database.
+  return withKeyedLock(`project-env:${projectId}`, () => updateProjectEnvVarsUnlocked(projectId, envVars, options))
+}
+
+async function updateProjectEnvVarsUnlocked(
+  projectId: string,
+  envVars: Record<string, string>,
+  options: { removeMissing?: boolean }
+) {
   try {
     const project = await prisma.project.findUnique({
       where: { id: projectId },
@@ -641,6 +652,16 @@ export async function updateFunctionSecrets(
   projectId: string,
   secrets: Record<string, string>,
   options: { removeMissing?: boolean } = {}
+) {
+  // Upsert, read back and write the file as one step per project: a merge that wrote the file from
+  // a read taken before another merge finished would leave that merge's keys out of it.
+  return withKeyedLock(`project-fn-secrets:${projectId}`, () => updateFunctionSecretsUnlocked(projectId, secrets, options))
+}
+
+async function updateFunctionSecretsUnlocked(
+  projectId: string,
+  secrets: Record<string, string>,
+  options: { removeMissing?: boolean }
 ) {
   const removeMissing = options.removeMissing ?? true
   try {
