@@ -38,7 +38,7 @@ export default async function AccountPage() {
   return (
     <div className="min-h-screen bg-background">
       <AppTopbar
-        crumbs={[{ label: 'Account' }]}
+        crumbs={[{ label: 'Organizations', href: '/organizations' }, { label: 'Account' }]}
         user={{ email: record.email, name: record.name, role: record.role }}
       />
       <main className="mx-auto w-full max-w-3xl px-6 py-10">
