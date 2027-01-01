@@ -17,7 +17,7 @@ export async function GET(request: Request) {
   try {
     const actor = await requirePlatformAccess(request, 'read')
     const tokens = await prisma.apiToken.findMany({
-      where: { createdById: actor.userId },
+      where: { createdById: actor.userId, projectId: null },
       orderBy: { createdAt: 'desc' },
       select: {
         id: true, name: true, prefix: true, scope: true,

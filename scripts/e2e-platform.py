@@ -294,6 +294,37 @@ def main() -> int:
             code, _out = ext_psql('postgres')
             record('external endpoint: no tenant in the user name is refused', code != 0)
 
+        # 5c. project API tokens (ADR-0006): a pipeline credential that reaches one project's functions
+        # and variables and nothing else. Minted by the organization's owner (the token's own account).
+        status, body = call(args.panel, 'POST', f'/api/projects/{project_id}/tokens', token,
+                            {'name': 'e2e pipeline', 'scope': 'write', 'expiresInDays': 1})
+        ptok = body.get('token') if status == 201 and isinstance(body, dict) else None
+        ptok_id = (body.get('record') or {}).get('id') if ptok else None
+        record('mints a project API token (scope write)', bool(ptok), f'HTTP {status}')
+        if ptok:
+            status, _ = call(args.panel, 'POST', f'/api/projects/{project_id}/functions', ptok,
+                             {'name': 'e2e-hello', 'source': 'Deno.serve(() => new Response("ok"))'})
+            record('the project token deploys an edge function', status in (200, 201), f'HTTP {status}')
+            status, body = call(args.panel, 'GET', f'/api/projects/{project_id}/functions', ptok)
+            names = [f.get('name') for f in (body.get('functions') or [])] if status == 200 and isinstance(body, dict) else []
+            record('the project token lists it', 'e2e-hello' in names, f'HTTP {status}')
+            status, _ = call(args.panel, 'GET', f'/api/projects/{project_id}/functions/env', ptok)
+            record('the project token reads the function secrets', status == 200, f'HTTP {status}')
+            for label, path in (('reads the database credentials', f'/api/projects/{project_id}/credentials'),
+                                ('runs SQL', f'/api/projects/{project_id}/sql'),
+                                ('lists platform organizations', '/api/platform/organizations'),
+                                ('mints another token', f'/api/projects/{project_id}/tokens')):
+                status, _ = call(args.panel, 'POST' if path.endswith(('/sql', '/tokens')) else 'GET', path, ptok,
+                                 {'query': 'select 1'} if path.endswith('/sql') else
+                                 ({'name': 'x', 'scope': 'read'} if path.endswith('/tokens') else None))
+                record(f'the project token cannot {label}', status in (401, 403), f'HTTP {status}')
+            status, _ = call(args.panel, 'DELETE', f'/api/projects/{project_id}/functions/e2e-hello', ptok)
+            record('the project token deletes the function again', status == 200, f'HTTP {status}')
+            status, _ = call(args.panel, 'DELETE', f'/api/projects/{project_id}/tokens/{ptok_id}', token)
+            record('the owner revokes the project token', status == 200, f'HTTP {status}')
+            status, _ = call(args.panel, 'GET', f'/api/projects/{project_id}/functions', ptok)
+            record('a revoked project token is refused', status == 403, f'HTTP {status}')
+
         # 6. API keys on the data plane: anon for reading, service_role for privileged work
         # The schema cache reload is asynchronous, so give it a moment before asserting.
         for _ in range(10):

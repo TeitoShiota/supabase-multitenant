@@ -56,9 +56,10 @@ session cookie.
 
 **Managing tokens.** `POST|GET /api/projects/<id>/tokens` and `DELETE /api/projects/<id>/tokens/<tokenId>`,
 all gated by `project:update` in the project's organization (administrators and owners). The caller
-is a panel session, or a platform API token acting as its creator: in both cases the organization
-rights are those the **person** holds in that project's organization, not platform authority, so a
-system administrator who is in no organization cannot mint. A project token cannot mint, list or
+is a panel session, or a platform API token acting as its creator. A platform token already requires
+its creator to be a system administrator; on top of that the creator must hold `project:update` in
+this project's organization as a **person**, so platform authority alone is not enough and a system
+administrator who is in no organization cannot mint. A project token cannot mint, list or
 revoke tokens (no self-renewing credentials). Minting needs the caller to hold every permission of
 the requested scope. Expiry is mandatory (default 90 days, at most 365), the name is 1-80 printable
 characters, unknown body fields are refused, and a project holds at most 50 live tokens. Revoking

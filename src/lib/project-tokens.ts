@@ -10,7 +10,6 @@ import {
   scopeSatisfies,
 } from './api-tokens'
 import { forbidden, loadOrgAccess, requireProjectPermission, type OrgAccess } from './access'
-import { notFound, unauthorized } from './api-auth'
 import { prisma } from './db'
 import { ORG_PERMISSIONS, hasPermission, type Permission } from './authz'
 
@@ -30,6 +29,10 @@ import { ORG_PERMISSIONS, hasPermission, type Permission } from './authz'
  *     token is never stronger than its creator and dies with the creator's role, membership or
  *     account.
  */
+
+// Same bodies as api-auth's helpers; built here so this module does not load the session stack.
+const unauthorized = () => NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+const notFound = (what = 'Project') => NextResponse.json({ error: `${what} not found` }, { status: 404 })
 
 export const PROJECT_TOKEN_SCOPES = ['read', 'write'] as const
 export type ProjectTokenScope = (typeof PROJECT_TOKEN_SCOPES)[number]

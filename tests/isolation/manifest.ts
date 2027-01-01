@@ -54,6 +54,12 @@ export interface Entry {
   allowLeak?: (victim: Tenant) => string[]
   /** Open hole found by this suite: the matching test is `it.fails` until the route is fixed. */
   knownGap?: string
+  /**
+   * The route also takes a project API token (ADR-0006) of this scope or stronger. The suite then
+   * attacks it with the victim's weaker and revoked tokens; every other tenant route is attacked with
+   * the victim's own write token, which must be refused there.
+   */
+  projectToken?: 'read' | 'write'
 }
 
 const T = (t: Tenant) => ({ id: t.project.id })
@@ -130,14 +136,14 @@ export const manifest: Record<string, Entry> = {
   'DELETE api/projects/[id]/domain': { kind: 'tenant', guard: 'project:update', calls: projectCalls(() => ({ body: { which: 'api' } })) },
   'GET api/projects/[id]/domain': { kind: 'tenant', guard: 'project:read', calls: projectCalls(() => ({})) },
   'PUT api/projects/[id]/domain': { kind: 'tenant', guard: 'project:update', calls: projectCalls(() => ({ body: { domain: 'evil.example.test' } })) },
-  'GET api/projects/[id]/env': { kind: 'tenant', guard: 'env:read', calls: projectCalls(() => ({})) },
-  'POST api/projects/[id]/env': { kind: 'tenant', guard: 'env:write', calls: projectCalls(() => ({ body: { key: 'JWT_SECRET', value: 'pwned', vars: { JWT_SECRET: 'pwned' } } })) },
-  'GET api/projects/[id]/functions': { kind: 'tenant', guard: 'project:read', calls: projectCalls(() => ({})) },
-  'POST api/projects/[id]/functions': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({ body: { name: 'evil', source: 'Deno.serve(()=>new Response("x"))' } })) },
-  'DELETE api/projects/[id]/functions/[name]': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({ params: { name: 'hello' } })) },
-  'GET api/projects/[id]/functions/[name]': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({ params: { name: 'hello' } })) },
-  'GET api/projects/[id]/functions/env': { kind: 'tenant', guard: 'env:read', calls: projectCalls(() => ({})) },
-  'POST api/projects/[id]/functions/env': { kind: 'tenant', guard: 'env:write', calls: projectCalls(() => ({ body: { key: 'K', value: 'v' } })) },
+  'GET api/projects/[id]/env': { kind: 'tenant', guard: 'env:read', projectToken: 'write', calls: projectCalls(() => ({})) },
+  'POST api/projects/[id]/env': { kind: 'tenant', guard: 'env:write', projectToken: 'write', calls: projectCalls(() => ({ body: { key: 'JWT_SECRET', value: 'pwned', vars: { JWT_SECRET: 'pwned' } } })) },
+  'GET api/projects/[id]/functions': { kind: 'tenant', guard: 'project:read', projectToken: 'read', calls: projectCalls(() => ({})) },
+  'POST api/projects/[id]/functions': { kind: 'tenant', guard: 'project:deploy', projectToken: 'write', calls: projectCalls(() => ({ body: { name: 'evil', source: 'Deno.serve(()=>new Response("x"))' } })) },
+  'DELETE api/projects/[id]/functions/[name]': { kind: 'tenant', guard: 'project:deploy', projectToken: 'write', calls: projectCalls(() => ({ params: { name: 'hello' } })) },
+  'GET api/projects/[id]/functions/[name]': { kind: 'tenant', guard: 'project:deploy', projectToken: 'write', calls: projectCalls(() => ({ params: { name: 'hello' } })) },
+  'GET api/projects/[id]/functions/env': { kind: 'tenant', guard: 'env:read', projectToken: 'write', calls: projectCalls(() => ({})) },
+  'POST api/projects/[id]/functions/env': { kind: 'tenant', guard: 'env:write', projectToken: 'write', calls: projectCalls(() => ({ body: { key: 'K', value: 'v' } })) },
   'POST api/projects/[id]/keys/rotate': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({ body: {} })) },
   'GET api/projects/[id]/logs': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({ query: 'service=db' })) },
   'POST api/projects/[id]/pause': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({})) },
@@ -148,6 +154,10 @@ export const manifest: Record<string, Entry> = {
   'POST api/projects/[id]/services': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({ body: { groups: ['storage'] } })) },
   'POST api/projects/[id]/sql': { kind: 'tenant', guard: 'platform admin (token or session)', calls: projectCalls(() => ({ body: { query: 'select 1' } })) },
   'GET api/projects/[id]/storage/buckets': { kind: 'tenant', guard: 'project:read', calls: projectCalls(() => ({})) },
+  // Project API tokens (ADR-0006): minted and revoked by a person holding project:update, never by a project token.
+  'GET api/projects/[id]/tokens': { kind: 'tenant', guard: 'project:update', calls: projectCalls(() => ({})) },
+  'POST api/projects/[id]/tokens': { kind: 'tenant', guard: 'project:update', calls: projectCalls(() => ({ body: { name: 'evil', scope: 'write' } })) },
+  'DELETE api/projects/[id]/tokens/[tokenId]': { kind: 'tenant', guard: 'project:update', calls: projectCalls((v) => ({ params: { tokenId: v.projectTokens.writeId } })) },
   'POST api/projects/[id]/storage/buckets': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({ body: { name: 'evil' } })) },
   'GET api/projects/[id]/storage/objects': { kind: 'tenant', guard: 'project:read', calls: projectCalls(() => ({ query: 'bucket=x' })) },
   'POST api/projects/[id]/storage/objects': { kind: 'tenant', guard: 'project:deploy', calls: projectCalls(() => ({ body: { bucket: 'x', path: 'a' } })) },

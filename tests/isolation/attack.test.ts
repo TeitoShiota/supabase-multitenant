@@ -100,6 +100,25 @@ function attackersFor(entry: Entry, victim: Tenant, own: Tenant, world: World): 
     }
     // Whoever is entitled, once the account is switched off, is no one.
     out.push({ name: 'entitled org admin, account disabled', as: victim.disabledMember, hasOwn: false })
+
+    // Project API tokens (ADR-0006). Another tenant's token must reach nothing of the victim, on any
+    // tenant route, with or without a valid session beside it; the victim's own token only reaches
+    // the routes that take one, and only with the scope they need.
+    out.push({ name: "token: the other tenant's project token (write)", as: null, headers: bearer(own.projectTokens.write), hasOwn: false })
+    out.push({ name: "token: the other tenant's project token, beside the other tenant's owner session", as: own.users.owner, headers: bearer(own.projectTokens.write), hasOwn: true })
+    // Only where the token decides (a route that takes one, or a platform guard): on a session-only
+    // route the entitled owner's session is, correctly, all that counts and the bearer is ignored.
+    if (entry.projectToken || scope) {
+      out.push({ name: "token: the other tenant's project token, beside the victim's owner session", as: victim.users.owner, headers: bearer(own.projectTokens.write), hasOwn: false })
+    }
+    if (!entry.projectToken) {
+      out.push({ name: "token: the victim's own project token (this route does not take one)", as: null, headers: bearer(victim.projectTokens.write), hasOwn: false })
+    } else {
+      out.push({ name: "token: the victim's own project token, revoked", as: null, headers: bearer(victim.projectTokens.revoked), hasOwn: false })
+      if (entry.projectToken === 'write') {
+        out.push({ name: "token: the victim's own project token, read scope", as: null, headers: bearer(victim.projectTokens.read), hasOwn: false })
+      }
+    }
   }
 
   if (entry.kind === 'platform-wide') {
