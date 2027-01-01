@@ -168,8 +168,9 @@ def main() -> int:
         status, body = call(args.panel, 'POST', '/api/platform/projects', token,
                             {'name': project_name, 'organizationId': org_id,
                              # Storage is enabled so the object round-trip below tests the file
-                             # backend for real (#163); a slim project has no storage service.
-                             'enabledServices': ['storage']})
+                             # backend for real (#163); a slim project has no storage service. Functions is enabled for
+                             # the edge-function secrets of step 5c (a slim project has no functions service).
+                             'enabledServices': ['storage', 'functions']})
         ok = status == 201 and isinstance(body, dict) and body.get('project', {}).get('id')
         record('creates a project inside that organization', bool(ok), f'HTTP {status}')
         if not ok:
@@ -318,6 +319,23 @@ def main() -> int:
                                  {'query': 'select 1'} if path.endswith('/sql') else
                                  ({'name': 'x', 'scope': 'read'} if path.endswith('/tokens') else None))
                 record(f'the project token cannot {label}', status in (401, 403), f'HTTP {status}')
+            # A token write merges: one variable set, every other one (and the keys) still there.
+            status, body = call(args.panel, 'GET', f'/api/projects/{project_id}/env', ptok)
+            before = body.get('envVars') if status == 200 and isinstance(body, dict) else None
+            record('the project token reads the project variables', isinstance(before, dict) and 'JWT_SECRET' in before,
+                   f'HTTP {status}')
+            status, _ = call(args.panel, 'POST', f'/api/projects/{project_id}/env', ptok, {'E2E_TOKEN_FLAG': '1'})
+            record('the project token sets one variable', status == 200, f'HTTP {status}')
+            status, body = call(args.panel, 'GET', f'/api/projects/{project_id}/env', ptok)
+            after = body.get('envVars') if status == 200 and isinstance(body, dict) else None
+            kept = isinstance(before, dict) and isinstance(after, dict) and all(after.get(k) == v for k, v in before.items())
+            record('the token write kept every other variable (merge, not replace)',
+                   kept and isinstance(after, dict) and after.get('E2E_TOKEN_FLAG') == '1',
+                   f'{len(before or {})} before, {len(after or {})} after')
+            status, _ = call(args.panel, 'POST', f'/api/projects/{project_id}/env', ptok, {'E2E_BAD': 'first\nsecond'})
+            record('a value with a line break is refused', status == 400, f'HTTP {status}')
+            status, body = call(args.panel, 'POST', f'/api/projects/{project_id}/functions/env', ptok, {'E2E_FN_SECRET': 'x'})
+            record('the project token sets one function secret', status == 200, f'HTTP {status}')
             status, _ = call(args.panel, 'DELETE', f'/api/projects/{project_id}/functions/e2e-hello', ptok)
             record('the project token deletes the function again', status == 200, f'HTTP {status}')
             status, _ = call(args.panel, 'DELETE', f'/api/projects/{project_id}/tokens/{ptok_id}', token)
