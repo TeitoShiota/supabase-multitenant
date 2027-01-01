@@ -194,3 +194,26 @@ describe('error page', () => {
     expect(html).not.toContain('æøå')
   })
 })
+
+describe('global error page', () => {
+  const secret = 'PrismaClientKnownRequestError: relation "Project" at /srv/app/db.ts:42 password=hunter2'
+
+  it('has its own html and body, links back and shows neither the message nor the digest', async () => {
+    const { default: GlobalError } = await import('@/app/global-error')
+    const error = Object.assign(new Error(secret), { digest: '734978492' })
+    const html = renderToStaticMarkup(React.createElement(GlobalError as React.ComponentType<{ error: Error }>, { error }))
+    expect(html.startsWith('<html')).toBe(true)
+    expect(html).toContain('<body')
+    expect(link(html, '/organizations', 'Back to Organizations')).toBe(true)
+    expect(link(html, '/', 'Home')).toBe(true)
+    expect(html).toContain('Try again')
+    for (const leak of ['hunter2', 'Prisma', 'db.ts', '734978492']) expect(html).not.toContain(leak)
+  })
+
+  it('never reads the error prop and is a client component', async () => {
+    const { readFileSync } = await import('node:fs')
+    const src = readFileSync('src/app/global-error.tsx', 'utf8')
+    expect(/^['"]use client['"]/.test(src.trimStart())).toBe(true)
+    expect(/error\.(message|stack|digest)/.test(src)).toBe(false)
+  })
+})

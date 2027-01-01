@@ -279,6 +279,7 @@ describe('navigation: a missing page or a failing page is not a dead end either'
   for (const [name, what] of [
     ['not-found', 'a missing page'],
     ['error', 'a server error'],
+    ['global-error', 'a failing root layout'],
   ] as const) {
     it(`has a ${name} page for ${what} that links back into the panel`, () => {
       const file = fallbackFile(name)
