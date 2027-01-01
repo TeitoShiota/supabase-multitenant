@@ -631,12 +631,18 @@ export async function updateProjectEnvVars(
 /**
  * Replace a project's edge-function secrets.
  *
- * `secrets` is the full desired set: rows not present are removed. Writes the
+ * `secrets` is the full desired set: rows not present are removed. With `removeMissing: false`
+ * (a pipeline token) it only sets the keys it names and leaves the others alone. Writes the
  * per-project docker/.env.functions the edge-runtime reads via env_file, and
  * backfills that env_file entry into the compose for projects created before this
  * feature. Secrets take effect on the next deploy.
  */
-export async function updateFunctionSecrets(projectId: string, secrets: Record<string, string>) {
+export async function updateFunctionSecrets(
+  projectId: string,
+  secrets: Record<string, string>,
+  options: { removeMissing?: boolean } = {}
+) {
+  const removeMissing = options.removeMissing ?? true
   try {
     validateFunctionSecrets(secrets)
 
@@ -648,10 +654,12 @@ export async function updateFunctionSecrets(projectId: string, secrets: Record<s
     const keys = Object.keys(secrets)
 
     // Full-replace: drop removed keys, then upsert the rest. When nothing is
-    // submitted, drop everything for the project.
-    await prisma.projectFunctionSecret.deleteMany({
-      where: keys.length ? { projectId, key: { notIn: keys } } : { projectId },
-    })
+    // submitted, drop everything for the project. A merge never removes.
+    if (removeMissing) {
+      await prisma.projectFunctionSecret.deleteMany({
+        where: keys.length ? { projectId, key: { notIn: keys } } : { projectId },
+      })
+    }
     for (const [key, value] of Object.entries(secrets)) {
       await prisma.projectFunctionSecret.upsert({
         where: { projectId_key: { projectId, key } },
@@ -662,7 +670,13 @@ export async function updateFunctionSecrets(projectId: string, secrets: Record<s
 
     // Write the secrets file the edge-runtime loads.
     const dockerDir = path.join(getProjectsBasePath(), project.slug, 'docker')
-    await writeSecretFile(path.join(dockerDir, FUNCTIONS_ENV_FILE), serializeEnvFile(secrets))
+    // A merge writes the whole stored set, not only the keys it named.
+    let fileSecrets = secrets
+    if (!removeMissing) {
+      const rows = await prisma.projectFunctionSecret.findMany({ where: { projectId } })
+      fileSecrets = Object.fromEntries(rows.map((row) => [row.key, row.value]))
+    }
+    await writeSecretFile(path.join(dockerDir, FUNCTIONS_ENV_FILE), serializeEnvFile(fileSecrets))
 
     // Backfill the env_file wiring for stacks generated before this feature.
     const composeFile = path.join(dockerDir, 'docker-compose.yml')

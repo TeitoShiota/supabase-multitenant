@@ -59,7 +59,8 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       throw error
     }
 
-    const result = await updateFunctionSecrets(id, secrets)
+    // A session saves the full set; a pipeline token only sets what it names (ADR-0006).
+    const result = await updateFunctionSecrets(id, secrets, { removeMissing: !auth.tokenId })
 
     if (!result.success) {
       return NextResponse.json({ error: result.error }, { status: 500 })

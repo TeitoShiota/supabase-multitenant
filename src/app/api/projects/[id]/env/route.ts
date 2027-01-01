@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { updateProjectEnvVars } from '@/lib/project'
+import { validateEnvBody } from '@/lib/env-update'
 import { prisma } from '@/lib/db'
 import { recordAudit } from '@/lib/access'
 import { requireProjectAccess, viaToken } from '@/lib/project-tokens'
@@ -50,15 +51,15 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
 
     const envVars = await request.json()
 
-    if (!envVars || typeof envVars !== 'object') {
-      return NextResponse.json(
-        { error: 'Invalid environment variables' },
-        { status: 400 }
-      )
+    const invalid = validateEnvBody(envVars)
+    if (invalid) {
+      return NextResponse.json({ error: invalid }, { status: 400 })
     }
 
-    // The editor sends the full set it loaded, so a missing key is a deliberate removal.
-    const result = await updateProjectEnvVars(id, envVars, { removeMissing: true })
+    // The panel editor sends the full set it loaded, so for a session a missing key is a
+    // deliberate removal. A pipeline names only what it sets: a token write merges and never
+    // removes (ADR-0006), so one CI variable cannot wipe the project's keys.
+    const result = await updateProjectEnvVars(id, envVars, { removeMissing: !auth.tokenId })
 
     if (!result.success) {
       return NextResponse.json(
