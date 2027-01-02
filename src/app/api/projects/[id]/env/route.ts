@@ -62,10 +62,9 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     const result = await updateProjectEnvVars(id, envVars, { removeMissing: !auth.tokenId })
 
     if (!result.success) {
-      return NextResponse.json(
-        { error: result.error },
-        { status: 500 }
-      )
+      // The detail (a path under DATA_PATH, a database host) went to the server log in the writer;
+      // a machine caller gets a fixed text.
+      return NextResponse.json({ error: 'Could not write the project variables' }, { status: 500 })
     }
 
     await recordAudit({

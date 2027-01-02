@@ -63,7 +63,8 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
     const result = await updateFunctionSecrets(id, secrets, { removeMissing: !auth.tokenId })
 
     if (!result.success) {
-      return NextResponse.json({ error: result.error }, { status: 500 })
+      // The detail went to the server log in the writer; a machine caller gets a fixed text.
+      return NextResponse.json({ error: 'Could not write the function secrets' }, { status: 500 })
     }
 
     await recordAudit({

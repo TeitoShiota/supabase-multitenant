@@ -2,6 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { mergeEnvFile } from './env-file'
+import { withProjectEnvLock } from './keyed-lock'
 import { getProjectsBasePath } from './paths'
 
 /**
@@ -36,6 +37,14 @@ export type BackfillStorageEnvResult = {
   failed: Array<{ file: string; error: string }>
 }
 
+/**
+ * Called for each project that runs storage, inside the project's variable owner and after its `.env`
+ * was repaired, with the storage values the file holds. The caller mirrors them into the database
+ * here, so the file and the records are one step and a token write of the same key cannot land
+ * between them.
+ */
+export type StorageEnvMirror = (slug: string, fileValues: Record<string, string>) => Promise<void>
+
 const STORAGE_IMAGE = 'supabase/storage-api'
 
 /**
@@ -49,7 +58,10 @@ const STORAGE_IMAGE = 'supabase/storage-api'
  * The value takes effect when the project's stack is next recreated; the panel does not restart
  * tenant containers from this pass.
  */
-export async function backfillStorageEnv(slugs: string[]): Promise<BackfillStorageEnvResult> {
+export async function backfillStorageEnv(
+  slugs: string[],
+  mirror?: StorageEnvMirror
+): Promise<BackfillStorageEnvResult> {
   const base = getProjectsBasePath()
   const result: BackfillStorageEnvResult = { checked: 0, written: 0, projects: [], failed: [] }
 
@@ -69,23 +81,34 @@ export async function backfillStorageEnv(slugs: string[]): Promise<BackfillStora
     result.projects.push(slug)
 
     try {
-      let existing = ''
-      try {
-        existing = await fs.readFile(envFile, 'utf8')
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      }
+      // Read, decide, merge and mirror as one step under the project's variable owner: a value a
+      // pipeline token sets meanwhile is seen by the read, or written after this step, never lost.
+      const wrote = await withProjectEnvLock(slug, async () => {
+        let existing = ''
+        try {
+          existing = await fs.readFile(envFile, 'utf8')
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
 
-      // Only fill keys the file is missing or has empty. A configured bucket is never replaced.
-      const missing: Record<string, string> = {}
-      for (const [key, value] of Object.entries(storageEnvVars(slug))) {
-        const current = new RegExp(`^${key}=(.*)$`, 'm').exec(existing)?.[1]?.trim()
-        if (!current) missing[key] = value
-      }
-      if (Object.keys(missing).length === 0) continue
-
-      await mergeEnvFile(envFile, missing)
-      result.written++
+        // Only fill keys the file is missing or has empty. A configured bucket is never replaced.
+        const missing: Record<string, string> = {}
+        for (const [key, value] of Object.entries(storageEnvVars(slug))) {
+          const current = new RegExp(`^${key}=(.*)$`, 'm').exec(existing)?.[1]?.trim()
+          if (!current) missing[key] = value
+        }
+        const merged = Object.keys(missing).length > 0
+        if (merged) await mergeEnvFile(envFile, missing)
+        if (mirror) {
+          const fileValues: Record<string, string> = {}
+          for (const key of Object.keys(storageEnvVars(slug))) {
+            fileValues[key] = missing[key] ?? new RegExp(`^${key}=(.*)$`, 'm').exec(existing)?.[1]?.trim() ?? ''
+          }
+          await mirror(slug, fileValues)
+        }
+        return merged
+      })
+      if (wrote) result.written++
     } catch (error) {
       result.failed.push({
         file: envFile,

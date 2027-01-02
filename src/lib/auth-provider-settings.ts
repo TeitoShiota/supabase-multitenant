@@ -23,7 +23,8 @@ import {
 } from '@/lib/auth-providers'
 import { effectiveServiceEnv } from '@/lib/compose-config'
 import { prisma } from '@/lib/db'
-import { mergeEnvFile } from '@/lib/env-file'
+import { mergeEnvFile, undoEnvMerge } from '@/lib/env-file'
+import { holdProjectEnvLock } from '@/lib/keyed-lock'
 import {
   assertDistinctProjectFiles,
   isInsideDir,
@@ -311,18 +312,26 @@ async function applyProvider(
       }
     }
   }
+  // The `.env` merge and the records are one step under the project's variable owner, so a pipeline
+  // token writing a variable at the same time cannot leave the file and the records disagreeing. The
+  // undo in `failed` runs inside it too. Held only for these two writes, never across the recreate.
+  const releaseEnv = await holdProjectEnvLock(found.slug)
   try {
-    markWritten()
-    envMerge = await mergeEnvFile(envPath, entries)
-  } catch (err) {
-    return failed('.env', err)
-  }
+    try {
+      markWritten()
+      envMerge = await mergeEnvFile(envPath, entries)
+    } catch (err) {
+      return failed('.env', err)
+    }
 
-  // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
-  try {
-    await writeRecords(projectId, entries)
-  } catch (err) {
-    return failed('settings record', err)
+    // The database is the panel's record; the file is what Docker reads. Both, so they cannot drift.
+    try {
+      await writeRecords(projectId, entries)
+    } catch (err) {
+      return failed('settings record', err)
+    }
+  } finally {
+    releaseEnv()
   }
 
   // Only the auth container is recreated; the database and the API stay up.
@@ -368,27 +377,16 @@ async function writeRecords(projectId: string, entries: Record<string, string | 
 /**
  * Undo a `mergeEnvFile` of this save. If nobody touched `.env` since the merge, put the file back
  * byte for byte. Otherwise (a key rotation landed meanwhile) put back only the keys this save
- * wrote, into the current file. A read that fails throws: it is not "the file is gone".
+ * wrote, into the current file. A read that fails throws: it is not "the file is gone". The read,
+ * the comparison and the write are one step inside the file's queue (`undoEnvMerge`), so a merge by
+ * another writer cannot land between them and be erased.
  */
 async function undoEnvKeys(
   envPath: string,
   merge: { before: string | null; after: string },
   keys: string[]
 ): Promise<void> {
-  const current = await readOptional(envPath)
-  if (current === null) return
-  if (current === merge.after) {
-    if (merge.before === null) await fs.rm(envPath, { force: true })
-    else await writeSecretFile(envPath, merge.before)
-    return
-  }
-  const lines = (merge.before ?? '').split('\n')
-  const back: Record<string, string | null> = {}
-  for (const k of keys) {
-    const line = lines.find((l) => l.startsWith(`${k}=`))
-    back[k] = line === undefined ? null : line.slice(k.length + 1)
-  }
-  await mergeEnvFile(envPath, back)
+  await undoEnvMerge(envPath, merge, keys)
 }
 
 /**
@@ -543,7 +541,18 @@ export function saveMfa(projectId: string, body: unknown): Promise<SaveMfaResult
     const first = await projectEnv(projectId)
     if (!first) return { ok: false, error: 'No such project', status: 404 } as const
     const dockerDir = path.join(getProjectsBasePath(), first.slug, 'docker')
-    return inLifecycle(dockerDir, (markWritten) => applyMfa(projectId, body, dockerDir, markWritten))
+    return inLifecycle(dockerDir, async (markWritten) => {
+      // The lifecycle slot first, then the variable owner. The owner is held from before the `.env`
+      // merge until the records are written (released before auth is recreated): the post-condition
+      // check below reads `.env` between the two, and a token write of an MFA key in that gap would
+      // make the save judge, and undo, a file it did not write.
+      const env = { release: await holdProjectEnvLock(first.slug) }
+      try {
+        return await applyMfa(projectId, body, dockerDir, markWritten, env)
+      } finally {
+        env.release()
+      }
+    })
   })
 }
 
@@ -551,7 +560,8 @@ async function applyMfa(
   projectId: string,
   body: unknown,
   dockerDir: string,
-  markWritten: () => void
+  markWritten: () => void,
+  env: { release: () => void }
 ): Promise<SaveMfaResult> {
   {
     // Read again inside the project's lifecycle slot: a pause queued ahead of this save has run by now.
@@ -762,6 +772,8 @@ async function applyMfa(
       } as const
     }
 
+    // The files and records are written: the variable owner is not needed for the recreate.
+    env.release()
     const recreated = await recreateAuth(dockerDir)
     if (!Array.isArray(recreated)) return recreated
     return { ok: true, mfa: got, recreated } as const

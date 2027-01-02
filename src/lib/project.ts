@@ -10,7 +10,7 @@ import { studioNameEnv } from './studio-names'
 import { planEnvWrite } from './env-update'
 import { platformSmtpEnv, smtpMigration } from './platform-smtp'
 import { mergeEnvFile } from './env-file'
-import { withKeyedLock } from './keyed-lock'
+import { withKeyedLock, withProjectEnvLock } from './keyed-lock'
 import { removeProjectTraefikConfig } from './traefik'
 import { getCoreBasePath, getProjectsBasePath } from './paths'
 import { composeEnv } from './compose-env'
@@ -576,9 +576,19 @@ export async function updateProjectEnvVars(
   envVars: Record<string, string>,
   options: { removeMissing?: boolean } = {}
 ) {
-  // One write at a time per project: the database upserts and the `.env` merge are one step, so two
-  // pipeline jobs cannot leave a file that differs from the database.
-  return withKeyedLock(`project-env:${projectId}`, () => updateProjectEnvVarsUnlocked(projectId, envVars, options))
+  // One write at a time per project, shared with every other writer of the project's `.env` and
+  // variable rows (withProjectEnvLock): the database upserts and the `.env` merge are one step, so a
+  // pipeline job and a provider save cannot leave a file that differs from the database.
+  let slug: string
+  try {
+    const project = await prisma.project.findUnique({ where: { id: projectId }, select: { slug: true } })
+    if (!project) throw new Error('Project not found')
+    slug = project.slug
+  } catch (error) {
+    console.error('Failed to update project env vars:', error)
+    return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
+  }
+  return withProjectEnvLock(slug, () => updateProjectEnvVarsUnlocked(projectId, envVars, options))
 }
 
 async function updateProjectEnvVarsUnlocked(
@@ -714,6 +724,42 @@ async function updateFunctionSecretsUnlocked(
   }
 }
 
+/**
+ * Point a project that is still on the fake mailer at the platform's SMTP account. Returns whether it
+ * changed anything. The decision (read of `.env`), the file merge and the records are one step under
+ * the project's variable owner, so a variable written meanwhile is neither overwritten nor missed.
+ */
+export async function migrateProjectSmtp(project: { id: string; slug: string }): Promise<boolean> {
+  return withProjectEnvLock(project.slug, async () => {
+    const envPath = path.join(getProjectsBasePath(), project.slug, 'docker', '.env')
+    const current = /^SMTP_HOST=(.*)$/m.exec(await fs.readFile(envPath, 'utf8'))?.[1]?.trim()
+    const migration = smtpMigration(current, platformSmtpEnv())
+    if (!migration) return false
+    await mergeEnvFile(envPath, migration)
+    for (const [key, value] of Object.entries(migration)) {
+      await prisma.projectEnvVar.upsert({
+        where: { projectId_key: { projectId: project.id, key } },
+        update: { value },
+        create: { projectId: project.id, key, value },
+      })
+    }
+    return true
+  })
+}
+
+/** Record that the New Project security choices were applied: the `.env` line and the record. */
+export async function markSecurityApplied(project: { id: string; slug: string }): Promise<void> {
+  await withProjectEnvLock(project.slug, async () => {
+    await mergeEnvFile(path.join(getProjectsBasePath(), project.slug, 'docker', '.env'), {
+      [SECURITY_PENDING_KEY]: 'false',
+    })
+    await prisma.projectEnvVar.updateMany({
+      where: { projectId: project.id, key: SECURITY_PENDING_KEY },
+      data: { value: 'false' },
+    })
+  })
+}
+
 export async function deployProject(projectId: string) {
   try {
     const project = await prisma.project.findUnique({
@@ -728,18 +774,7 @@ export async function deployProject(projectId: string) {
 
     // A project still on the fake mailer picks up the platform's real SMTP on redeploy.
     try {
-      const envPath = path.join(projectDir, '.env')
-      const current = /^SMTP_HOST=(.*)$/m.exec(await fs.readFile(envPath, 'utf8'))?.[1]?.trim()
-      const migration = smtpMigration(current, platformSmtpEnv())
-      if (migration) {
-        await mergeEnvFile(envPath, migration)
-        for (const [key, value] of Object.entries(migration)) {
-          await prisma.projectEnvVar.upsert({
-            where: { projectId_key: { projectId: project.id, key } },
-            update: { value },
-            create: { projectId: project.id, key, value },
-          })
-        }
+      if (await migrateProjectSmtp({ id: project.id, slug: project.slug })) {
         console.log(`Project ${project.slug}: now sends mail through the platform SMTP`)
       }
     } catch (smtpError) {
@@ -828,11 +863,7 @@ export async function deployProject(projectId: string) {
 
     // Before the project is reachable through the gateway: the New Project security choices.
     if (await applySecuritySettings(project.slug, await projectEnvMap(project.slug))) {
-      await mergeEnvFile(path.join(projectDir, '.env'), { [SECURITY_PENDING_KEY]: 'false' })
-      await prisma.projectEnvVar.updateMany({
-        where: { projectId: project.id, key: SECURITY_PENDING_KEY },
-        data: { value: 'false' },
-      })
+      await markSecurityApplied({ id: project.id, slug: project.slug })
     }
 
     // Update project status

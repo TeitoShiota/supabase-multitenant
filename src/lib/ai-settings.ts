@@ -12,6 +12,7 @@ import {
 import { ensureStudioAiEnv } from '@/lib/compose'
 import { prisma } from '@/lib/db'
 import { mergeEnvFile } from '@/lib/env-file'
+import { withProjectEnvLock } from '@/lib/keyed-lock'
 import { getProjectsBasePath } from '@/lib/paths'
 import { recreateServices } from '@/lib/service-groups'
 
@@ -181,21 +182,23 @@ async function applyToStudio(
   }
 
   // The database is the panel's record of the project's variables; the file is what Docker reads.
-  // Both are written so the two cannot drift, whichever one a later code path reads.
-  for (const [key, value] of Object.entries(entries)) {
-    if (value === null) {
-      await prisma.projectEnvVar.deleteMany({ where: { projectId, key } })
-      continue
-    }
-    await prisma.projectEnvVar.upsert({
-      where: { projectId_key: { projectId, key } },
-      update: { value },
-      create: { projectId, key, value },
-    })
-  }
-
+  // Both are written so the two cannot drift, whichever one a later code path reads, and as one step
+  // under the project's variable owner so a pipeline token writing the same key cannot interleave.
   const dockerDir = path.join(getProjectsBasePath(), project.slug, 'docker')
-  await mergeEnvFile(path.join(dockerDir, '.env'), entries)
+  await withProjectEnvLock(project.slug, async () => {
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === null) {
+        await prisma.projectEnvVar.deleteMany({ where: { projectId, key } })
+        continue
+      }
+      await prisma.projectEnvVar.upsert({
+        where: { projectId_key: { projectId, key } },
+        update: { value },
+        create: { projectId, key, value },
+      })
+    }
+    await mergeEnvFile(path.join(dockerDir, '.env'), entries)
+  })
 
   // Projects created before this feature have a compose whose studio service takes no base URL, so
   // the variable would land in .env and never reach the container. Ensuring it here — idempotently —
