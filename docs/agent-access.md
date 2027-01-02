@@ -96,7 +96,10 @@ body and leaves every other variable alone, so `{"CI_FLAG":"1"}` adds one variab
 still saves the full set, where a missing key is removed, so removing a variable is done in the panel.
 Keys must be identifiers and values single-line strings (no CR, LF or NUL), or the call is a 400 that
 names the key. Writes to one project run one at a time, so parallel CI jobs that each set a different
-variable all end up in the project.
+variable all end up in the project. Provider, MFA and Studio AI saves, deploy and the storage repair
+write the same file and records under the same per-project owner, so a token write and a panel save of the
+same key cannot leave the file and the database disagreeing. A failed write is a 500 with a fixed text;
+the cause is in the panel's server log.
 
 ```bash
 # Minted by a person with project:update in the project's organization (a panel session, or an admin platform token):

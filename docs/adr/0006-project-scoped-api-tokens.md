@@ -57,13 +57,23 @@ Removing a variable stays a session action. Both routes refuse, before any write
 a JSON object, a key that is not an identifier (`[A-Za-z_][A-Za-z0-9_]*`), and a value that is not a
 string or holds a CR, LF or NUL; the 400 names the key and never echoes the value.
 
-Writes to one project are **serialised**. Running CI jobs in parallel is the normal use of a token, and a
-merge is a read, a change and a rename of the same file, so two overlapping merges would each start from
-the old content and the last rename would drop the other one's keys. `mergeEnvFile` now queues per file,
-and `updateProjectEnvVars` and `updateFunctionSecrets` queue per project, so the database upserts and the
-file write are one step and the file ends up holding what the database holds. The queue is in-process,
-which is how the panel runs. Keys named like built-in object properties (`constructor`, `toString`) are
-ordinary variables; the merge looks keys up as own properties only.
+Writes to one project are **serialised**, under one owner per project. Running CI jobs in parallel is the
+normal use of a token, and a merge is a read, a change and a rename of the same file, so two overlapping
+merges would each start from the old content and the last rename would drop the other one's keys.
+`mergeEnvFile` queues per file. Every code path that writes a project's `.env` together with its
+`project_env_vars` rows runs both writes as one step under `withProjectEnvLock(slug)`: the two variable
+routes (`updateProjectEnvVars`, `updateFunctionSecrets` has its own queue on its own file), the provider
+and MFA saves (`saveProvider`, `saveMfa`, including their undo), the Studio AI settings (`applyToStudio`),
+deploy (`migrateProjectSmtp`, `markSecurityApplied`) and the storage backfill (gateway sync, adding the
+storage service). The undo of a failed save (`undoEnvMerge`) reads, compares and writes inside the file's
+queue, so a key another writer added meanwhile is not erased. The lock order is the project owner, then
+the file queue, never the reverse; a saving flow takes the project's lifecycle slot before the owner. The
+queue is in-process, which is how the panel runs. Keys named like built-in object properties
+(`constructor`, `toString`) are ordinary variables; the merge looks keys up as own properties only.
+
+A failed write answers 500 with a fixed text (`Could not write the project variables`, `Could not write the
+function secrets`). The cause (a file error naming a path under the data directory, a database host) goes to
+the server log only, so a machine caller is not told where the project lives.
 
 **Where it is refused.** A project token is refused (403) by `resolvePlatformActor`, so it can never
 satisfy `requirePlatformAccess` even when its creator is a system administrator. A platform token
