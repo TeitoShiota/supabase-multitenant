@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { updateProjectEnvVars } from '@/lib/project'
+import { validateEnvBody } from '@/lib/env-update'
 import { prisma } from '@/lib/db'
-import { recordAudit, requireProjectPermission } from '@/lib/access'
+import { recordAudit } from '@/lib/access'
+import { requireProjectAccess, viaToken } from '@/lib/project-tokens'
 
 interface RouteContext {
   params: Promise<{
@@ -19,7 +21,7 @@ interface RouteContext {
 export async function GET(request: NextRequest, { params }: RouteContext) {
   const { id } = await params
   try {
-    const auth = await requireProjectPermission(request, id, 'env:read')
+    const auth = await requireProjectAccess(request, id, 'env:read')
     if (auth.response) return auth.response
 
     const envVars = await prisma.projectEnvVar.findMany({
@@ -44,26 +46,25 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
 export async function POST(request: NextRequest, { params }: RouteContext) {
   const { id } = await params
   try {
-    const auth = await requireProjectPermission(request, id, 'env:write')
+    const auth = await requireProjectAccess(request, id, 'env:write')
     if (auth.response) return auth.response
 
     const envVars = await request.json()
 
-    if (!envVars || typeof envVars !== 'object') {
-      return NextResponse.json(
-        { error: 'Invalid environment variables' },
-        { status: 400 }
-      )
+    const invalid = validateEnvBody(envVars)
+    if (invalid) {
+      return NextResponse.json({ error: invalid }, { status: 400 })
     }
 
-    // The editor sends the full set it loaded, so a missing key is a deliberate removal.
-    const result = await updateProjectEnvVars(id, envVars, { removeMissing: true })
+    // The panel editor sends the full set it loaded, so for a session a missing key is a
+    // deliberate removal. A pipeline names only what it sets: a token write merges and never
+    // removes (ADR-0006), so one CI variable cannot wipe the project's keys.
+    const result = await updateProjectEnvVars(id, envVars, { removeMissing: !auth.tokenId })
 
     if (!result.success) {
-      return NextResponse.json(
-        { error: result.error },
-        { status: 500 }
-      )
+      // The detail (a path under DATA_PATH, a database host) went to the server log in the writer;
+      // a machine caller gets a fixed text.
+      return NextResponse.json({ error: 'Could not write the project variables' }, { status: 500 })
     }
 
     await recordAudit({
@@ -74,7 +75,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       actorEmail: auth.session.user.email,
       targetType: 'project',
       targetId: id,
-      metadata: { keys: Object.keys(envVars) },
+      metadata: { keys: Object.keys(envVars), ...viaToken(auth) },
     })
 
     return NextResponse.json({ success: true })

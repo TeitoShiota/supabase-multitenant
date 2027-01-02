@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { updateFunctionSecrets } from '@/lib/project'
 import { InvalidFunctionSecretError, validateFunctionSecrets } from '@/lib/function-secrets'
 import { prisma } from '@/lib/db'
-import { recordAudit, requireProjectPermission } from '@/lib/access'
+import { recordAudit } from '@/lib/access'
+import { requireProjectAccess, viaToken } from '@/lib/project-tokens'
 
 interface RouteContext {
   params: Promise<{
@@ -18,7 +19,7 @@ interface RouteContext {
 export async function GET(request: NextRequest, { params }: RouteContext) {
   const { id } = await params
   try {
-    const auth = await requireProjectPermission(request, id, 'env:read')
+    const auth = await requireProjectAccess(request, id, 'env:read')
     if (auth.response) return auth.response
 
     const secrets = await prisma.projectFunctionSecret.findMany({
@@ -40,7 +41,7 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
 export async function POST(request: NextRequest, { params }: RouteContext) {
   const { id } = await params
   try {
-    const auth = await requireProjectPermission(request, id, 'env:write')
+    const auth = await requireProjectAccess(request, id, 'env:write')
     if (auth.response) return auth.response
 
     const secrets = await request.json()
@@ -58,10 +59,12 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       throw error
     }
 
-    const result = await updateFunctionSecrets(id, secrets)
+    // A session saves the full set; a pipeline token only sets what it names (ADR-0006).
+    const result = await updateFunctionSecrets(id, secrets, { removeMissing: !auth.tokenId })
 
     if (!result.success) {
-      return NextResponse.json({ error: result.error }, { status: 500 })
+      // The detail went to the server log in the writer; a machine caller gets a fixed text.
+      return NextResponse.json({ error: 'Could not write the function secrets' }, { status: 500 })
     }
 
     await recordAudit({
@@ -72,7 +75,7 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       actorEmail: auth.session.user.email,
       targetType: 'project',
       targetId: id,
-      metadata: { keys: Object.keys(secrets) },
+      metadata: { keys: Object.keys(secrets), ...viaToken(auth) },
     })
 
     return NextResponse.json({ success: true })

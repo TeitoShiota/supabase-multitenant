@@ -10,6 +10,7 @@ import { studioNameEnv } from './studio-names'
 import { planEnvWrite } from './env-update'
 import { platformSmtpEnv, smtpMigration } from './platform-smtp'
 import { mergeEnvFile } from './env-file'
+import { withKeyedLock, withProjectEnvLock } from './keyed-lock'
 import { removeProjectTraefikConfig } from './traefik'
 import { getCoreBasePath, getProjectsBasePath } from './paths'
 import { composeEnv } from './compose-env'
@@ -575,6 +576,26 @@ export async function updateProjectEnvVars(
   envVars: Record<string, string>,
   options: { removeMissing?: boolean } = {}
 ) {
+  // One write at a time per project, shared with every other writer of the project's `.env` and
+  // variable rows (withProjectEnvLock): the database upserts and the `.env` merge are one step, so a
+  // pipeline job and a provider save cannot leave a file that differs from the database.
+  let slug: string
+  try {
+    const project = await prisma.project.findUnique({ where: { id: projectId }, select: { slug: true } })
+    if (!project) throw new Error('Project not found')
+    slug = project.slug
+  } catch (error) {
+    console.error('Failed to update project env vars:', error)
+    return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
+  }
+  return withProjectEnvLock(slug, () => updateProjectEnvVarsUnlocked(projectId, envVars, options))
+}
+
+async function updateProjectEnvVarsUnlocked(
+  projectId: string,
+  envVars: Record<string, string>,
+  options: { removeMissing?: boolean }
+) {
   try {
     const project = await prisma.project.findUnique({
       where: { id: projectId },
@@ -631,12 +652,28 @@ export async function updateProjectEnvVars(
 /**
  * Replace a project's edge-function secrets.
  *
- * `secrets` is the full desired set: rows not present are removed. Writes the
+ * `secrets` is the full desired set: rows not present are removed. With `removeMissing: false`
+ * (a pipeline token) it only sets the keys it names and leaves the others alone. Writes the
  * per-project docker/.env.functions the edge-runtime reads via env_file, and
  * backfills that env_file entry into the compose for projects created before this
  * feature. Secrets take effect on the next deploy.
  */
-export async function updateFunctionSecrets(projectId: string, secrets: Record<string, string>) {
+export async function updateFunctionSecrets(
+  projectId: string,
+  secrets: Record<string, string>,
+  options: { removeMissing?: boolean } = {}
+) {
+  // Upsert, read back and write the file as one step per project: a merge that wrote the file from
+  // a read taken before another merge finished would leave that merge's keys out of it.
+  return withKeyedLock(`project-fn-secrets:${projectId}`, () => updateFunctionSecretsUnlocked(projectId, secrets, options))
+}
+
+async function updateFunctionSecretsUnlocked(
+  projectId: string,
+  secrets: Record<string, string>,
+  options: { removeMissing?: boolean }
+) {
+  const removeMissing = options.removeMissing ?? true
   try {
     validateFunctionSecrets(secrets)
 
@@ -648,10 +685,12 @@ export async function updateFunctionSecrets(projectId: string, secrets: Record<s
     const keys = Object.keys(secrets)
 
     // Full-replace: drop removed keys, then upsert the rest. When nothing is
-    // submitted, drop everything for the project.
-    await prisma.projectFunctionSecret.deleteMany({
-      where: keys.length ? { projectId, key: { notIn: keys } } : { projectId },
-    })
+    // submitted, drop everything for the project. A merge never removes.
+    if (removeMissing) {
+      await prisma.projectFunctionSecret.deleteMany({
+        where: keys.length ? { projectId, key: { notIn: keys } } : { projectId },
+      })
+    }
     for (const [key, value] of Object.entries(secrets)) {
       await prisma.projectFunctionSecret.upsert({
         where: { projectId_key: { projectId, key } },
@@ -662,7 +701,13 @@ export async function updateFunctionSecrets(projectId: string, secrets: Record<s
 
     // Write the secrets file the edge-runtime loads.
     const dockerDir = path.join(getProjectsBasePath(), project.slug, 'docker')
-    await writeSecretFile(path.join(dockerDir, FUNCTIONS_ENV_FILE), serializeEnvFile(secrets))
+    // A merge writes the whole stored set, not only the keys it named.
+    let fileSecrets = secrets
+    if (!removeMissing) {
+      const rows = await prisma.projectFunctionSecret.findMany({ where: { projectId } })
+      fileSecrets = Object.fromEntries(rows.map((row) => [row.key, row.value]))
+    }
+    await writeSecretFile(path.join(dockerDir, FUNCTIONS_ENV_FILE), serializeEnvFile(fileSecrets))
 
     // Backfill the env_file wiring for stacks generated before this feature.
     const composeFile = path.join(dockerDir, 'docker-compose.yml')
@@ -679,6 +724,42 @@ export async function updateFunctionSecrets(projectId: string, secrets: Record<s
   }
 }
 
+/**
+ * Point a project that is still on the fake mailer at the platform's SMTP account. Returns whether it
+ * changed anything. The decision (read of `.env`), the file merge and the records are one step under
+ * the project's variable owner, so a variable written meanwhile is neither overwritten nor missed.
+ */
+export async function migrateProjectSmtp(project: { id: string; slug: string }): Promise<boolean> {
+  return withProjectEnvLock(project.slug, async () => {
+    const envPath = path.join(getProjectsBasePath(), project.slug, 'docker', '.env')
+    const current = /^SMTP_HOST=(.*)$/m.exec(await fs.readFile(envPath, 'utf8'))?.[1]?.trim()
+    const migration = smtpMigration(current, platformSmtpEnv())
+    if (!migration) return false
+    await mergeEnvFile(envPath, migration)
+    for (const [key, value] of Object.entries(migration)) {
+      await prisma.projectEnvVar.upsert({
+        where: { projectId_key: { projectId: project.id, key } },
+        update: { value },
+        create: { projectId: project.id, key, value },
+      })
+    }
+    return true
+  })
+}
+
+/** Record that the New Project security choices were applied: the `.env` line and the record. */
+export async function markSecurityApplied(project: { id: string; slug: string }): Promise<void> {
+  await withProjectEnvLock(project.slug, async () => {
+    await mergeEnvFile(path.join(getProjectsBasePath(), project.slug, 'docker', '.env'), {
+      [SECURITY_PENDING_KEY]: 'false',
+    })
+    await prisma.projectEnvVar.updateMany({
+      where: { projectId: project.id, key: SECURITY_PENDING_KEY },
+      data: { value: 'false' },
+    })
+  })
+}
+
 export async function deployProject(projectId: string) {
   try {
     const project = await prisma.project.findUnique({
@@ -693,18 +774,7 @@ export async function deployProject(projectId: string) {
 
     // A project still on the fake mailer picks up the platform's real SMTP on redeploy.
     try {
-      const envPath = path.join(projectDir, '.env')
-      const current = /^SMTP_HOST=(.*)$/m.exec(await fs.readFile(envPath, 'utf8'))?.[1]?.trim()
-      const migration = smtpMigration(current, platformSmtpEnv())
-      if (migration) {
-        await mergeEnvFile(envPath, migration)
-        for (const [key, value] of Object.entries(migration)) {
-          await prisma.projectEnvVar.upsert({
-            where: { projectId_key: { projectId: project.id, key } },
-            update: { value },
-            create: { projectId: project.id, key, value },
-          })
-        }
+      if (await migrateProjectSmtp({ id: project.id, slug: project.slug })) {
         console.log(`Project ${project.slug}: now sends mail through the platform SMTP`)
       }
     } catch (smtpError) {
@@ -793,11 +863,7 @@ export async function deployProject(projectId: string) {
 
     // Before the project is reachable through the gateway: the New Project security choices.
     if (await applySecuritySettings(project.slug, await projectEnvMap(project.slug))) {
-      await mergeEnvFile(path.join(projectDir, '.env'), { [SECURITY_PENDING_KEY]: 'false' })
-      await prisma.projectEnvVar.updateMany({
-        where: { projectId: project.id, key: SECURITY_PENDING_KEY },
-        data: { value: 'false' },
-      })
+      await markSecurityApplied({ id: project.id, slug: project.slug })
     }
 
     // Update project status

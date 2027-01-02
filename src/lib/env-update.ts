@@ -41,3 +41,23 @@ export function planEnvWrite(
   if (!removeMissing) return { upserts: body, removals: [], fileEntries: { ...body } }
   return planEnvUpdate(existingDbKeys, body)
 }
+
+/** A valid env identifier: a letter/underscore, then letters/digits/underscores. */
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/**
+ * Why a body cannot be written as `KEY=value` lines, or null. Checked before anything is written:
+ * a value with a line break would add a line the database does not hold, and a NUL is never valid.
+ * The message names the key and never the value.
+ */
+export function validateEnvBody(body: unknown): string | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'Invalid environment variables'
+  for (const [key, value] of Object.entries(body)) {
+    if (!ENV_KEY_PATTERN.test(key) || key === '__proto__') {
+      return `Invalid variable name ${JSON.stringify(key.slice(0, 64))}: use letters, digits and underscores, not starting with a digit.`
+    }
+    if (typeof value !== 'string') return `Value for "${key}" must be a string.`
+    if (/[\r\n\0]/.test(value)) return `Value for "${key}" must not contain line breaks or NUL characters.`
+  }
+  return null
+}

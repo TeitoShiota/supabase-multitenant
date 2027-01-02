@@ -30,6 +30,8 @@ export interface Tenant {
   disabledMember: Actor
   /** The project AI relay token (what Studio presents as its key). */
   aiToken: string
+  /** API tokens bound to this tenant's project (ADR-0006), minted by `users.admin`. The values are secrets of this tenant. */
+  projectTokens: { write: string; read: string; revoked: string; writeId: string }
   /** Strings that exist only in this tenant. They must never appear in another tenant's response. */
   canaries: string[]
   secretValue: string
@@ -148,6 +150,23 @@ async function tenant(key: 'A' | 'B', dir: string): Promise<Tenant> {
   const member = await prisma.organizationMember.findFirstOrThrow({
     where: { organizationId: org.id, userId: users.viewer.id },
   })
+  const projectToken = async (scope: string, extra: { revokedAt?: Date } = {}) => {
+    const minted = mintApiToken()
+    const row = await prisma.apiToken.create({
+      data: {
+        name: `iso-project-${hex(2)}`, tokenHash: minted.tokenHash, prefix: minted.prefix, scope,
+        projectId: project.id, createdById: users.admin.id, expiresAt: new Date(Date.now() + 86400_000), ...extra,
+      },
+    })
+    return { token: minted.token, id: row.id }
+  }
+  const write = await projectToken('write')
+  const projectTokens = {
+    write: write.token,
+    writeId: write.id,
+    read: (await projectToken('read')).token,
+    revoked: (await projectToken('write', { revokedAt: new Date(Date.now() - 1000) })).token,
+  }
   await prisma.auditLog.create({
     data: { action: 'org.test', organizationId: org.id, actorId: users.owner.id, metadata: { note: `audit-${tag}-canary` } },
   })
@@ -163,10 +182,13 @@ async function tenant(key: 'A' | 'B', dir: string): Promise<Tenant> {
     narrow,
     disabledMember,
     aiToken,
+    projectTokens,
     secretValue,
     canaries: [
       secretValue,
       aiToken,
+      projectTokens.write,
+      projectTokens.read,
       org.name,
       org.slug,
       project.name,

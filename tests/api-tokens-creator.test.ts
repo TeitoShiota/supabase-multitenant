@@ -32,6 +32,15 @@ describe('resolvePlatformActor: a token outlives neither its creator nor the cre
     ['demoted and disabled', { id: 'u1', email: 'a@x', role: 'member', disabled: true }, 403],
     ['deleted', null, 403],
   ]
+  it('a project-scoped token is never a platform credential, even when its creator is a system administrator', async () => {
+    prisma.apiToken.findUnique.mockResolvedValue({ ...record, projectId: 'p1', scope: 'write' })
+    prisma.user.findUnique.mockResolvedValue({ id: 'u1', email: 'a@x', role: 'admin', disabled: false })
+    const error = await resolvePlatformActor(request()).catch((e) => e)
+    expect(error).toBeInstanceOf(ApiTokenError)
+    expect((error as ApiTokenError).status).toBe(403)
+    expect(prisma.apiToken.update).not.toHaveBeenCalled()
+  })
+
   for (const [state, creator, outcome] of cases) {
     it(`creator ${state}: ${outcome === 'ok' ? 'accepted' : 'refused with 403'}`, async () => {
       prisma.user.findUnique.mockResolvedValue(creator)

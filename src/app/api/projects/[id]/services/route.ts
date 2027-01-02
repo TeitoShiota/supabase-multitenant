@@ -5,6 +5,7 @@ import { recordAudit, requireProjectPermission } from '@/lib/access'
 import { getProjectsBasePath } from '@/lib/paths'
 import { ensureOptionalServicesInCompose } from '@/lib/add-services'
 import { backfillStorageEnv } from '@/lib/storage-env'
+import { mirrorStorageEnv } from '@/lib/storage-env-mirror'
 import { slotFromEnv, tenantSlot } from '@/lib/tenant-gateway'
 import { syncSharedGateway } from '@/lib/tenant-gateway-apply'
 import {
@@ -102,7 +103,11 @@ export async function POST(request: NextRequest, ctx: RouteContext) {
       gatewayPort: tenantSlot(slot).listenerPort,
       groups,
     })
-    if (added.includes('storage')) await backfillStorageEnv([project.slug])
+    if (added.includes('storage')) {
+      await backfillStorageEnv([project.slug], async (slug, values) => {
+        await mirrorStorageEnv(slug, values)
+      })
+    }
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'Failed to add services to the compose' },

@@ -32,7 +32,7 @@ export class InvalidFunctionSecretError extends Error {
  */
 export function validateFunctionSecrets(secrets: Record<string, string>): void {
   for (const [key, value] of Object.entries(secrets)) {
-    if (!KEY_PATTERN.test(key)) {
+    if (!KEY_PATTERN.test(key) || key === '__proto__') {
       throw new InvalidFunctionSecretError(
         `Invalid secret name "${key}": use letters, digits and underscores, not starting with a digit.`
       )
@@ -45,8 +45,8 @@ export function validateFunctionSecrets(secrets: Record<string, string>): void {
     if (typeof value !== 'string') {
       throw new InvalidFunctionSecretError(`Value for "${key}" must be a string.`)
     }
-    if (/[\r\n]/.test(value)) {
-      throw new InvalidFunctionSecretError(`Value for "${key}" must not contain line breaks.`)
+    if (/[\r\n\0]/.test(value)) {
+      throw new InvalidFunctionSecretError(`Value for "${key}" must not contain line breaks or NUL characters.`)
     }
   }
 }

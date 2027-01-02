@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 
-import { recordAudit, requireProjectPermission } from '@/lib/access'
+import { recordAudit } from '@/lib/access'
+import { requireProjectAccess, viaToken } from '@/lib/project-tokens'
 import {
   EdgeFunctionError,
   deleteFunction,
@@ -24,7 +25,7 @@ function failure(error: unknown) {
 /** GET: one function's source and its recent log lines (#149). */
 export async function GET(request: NextRequest, { params }: RouteContext) {
   const { id, name } = await params
-  const auth = await requireProjectPermission(request, id, 'project:deploy')
+  const auth = await requireProjectAccess(request, id, 'project:deploy')
   if ('response' in auth && auth.response) return auth.response
   try {
     const source = await readFunctionSource(auth.project.slug, name)
@@ -38,7 +39,7 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
 /** DELETE: remove the function; /functions/v1/<name> stops answering. */
 export async function DELETE(request: NextRequest, { params }: RouteContext) {
   const { id, name } = await params
-  const auth = await requireProjectPermission(request, id, 'project:deploy')
+  const auth = await requireProjectAccess(request, id, 'project:deploy')
   if ('response' in auth && auth.response) return auth.response
   try {
     // Otherwise a running worker keeps answering for the deleted function. The restart runs inside
@@ -53,7 +54,7 @@ export async function DELETE(request: NextRequest, { params }: RouteContext) {
       actorEmail: auth.session.user.email,
       targetType: 'project',
       targetId: id,
-      metadata: { name },
+      metadata: { name, ...viaToken(auth) },
     })
     return NextResponse.json({ success: true })
   } catch (error) {

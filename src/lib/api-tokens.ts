@@ -100,6 +100,10 @@ export async function resolvePlatformActor(request: Request): Promise<PlatformAc
     if (record.expiresAt && record.expiresAt.getTime() < Date.now()) {
       throw new ApiTokenError('This API token has expired', 403)
     }
+    // A token bound to one project (ADR-0006) is not a platform credential, whoever minted it.
+    if (record.projectId) {
+      throw new ApiTokenError('This is a project token; it is not accepted on platform routes', 403)
+    }
 
     const creator = record.createdById
       ? await prisma.user.findUnique({ where: { id: record.createdById } })

@@ -8,7 +8,7 @@ export async function DELETE(request: Request, ctx: { params: Promise<{ id: stri
     const { id } = await ctx.params
 
     const token = await prisma.apiToken.findUnique({ where: { id } })
-    if (!token) return Response.json({ error: 'No such token' }, { status: 404 })
+    if (!token || token.projectId) return Response.json({ error: 'No such token' }, { status: 404 })
     if (token.createdById !== actor.userId) {
       // A token may not revoke another account's tokens, even a system administrator's own: the
       // panel is the place for that, where the action is visible.

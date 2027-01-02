@@ -7,7 +7,8 @@ import { projectsForGateway, syncSharedGateway } from '@/lib/tenant-gateway-appl
 import { slotFromEnv, tenantSlot } from '@/lib/tenant-gateway'
 import { platformBaseDomainOrThrow, writeTenantRouterFile } from '@/lib/tenant-provisioning'
 import { tightenTenantSecretFiles } from '@/lib/tenant-secret-files'
-import { backfillStorageEnv, storageEnvVars } from '@/lib/storage-env'
+import { backfillStorageEnv } from '@/lib/storage-env'
+import { mirrorStorageEnv } from '@/lib/storage-env-mirror'
 import { backfillStudioNames } from '@/lib/studio-names-apply'
 
 export const dynamic = 'force-dynamic'
@@ -75,35 +76,17 @@ export async function POST() {
     const secretFiles = await tightenTenantSecretFiles(projects.map((project) => project.slug))
     // Repair half of #163: projects created without GLOBAL_S3_BUCKET cannot upload. The value
     // lands in each project's .env and applies the next time its stack is recreated.
-    const storageEnv = await backfillStorageEnv(projects.map((project) => project.slug))
-    // The env editor loads from the database, so the file-only repair above must be mirrored there
-    // or the next edit would show a project without these keys (#163 follow-up).
+    // The env editor loads from the database, so the file-only repair must be mirrored there or the
+    // next edit would show a project without these keys (#163 follow-up). The mirror runs inside the
+    // backfill's per-project step (the project's variable owner), with the value the file holds, so a
+    // pipeline token writing the same key cannot leave the file and the database disagreeing.
     const storageEnvDb = { mirrored: 0 }
-    if (storageEnv.projects.length > 0) {
-      const rows = await prisma.project.findMany({
-        where: { slug: { in: storageEnv.projects } },
-        select: {
-          id: true,
-          slug: true,
-          envVars: {
-            where: { key: { in: Object.keys(storageEnvVars('')) } },
-            select: { key: true, value: true },
-          },
-        },
-      })
-      for (const row of rows) {
-        const have = new Map(row.envVars.map((v) => [v.key, v.value]))
-        for (const [key, value] of Object.entries(storageEnvVars(row.slug))) {
-          if (have.get(key)) continue
-          await prisma.projectEnvVar.upsert({
-            where: { projectId_key: { projectId: row.id, key } },
-            update: { value },
-            create: { projectId: row.id, key, value },
-          })
-          storageEnvDb.mirrored++
-        }
+    const storageEnv = await backfillStorageEnv(
+      projects.map((project) => project.slug),
+      async (slug, fileValues) => {
+        storageEnvDb.mirrored += await mirrorStorageEnv(slug, fileValues)
       }
-    }
+    )
     if (storageEnv.failed.length > 0) {
       console.error(
         `Gateway sync: could not backfill ${storageEnv.failed.length} storage env file(s): ${storageEnv.failed

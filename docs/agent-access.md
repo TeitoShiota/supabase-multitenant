@@ -74,7 +74,54 @@ docker run --rm --network <slug>_default postgres:16-alpine psql "postgresql://p
 Every SQL statement and user creation is written to the audit log with the token, the project and
 the account behind it. An unreviewable path to arbitrary SQL is not a feature.
 
+## Project tokens: a pipeline credential for one project
+
+A platform token reaches every project. A CI job that only has to ship an edge function or set a
+variable should not hold that. Mint a **project token** instead (ADR-0006): it is bound to one
+project, has scope `read` or `write`, always expires (default 90 days, at most 365), and is hashed at
+rest like the platform token.
+
+| Scope | What it can do |
+| --- | --- |
+| `read` | list the project's edge functions |
+| `write` | also deploy, read and delete functions, and read and write function secrets and project variables |
+
+It is accepted on exactly eight handlers: `GET|POST /api/projects/<id>/functions`,
+`GET|DELETE /api/projects/<id>/functions/<name>`, `GET|POST /api/projects/<id>/functions/env` and
+`GET|POST /api/projects/<id>/env`. Everywhere else it gets 403, including every platform route, and a
+project token cannot mint, list or revoke tokens.
+
+A token write to `POST /api/projects/<id>/env` or `/functions/env` **merges**: it sets the keys in the
+body and leaves every other variable alone, so `{"CI_FLAG":"1"}` adds one variable. A panel session
+still saves the full set, where a missing key is removed, so removing a variable is done in the panel.
+Keys must be identifiers and values single-line strings (no CR, LF or NUL), or the call is a 400 that
+names the key. Writes to one project run one at a time, so parallel CI jobs that each set a different
+variable all end up in the project. Provider, MFA and Studio AI saves, deploy and the storage repair
+write the same file and records under the same per-project owner, so a token write and a panel save of the
+same key cannot leave the file and the database disagreeing. A failed write is a 500 with a fixed text;
+the cause is in the panel's server log.
+
+```bash
+# Minted by a person with project:update in the project's organization (a panel session, or an admin platform token):
+curl -sS -X POST https://<panel-host>/api/projects/<id>/tokens \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer <platform-token>" \
+  -d '{"name":"ci deploy","scope":"write","expiresInDays":30}'
+# -> {"token":"smbt_…","record":{…}}   the secret is shown once
+
+curl -sS -X POST https://<panel-host>/api/projects/<id>/functions \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer <project-token>" \
+  -d '{"name":"hello","source":"Deno.serve(() => new Response(\"hi\"))"}'
+```
+
+`GET /api/projects/<id>/tokens` lists them (no secrets) and `DELETE /api/projects/<id>/tokens/<tokenId>`
+revokes one. Like a platform token, a project token is not a frozen permission: its effective rights
+are the scope intersected with what its creator holds **now** in the project's organization, so
+demoting or removing the creator, or disabling the account, cuts it at once. A `write` token can read
+the project's variables, which include its service-role key; treat it as a secret of that project.
+Deploys and variable writes made with a token carry the token id in the audit log.
+
 ## Known gap
 
 There is no panel page for tokens yet: mint the first one with a browser session against
 `POST /api/tokens`, then use that token for everything else. A page under Settings is the next step.
+Project tokens have no page either; use the routes above.
