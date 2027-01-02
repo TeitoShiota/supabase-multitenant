@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { lockedKeyCount, withKeyedLock } from '../src/lib/keyed-lock'
+import { holdProjectEnvLock, lockedKeyCount, withKeyedLock, withProjectEnvLock } from '../src/lib/keyed-lock'
 
 describe('withKeyedLock', () => {
   it('runs tasks for one key one after the other, in call order', async () => {
@@ -54,5 +54,41 @@ describe('withKeyedLock', () => {
   it('a key named like an Object.prototype member is just a key', async () => {
     const out = await Promise.all(['constructor', 'toString', '__proto__', 'hasOwnProperty'].map((k) => withKeyedLock(k, async () => k)))
     expect(out).toEqual(['constructor', 'toString', '__proto__', 'hasOwnProperty'])
+  })
+})
+
+describe('holdProjectEnvLock', () => {
+  it('returns only once the owner is held: it waits for a write already running on the project', async () => {
+    const order: string[] = []
+    let finish!: () => void
+    const running = withProjectEnvLock('busy', async () => {
+      order.push('token write starts')
+      await new Promise<void>((r) => {
+        finish = r
+      })
+      order.push('token write ends')
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    const held = holdProjectEnvLock('busy').then((release) => {
+      order.push('provider save holds the owner')
+      return release
+    })
+    // The token write is still running: the provider save must not be let in yet.
+    await new Promise((r) => setTimeout(r, 20))
+    expect(order).toEqual(['token write starts'])
+    finish()
+    const release = await held
+    await running
+    expect(order).toEqual(['token write starts', 'token write ends', 'provider save holds the owner'])
+    // While held, the next writer waits; once released, it runs.
+    let next = false
+    const after = withProjectEnvLock('busy', async () => {
+      next = true
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(next).toBe(false)
+    release()
+    await after
+    expect(next).toBe(true)
   })
 })
